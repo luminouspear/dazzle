@@ -317,14 +317,29 @@ class Overlays:
                 self._hud_band_h = band_h
                 self._hud_dirty = True
             except Exception:
-                # fallback: direct draw (previous behavior)
+                # fallback: direct draw (previous behavior) — but log
+                # the ORIGINAL error; it is the actual root cause and
+                # the fallback will likely hit the same failure.
+                import traceback
+                traceback.print_exc()
                 try:
                     ctx.screen.use()
                     ctx.viewport = (0, 0, w, h)
                 except Exception:
                     pass
-                self._build_hud_label(app, vals, scene_obj)
-                self.hud_label.draw()
+                try:
+                    self._build_hud_label(app, vals, scene_obj)
+                    self.hud_label.draw()
+                except Exception:
+                    # relayout keeps failing (bad glyph state): rebuild
+                    # the label from scratch so we self-heal next tick
+                    try:
+                        self.hud_label.delete()
+                        self.hud_label = make_label(
+                            "", font_size=11, x=10, y=10, width=w - 20,
+                            color=C_TITLE, anchor_y="bottom")
+                    except Exception:
+                        pass
                 return
 
         # ---- per-frame blit: 1:1 over just the HUD band ----

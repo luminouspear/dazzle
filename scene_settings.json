@@ -2,8 +2,8 @@
   "clock": {
     "_last": {
       "blink": true,
-      "colon_x": 20,
-      "colon_y": 20,
+      "colon_x": 0,
+      "colon_y": 0,
       "date": true,
       "date_kerning": 0,
       "font": "Rationale",
@@ -17,7 +17,7 @@
       "scale": 0.46,
       "size_date": 128,
       "size_main": 120,
-      "size_sub": 164,
+      "size_sub": 168,
       "visible": false
     },
     "builtin01_hyper_tunnel.json": {
@@ -678,7 +678,7 @@
       "size_date": 128,
       "size_main": 120,
       "size_sub": 168,
-      "visible": true
+      "visible": false
     },
     "user_solitaire.json": {
       "blink": true,

@@ -36,7 +36,7 @@ from pyglet.window import key as K
 from ..constants import MAX_PARTS
 from .base import Scene, COMMON_GLSL
 
-TRACE_MODES = True          # temporary: prints mode/action changes
+TRACE_MODES = False         # diagnostic: prints mode/action changes
 
 PART_TYPE_INDEX = {n: i for i, n in enumerate(
     ["core", "ring", "spiral", "streaks", "plasma", "sparks",
@@ -128,7 +128,7 @@ PART_RECIPE = [
 # PAINT_LIFT cuts incoming paint, FB_CAP cuts the trail ceiling,
 # SAT_MIX keeps less oversaturation, TONE_SHOULDER rolls highlights
 # off harder. Raise PAINT_LIFT/FB_CAP if it ever feels TOO dark.
-PAINT_LIFT = 1.1        # was 1.9 — stay below the plateau
+PAINT_LIFT = 1.7        # was 1.9, then 1.1 (too dim) — mid-road
 PAINT_SAT = 0.60        # was 0.45 — stronger compression per unit paint
 FB_CAP = 0.80           # hue-preserving ceiling: scale-down, not min()
 HAZE_FLOOR = 0.022      # per-frame floor subtraction: residue dies to
@@ -181,7 +181,6 @@ _GLSL_DEFS = """
 """ % (PAINT_LIFT, PAINT_SAT, FB_CAP, HAZE_FLOOR, CENTER_GLOW,
        SAT_MIX, FLASH_SCALE, TONE_SHOULDER, BAND_POP_SCALE,
        PAINT_COUNT_DIV, AMBIENT_FLOOR)
-
 FRAG_SRC = """
 #version 330
 #define MAXP 16
@@ -206,6 +205,7 @@ uniform float u_seed;
 uniform float u_ch[5];
 uniform float u_amt[5];
 uniform float u_gain[5];      // T x R: capped per-band effective gain
+uniform float u_alive;        // smoothed audio activity 0..1 (silence dimming)
 uniform int   u_np;
 uniform int   u_pt[16];
 uniform int   u_pb[16];
@@ -269,7 +269,12 @@ vec3 kaleidoscopeColor(float t) {
     float band[5];
     for (int b = 0; b < 5; b++) {
         float raw = clamp(u_ch[b] * u_amt[b] * u_gain[b], 0.0, 2.0);
-        raw = max(raw, AMBIENT_FLOOR);
+        // silence dimming: the ambient floor breathes down with
+        // u_alive but keeps SILENCE_DIM fraction of itself, so the
+        // idle scene never goes fully dark.
+        float floorLive = AMBIENT_FLOOR
+            * (0.45 + 0.55 * clamp(u_alive, 0.0, 1.0));
+        raw = max(raw, floorLive);
         band[b] = 2.0 * (1.0 - exp(-raw));
     }
 
@@ -459,18 +464,12 @@ class KaleidoscopeScene(Scene):
         self.alive = 0.0            # smoothed audio activity 0..1 (silence dimming)
 
     # silence behaviour: smooth a 0..1 "alive" factor from the audio
-    # levels. On silence the scene dims toward an ambient floor and the
-    # spin slows — breathing down to a gentle idle pulse, never dark.
+    # band values. On silence the scene dims toward an ambient floor
+    # and the spin slows — breathing down to a gentle idle pulse,
+    # never going fully dark.
     SILENCE_DIM_FLOOR = 0.35   # fraction of ambient floor kept at zero-alive
     SILENCE_SPIN_FLOOR = 0.30  # fraction of spin speed kept at zero-alive
     def update_cpu(self, app, vals, dt, now):
-        rms = 0.0
-        try:
-            rms = float(app.tap_cache_last_rms) if False else 0.0
-        except Exception:
-            pass
-        # use the same smoothed signal the shader sees: max group level
-        target = 0.0
         try:
             target = min(1.0, max(vals) * 4.0)
         except Exception:
@@ -534,11 +533,13 @@ class KaleidoscopeScene(Scene):
                 self._set(prog, "u_mono", 0.0)
             self._set(prog, "u_warmth", warmth)
 
-            # E MOTION: spin (direction-flipped by Q) + pull + zoom
+            # E MOTION: spin (direction-flipped by Q, slowed by silence)
             em = int(round(app.mode_value(2))) % len(MOTION_PRESETS)
             spin, pull, ezoom = MOTION_PRESETS[em]
-            spin_live = sdir * spin * (1.0 + MOTION_AUDIO_SPIN
-                                       * data["groups"][2])
+            spin_scale = self.SILENCE_SPIN_FLOOR \
+                + (1.0 - self.SILENCE_SPIN_FLOOR) * self.alive
+            spin_live = sdir * spin * spin_scale \
+                * (1.0 + MOTION_AUDIO_SPIN * data["groups"][2])
             self._set(prog, "u_spin", spin_live)
             self._set(prog, "u_pull", pull)
             self._set(prog, "u_zoom", zoom * ezoom)
@@ -575,6 +576,10 @@ class KaleidoscopeScene(Scene):
             self._set(prog, "u_ch", tuple(data["groups"]))
             self._set(prog, "u_amt", tuple(app.channel_amounts))
             self._set(prog, "u_whip", whip)
+            # silence dimming: scale the ambient floor by the smoothed
+            # "alive" factor so the idle scene breathes down but the
+            # floor never reaches zero (never fully dark)
+            self._set(prog, "u_alive", self.alive)
 
             parts = self._active_parts(app.mode_value(3))[:MAX_PARTS]
             n = len(parts)

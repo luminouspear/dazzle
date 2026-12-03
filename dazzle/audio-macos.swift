@@ -24,8 +24,8 @@
 //
 // PERMISSION NOTES:
 //   - ScreenCaptureKit audio capture triggers the Screen Recording
-//     TCC prompt. Until granted, SCGetShareableContent errors with
-//     "the operation couldn't be completed" / kActivityDenied.
+//     TCC prompt. Until granted, the shareable-content query errors
+//     with "the operation couldn't be completed" / kActivityDenied.
 //   - TCC grants apply on NEXT LAUNCH for unsigned/ad-hoc binaries:
 //     after approving, the user must restart dazzle. Exit code 2
 //     makes this diagnosable from the Python side.
@@ -39,6 +39,7 @@
 
 import Foundation
 import ScreenCaptureKit
+import CoreGraphics
 
 // ---- wire-format constants (must match dazzle's audio.py) ----
 let CHANNELS: Int = 2
@@ -92,7 +93,7 @@ final class AudioTapDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         // mid-quit) the 64 KiB pipe buffer fills and this thread parks
         // instead of leaking a runaway writer.
         let data = samples.withUnsafeBytes { Data($0) }
-        _ = FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(data)
     }
 
     func stop() {
@@ -123,44 +124,40 @@ enum AudioSamples {
     /// Returns nil for buffers we can't interpret (rare; skipped).
     static func int16(from sampleBuffer: CMSampleBuffer) -> [Int16]? {
         guard let formatDesc = sampleBuffer.formatDescription,
-              let asbd = formatDesc.audioStreamBasicDescription,
-              let numSamples = sampleBuffer.numSamples,
-              numSamples > 0,
-              let bufList = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-                  sampleBuffer,
-                  bufferListSizeNeededOut: nil,
-                  bufferListOut: nil,
-                  bufferListSize: 0,
-                  blockBufferAlloction: nil,
-                  blockBuffer: nil,
-                  blockBufferSizeOut: nil)
+              let asbd = formatDesc.audioStreamBasicDescription
         else { return nil }
+        let numSamples = Int(sampleBuffer.numSamples)
+        guard numSamples > 0 else { return nil }
         // The simple path: ScreenCaptureKit delivers native-endian
         // Float32. De-interleave manually — avoids AVAudioEngine
         // machinery entirely.
-        return int16(from: sampleBuffer, asbd: asbd, numSamples: Int(numSamples))
+        return int16(from: sampleBuffer, asbd: asbd, numSamples: numSamples)
     }
 
     static func int16(from sampleBuffer: CMSampleBuffer,
                       asbd: AudioStreamBasicDescription,
                       numSamples: Int) -> [Int16]? {
+        let channels = Int(asbd.mChannelsPerFrame)
+        guard channels > 0 else { return nil }
+
         var blockBuffer: CMBlockBuffer?
         var status = noErr
-        var list = AudioBufferList(
-            mNumberBuffers: 1,
-            mBuffers: AudioBuffer(mNumberChannels: 0, mDataByteSize: 0, mData: nil))
+        // Allocate an AudioBufferList with room for one buffer per
+        // channel plane (non-interleaved delivery needs that much).
+        let abl = AudioBufferList.allocate(maximumBuffers: max(channels, 1))
+        defer { abl.unsafeMutablePointer.deallocate() }
 
         status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             bufferListSizeNeededOut: nil,
-            bufferListOut: &list,
-            bufferListSize: MemoryLayout<AudioBufferList>.size,
-            blockBufferAlloction: nil,
-            blockBuffer: &blockBuffer,
-            blockBufferSizeOut: nil)
+            bufferListOut: abl.unsafeMutablePointer,
+            bufferListSize: abl.allocatedSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            blockBufferOut: &blockBuffer)
         guard status == noErr else { return nil }
 
-        let channels = Int(asbd.mChannelsPerFrame)
         let nonInterleaved = asbd.mFormatFlags &
             AudioFormatFlags(kAudioFormatFlagIsNonInterleaved) != 0
 
@@ -172,8 +169,8 @@ enum AudioSamples {
             // Buffer i holds ALL frames of channel i.
             for f in 0..<numSamples {
                 for c in 0..<channels {
-                    guard c < Int(list.mNumberBuffers) else { continue }
-                    let b = list.mBuffers[c]
+                    guard c < abl.count else { continue }
+                    let b = abl[c]
                     guard let base = b.mData else { continue }
                     let floats = base.bindMemory(to: Float.self, capacity: Int(b.mDataByteSize) / 4)
                     let idx = f    // stride 1 within a channel plane
@@ -183,9 +180,8 @@ enum AudioSamples {
             }
         } else {
             // Interleaved: one buffer, channels values per frame.
-            let b = list.mBuffers[0]
-            guard let base = b.mData else { return nil }
-            let floats = base.bindMemory(to: Float.self, capacity: Int(b.mDataByteSize) / 4)
+            guard abl.count > 0, let base = abl[0].mData else { return nil }
+            let floats = base.bindMemory(to: Float.self, capacity: Int(abl[0].mDataByteSize) / 4)
             let total = min(numSamples * channels, floats.count)
             for i in 0..<total {
                 out.append(int16FromFloat(floats[i]))
@@ -214,16 +210,15 @@ func buildStreamConfiguration(sampleRate: Int) -> SCStreamConfiguration {
     cfg.excludesCurrentProcessAudio = excludeSelfAudio
     cfg.sampleRate = sampleRate
     cfg.channelCount = CHANNELS
-    // Signal silenced rather than dribbling sparse buffers.
-    cfg.minimumInterval = CMTime(value: 0, timescale: 0)  // default pacing
     return cfg
 }
 
 func checkPermissionOrExit() {
-    // SCGetShareableContent is the canary: without Screen Recording
-    // permission it fails; with it, the system content list is populated.
-    SCGetShareableContent(excludeDesktopWindows: true,
-                          onScreenWindowsOnly: false) { content, error in
+    // The shareable-content query is the canary: without Screen
+    // Recording permission it fails; with it, the content list is
+    // populated.
+    SCShareableContent.excludingDesktopWindows(true,
+                                               onScreenWindowsOnly: false) { content, error in
         if error != nil || content == nil {
             if verboseLogging {
                 FileHandle.standardError.write(
@@ -241,28 +236,16 @@ func run(sampleRate: Int) -> Int32 {
     // 1. Permission gate.
     checkPermissionOrExit()
 
-    // 2. Find a capturable display (SCK requires a display filter even
-    //    for audio-only streams — a hardcoded display id via CGGetOnlineDisplayList).
-    var onlineDisplays = [CGDisplay]()
-    guard let displayList = CGGetOnlineDisplayList(16, nil, nil) else {
-        return 4
-    }
-    onlineDisplays = displayList
-    guard let firstDisplay = onlineDisplays.first else {
-        FileHandle.standardError.write(
-            Data("AUDIOMACOS: no display found\n".utf8))
-        return 4
-    }
-    let filter = SCContentFilter(display: firstDisplay, excludingWindows: [])
-
-    // 3. Build and start the stream.
+    // 2. Build and start the stream. SCK requires a display filter
+    //    even for audio-only streams, so we take the first shareable
+    //    display from the content query.
     let cfg = buildStreamConfiguration(sampleRate: sampleRate)
     let delegate = AudioTapDelegate()
     let sema = DispatchSemaphore(value: 0)
     var createError: Error?
 
-    SCGetShareableContent(excludeDesktopWindows: true,
-                          onScreenWindowsOnly: false) { content, error in
+    SCShareableContent.excludingDesktopWindows(true,
+                                               onScreenWindowsOnly: false) { content, error in
         if error != nil || content == nil {
             createError = error ?? NSError(domain: "dazzle_audio",
                                            code: 2,
@@ -270,14 +253,14 @@ func run(sampleRate: Int) -> Int32 {
             sema.signal()
             return
         }
-        guard let display = content.displays.first(where: { $0.displayID == firstDisplay }) else {
+        guard let display = content.displays.first else {
             createError = NSError(domain: "dazzle_audio", code: 4,
-                                  userInfo: [NSLocalizedDescriptionKey: "display not shareable"])
+                                  userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
             sema.signal()
             return
         }
-        let filter2 = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter2, configuration: cfg, delegate: delegate)
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
         stream.addStreamOutput(delegate, type: .screen,
                                sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap")) { err in
             if err == nil {
@@ -303,7 +286,7 @@ func run(sampleRate: Int) -> Int32 {
         return 4
     }
 
-    // 4. Park until signaled.
+    // 3. Park until signaled.
     dispatchMain()
     return 0
 }
@@ -315,7 +298,7 @@ func run(sampleRate: Int) -> Int32 {
 var gSampleRate = DEFAULT_SAMPLE_RATE
 
 func parseArgs() {
-    var args = Array(CommandLine.arguments.dropFirst())
+    let args = Array(CommandLine.arguments.dropFirst())
     var i = 0
     while i < args.count {
         switch args[i] {

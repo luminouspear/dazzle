@@ -144,14 +144,17 @@ enum AudioSamples {
         var status = noErr
         // Allocate an AudioBufferList with room for one buffer per
         // channel plane (non-interleaved delivery needs that much).
-        let abl = AudioBufferList.allocate(maximumBuffers: max(channels, 1))
+        let maxBuffers = max(channels, 1)
+        let listSize = MemoryLayout<AudioBufferList>.size
+            + MemoryLayout<AudioBuffer>.stride * (maxBuffers - 1)
+        let abl = AudioBufferList.allocate(maximumBuffers: maxBuffers)
         defer { abl.unsafeMutablePointer.deallocate() }
 
         status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
             bufferListSizeNeededOut: nil,
             bufferListOut: abl.unsafeMutablePointer,
-            bufferListSize: abl.allocatedSize,
+            bufferListSize: listSize,
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
             flags: 0,
@@ -172,17 +175,19 @@ enum AudioSamples {
                     guard c < abl.count else { continue }
                     let b = abl[c]
                     guard let base = b.mData else { continue }
-                    let floats = base.bindMemory(to: Float.self, capacity: Int(b.mDataByteSize) / 4)
+                    let floats = base.assumingMemoryBound(to: Float.self)
+                    let floatCount = Int(b.mDataByteSize) / 4
                     let idx = f    // stride 1 within a channel plane
-                    guard idx < floats.count else { continue }
+                    guard idx < floatCount else { continue }
                     out.append(int16FromFloat(floats[idx]))
                 }
             }
         } else {
             // Interleaved: one buffer, channels values per frame.
             guard abl.count > 0, let base = abl[0].mData else { return nil }
-            let floats = base.bindMemory(to: Float.self, capacity: Int(abl[0].mDataByteSize) / 4)
-            let total = min(numSamples * channels, floats.count)
+            let floats = base.assumingMemoryBound(to: Float.self)
+            let floatCount = Int(abl[0].mDataByteSize) / 4
+            let total = min(numSamples * channels, floatCount)
             for i in 0..<total {
                 out.append(int16FromFloat(floats[i]))
             }
@@ -213,22 +218,53 @@ func buildStreamConfiguration(sampleRate: Int) -> SCStreamConfiguration {
     return cfg
 }
 
+func logStderr(_ msg: String) {
+    if verboseLogging {
+        FileHandle.standardError.write(Data(("AUDIOMACOS: " + msg + "\n").utf8))
+    }
+}
+
 func checkPermissionOrExit() {
     // The shareable-content query is the canary: without Screen
-    // Recording permission it fails; with it, the content list is
-    // populated.
-    SCShareableContent.excludingDesktopWindows(true,
-                                               onScreenWindowsOnly: false) { content, error in
-        if error != nil || content == nil {
-            if verboseLogging {
-                FileHandle.standardError.write(
-                    Data("AUDIOMACOS: permission probe failed: \(String(describing: error))\n".utf8))
+    // Recording permission it throws; with it, the content list is
+    // populated. (Newer SDKs expose only the async/throws form.)
+    // The query can also fail TRANSIENTLY (launchd registration lag,
+    // system under load) even when permission is granted — so on
+    // failure we retry once before concluding exit code 2.
+    func probeOnce(completion: @escaping (Error?) -> Void) {
+        Task {
+            do {
+                _ = try await SCShareableContent.excludingDesktopWindows(
+                    true, onScreenWindowsOnly: false)
+                completion(nil)
+            } catch {
+                completion(error)
             }
-            exit(2)
         }
     }
-    // The probe is async: wait briefly for the callback to resolve.
-    // If it completes without exiting, permission is (probably) fine.
+
+    let sema = DispatchSemaphore(value: 0)
+    var lastError: Error?
+    probeOnce { err in
+        if let err = err {
+            // One retry after a settle delay; a genuine TCC denial
+            // fails both times, a transient glitch usually passes.
+            Thread.sleep(forTimeInterval: 1.0)
+            probeOnce { err2 in
+                lastError = err2
+                sema.signal()
+            }
+        } else {
+            sema.signal()
+        }
+    }
+    sema.wait()
+    if let err = lastError {
+        logStderr("permission probe failed: \(err)")
+        exit(2)
+    }
+    // TCC prompts can appear asynchronously; give the grant a moment
+    // to land before proceeding (matches the old 1.5 s settle).
     Thread.sleep(forTimeInterval: 1.5)
 }
 
@@ -244,45 +280,35 @@ func run(sampleRate: Int) -> Int32 {
     let sema = DispatchSemaphore(value: 0)
     var createError: Error?
 
-    SCShareableContent.excludingDesktopWindows(true,
-                                               onScreenWindowsOnly: false) { content, error in
-        if error != nil || content == nil {
-            createError = error ?? NSError(domain: "dazzle_audio",
-                                           code: 2,
-                                           userInfo: [NSLocalizedDescriptionKey: "no shareable content"])
-            sema.signal()
-            return
-        }
-        guard let display = content.displays.first else {
-            createError = NSError(domain: "dazzle_audio", code: 4,
-                                  userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
-            sema.signal()
-            return
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
-        stream.addStreamOutput(delegate, type: .screen,
-                               sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap")) { err in
-            if err == nil {
-                stream.startCapture { err2 in
-                    if verboseLogging && err2 != nil {
-                        FileHandle.standardError.write(
-                            Data("AUDIOMACOS: startCapture error: \(String(describing: err2))\n".utf8))
-                    }
-                }
-            } else if verboseLogging {
-                FileHandle.standardError.write(
-                    Data("AUDIOMACOS: addStreamOutput error: \(String(describing: err))\n".utf8))
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                true, onScreenWindowsOnly: false)
+            guard let display = content.displays.first else {
+                createError = NSError(domain: "dazzle_audio", code: 4,
+                                      userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
+                sema.signal()
+                return
             }
-            sema.signal()
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
+            try await stream.addStreamOutput(delegate, type: .screen,
+                                             sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap"))
+            do {
+                try await stream.startCapture()
+            } catch {
+                createError = error
+            }
+        } catch {
+            createError = error ?? NSError(domain: "dazzle_audio",
+                                           code: 4,
+                                           userInfo: [NSLocalizedDescriptionKey: "stream setup failed"])
         }
+        sema.signal()
     }
     sema.wait()
     if let e = createError {
-        if verboseLogging {
-            FileHandle.standardError.write(
-                Data("AUDIOMACOS: setup failed: \(e)\n".utf8))
-        }
+        logStderr("setup failed: \(e)")
         return 4
     }
 

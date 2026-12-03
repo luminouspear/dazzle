@@ -27,6 +27,46 @@
 import multiprocessing
 import sys
 
+# SUPPORTED-PYTHON GUARD: the dependency set has no wheels for the
+# very newest CPython (3.15); a venv made with it (the Python install
+# manager defaults to the newest release) produces a failed pip
+# install and then a confusing ModuleNotFoundError here. Fail fast
+# with the actual fix instead. Supported: 3.10-3.14.
+_UNSUPPORTED_PY_MSG = """
+================================================================
+dazzle: Python {maj}.{min} is not supported yet.
+
+The dependency set has no wheels for this Python (winsdk, numpy),
+so 'pip install -r requirements.txt' would fail (or already did -
+that is why numpy/moderngl imports are missing now).
+
+Fix: rebuild the venv with Python 3.10-3.14:
+
+    py install 3.14
+    py -3.14 -m venv .venv
+    .venv\\Scripts\\pip install -r requirements.txt
+    .venv\\Scripts\\python main.py
+
+(Or install 3.14 from python.org and use 'py -3.14'.)
+See README.md, Requirements.
+================================================================
+"""
+
+
+def _check_python_supported():
+    v = sys.version_info
+    if v.major != 3 or v.minor > 14:
+        # Frozen release builds bundle their own interpreter, so this
+        # can only ever fire for source runs.
+        if getattr(sys, "frozen", False):
+            return
+        print(_UNSUPPORTED_PY_MSG.format(maj=v.major, min=v.minor),
+              flush=True)
+        sys.exit(1)
+
+
+_check_python_supported()
+
 # FROZEN STDOUT POLICY: under --windowed PyInstaller builds there is
 # no valid stdout/stderr; dazzle prints liberally (audio worker, fps
 # meter, warmup), and a broken stdout can crash a worker. When frozen

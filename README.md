@@ -27,17 +27,15 @@ dazzle listens to whatever is currently playing on your machine via audio loopba
 
 ## Requirements
 
-- Python 3.10+ if self-installing (not needed for a downloaded release)
+- Python 3.10–3.14 if self-installing (not needed for a downloaded release). **Do not use Python 3.15+** — some dependencies have no wheels for it yet, and the new Python install manager (`py`) defaults to the newest release, which will fail the dependency install. Create the venv with an explicit version: `py -3.14 -m venv .venv`.
 - A GPU with OpenGL 3.3 support
 - **Windows** — full experience: system loopback capture and now-playing metadata via Windows APIs
-- **macOS 13+** — full system-audio capture via ScreenCaptureKit (compiled on your machine by the install script; see below)
+- **macOS 13+** — full system-audio capture via ScreenCaptureKit (compiled on your machine by the install script; auto-rebuilt at startup only when its source changes).
 - **Linux** — full system-audio capture via PulseAudio/PipeWire monitor devices (built into the desktop audio stack, nothing extra to install on most distros)
 
 All platforms render identically; only the audio-capture backend differs per OS.
 
 ## Download
-
-Grab the ready-made **Windows build** from the [Releases page](https://github.com/luminouspear/dazzle/releases): download `dazzle-win64.zip`, unzip anywhere, and run `dazzle.exe`. No Python required.
 
 macOS and Linux users: use the install script below (both platforms run dazzle from source). On macOS it compiles the audio helper on your machine, which is also why we don't ship a macOS binary; on Linux nothing extra is compiled — capture uses PulseAudio/PipeWire directly.
 
@@ -45,19 +43,32 @@ macOS and Linux users: use the install script below (both platforms run dazzle f
 
 ### Windows (from source)
 
-Requires Python 3.10+:
+Requires Python 3.10–3.14 (see the Requirements note above — avoid 3.15+). The one-step path:
 
 ```bat
 git clone https://github.com/luminouspear/dazzle.git
 cd dazzle
-python -m venv .venv
+install.bat
+run.bat
+```
+
+`install.bat` finds the newest supported Python on your machine (3.13 down to 3.10 — it prefers an explicit `py -3.13` and refuses unsupported interpreters), creates `.venv`, and installs the dependencies; `run.bat` starts dazzle. Re-run `install.bat` after pulling updates if requirements.txt changed.
+
+Manual equivalent (if you'd rather do it by hand):
+
+```bat
+git clone https://github.com/luminouspear/dazzle.git
+cd dazzle
+py -3.14 -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 .venv\Scripts\python main.py
 ```
 
 ### macOS
 
-Requires Xcode command-line tools (free from Apple — no paid developer account needed; the installer offers them automatically if missing) and Python 3.10+. If the helper build fails for any reason (e.g. no Swift toolchain), dazzle still runs and falls back to microphone input.
+Requires Xcode command-line tools (free from Apple — no paid developer account needed; the installer offers them automatically if missing) and Python 3.10+. If the helper build fails for any reason (e.g. no Swift toolchain), dazzle still runs and falls back to microphone input (startup prints a clear `SYSTEM AUDIO: OFF` banner when this happens).
+
+**Important — clone, don't download a zip.** The audio helper is compiled on your machine; macOS attaches a quarantine marker to anything extracted from a downloaded zip and may block the compiled helper. `install.sh` detects this and clears the marker automatically, but the reliable path is cloning with git:
 
 ```bash
 git clone https://github.com/luminouspear/dazzle.git
@@ -68,7 +79,11 @@ chmod +x run.sh
 ./run.sh            # starts dazzle
 ```
 
-**First-run permission (important):** macOS will ask to approve **Screen Recording** for dazzle under _System Settings → Privacy & Security → Screen Recording_. This is Apple's only sanctioned route to capturing system audio — until you approve, dazzle will not hear your music. After approving, **restart dazzle** (the grant applies on next launch). Nothing is captured before you approve, and dazzle never records video.
+**About the Command Line Tools step:** if no Swift compiler is present, `install.sh` offers to install Apple's Command Line Tools (~1 GB download, one time; sudo may ask for your password). After you confirm, a macOS dialog appears — click **Install** and accept the license (choose Command Line Tools, not full Xcode, if offered both). The script waits up to **5 minutes** and reports progress while waiting. If the install takes longer than that, let it finish, then re-run `./install.sh` — everything already completed is kept.
+
+**First-run permission (important):** macOS is special. 🙃 It will ask to approve **Screen Recording** for dazzle under _System Settings → Privacy & Security → Screen Recording_. This is Apple's only sanctioned route to capturing system audio — until you approve, dazzle will not hear your music. After approving, **restart dazzle** (the grant applies on next launch). Nothing is captured before you approve, and dazzle never records video. The installer's smoke test recognizes "permission not granted yet" as an expected outcome, not an error.
+
+**Rebuilds & the permission.** The helper binary is compiled **unsigned** on purpose: macOS ties the Screen Recording grant to a signature's cdhash, so unsigned builds at the same path keep the grant intact across rebuilds. dazzle auto-rebuilds the helper at startup whenever `audio-macos.swift` has changed since the last build (hash-checked — normal launches pay no compile time). If you ever need to force a rebuild by hand, run `./refresh-mac-audio.sh`. After any rebuild, if macOS shows the Screen Recording prompt again, approve it and restart dazzle.
 
 Because the app isn't notarized (no paid Apple developer account), macOS may show an _"Apple could not verify…"_ dialog on first open of the audio helper. Right-click → **Open** once (or run `xattr -cr` on the helper) to allow it. This prompt happens at most once per compiled helper.
 
@@ -79,11 +94,23 @@ Requires Python 3.10+; audio capture uses `pw-record` (PipeWire) or `parec` (Pul
 ```bash
 git clone https://github.com/luminouspear/dazzle.git
 cd dazzle
+chmod +x install.sh 
 ./install.sh
+chmod +x run.sh 
 ./run.sh
 ```
 
 If neither `pw-record` nor `parec` exists: `sudo apt install pipewire-utils` (or `pulseaudio-utils` on older setups).
+
+## Dependencies & reproducibility
+
+Installers prefer `requirements.lock.txt` — a fully pinned, transitive-resolved snapshot (generated with [pip-tools](https://github.com/jazzband/pip-tools)) — so every machine installs the same package versions. To change dependencies:
+
+1. Edit `requirements.in` (the human-readable list).
+2. Regenerate the lock: `.venv\Scripts\pip-compile requirements.in -o requirements.lock.txt` (POSIX: `.venv/bin/pip-compile ...`).
+3. Test, commit both files.
+
+Installers fall back to loose `requirements.txt` when the lock is absent.
 
 ## Plugins
 

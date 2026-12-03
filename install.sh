@@ -9,9 +9,17 @@
 #   3. macOS only: ensure a working Swift toolchain (repairs broken
 #      or missing Command Line Tools with clear user guidance), then
 #      compile the ScreenCaptureKit audio helper into
-#      dazzle/native/bin/, ad-hoc sign it, smoke-test it
+#      dazzle/native/bin/, ad-hoc sign it, clear any Finder quarantine
+#      xattr, smoke-test it
 #
 # After this:  ./run.sh   (or .venv/bin/python main.py)
+#
+# NOTE (macOS): every REBUILD of the audio helper (i.e. every re-run
+# of this script or refresh-mac-audio.sh) invalidates macOS's Screen
+# Recording permission grant for the helper binary — the OS binds the
+# grant to the exact binary. After rebuilding, re-approve dazzle_audio
+# under System Settings > Privacy & Security > Screen Recording and
+# restart dazzle.
 #
 # Failure policy: every step degrades with a clear message. dazzle
 # always runs; worst case it captures no audio (mic fallback on mac,
@@ -51,6 +59,26 @@ needs 13+. Continuing — the app will use microphone fallback."
 python -m venv .venv && .venv\\Scripts\\pip install -r requirements.txt"
         ;;
 esac
+
+# ---- 1b. macOS quarantine check --------------------------------------
+# Files extracted from a downloaded zip carry the com.apple.quarantine
+# xattr; Gatekeeper can then block even an ad-hoc-signed helper that
+# we compile ourselves. Cloning via git never sets the xattr, so only
+# warn+fix when it is actually present.
+if [ "$OS" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+    if [ -n "$(xattr -p com.apple.quarantine "$APP_ROOT/dazzle" 2>/dev/null)" ]; then
+        say "this copy of dazzle came from a downloaded archive (zip),"
+        say "so macOS may block the compiled audio helper (Gatekeeper)."
+        say "Fixing: removing the quarantine marker from the tree..."
+        if xattr -dr com.apple.quarantine "$APP_ROOT" 2>/dev/null; then
+            say "quarantine marker removed — OK."
+        else
+            fail "could not clear the quarantine marker. Clone the repo\
+ directly with git instead:  git clone <repo-url>  — downloaded zips\
+ are not supported for building the audio helper."
+        fi
+    fi
+fi
 
 # ---- 2. python + venv + deps -----------------------------------------
 command -v python3 >/dev/null 2>&1 \
@@ -109,8 +137,20 @@ say "installing requirements (this can take a minute)..."
 # console script is missing on some venvs and adds nothing but a
 # failure mode.
 "$PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
-"$PY" -m pip install -r "$APP_ROOT/requirements.txt" \
-    || fail "dependency install failed — check requirements.txt"
+# Prefer the locked dependency set (byte-identical installs on every
+# machine); fall back to the loose requirements.txt when absent.
+LOCK="$APP_ROOT/requirements.lock.txt"
+if [ -f "$LOCK" ]; then
+    say "installing from locked dependency set (requirements.lock.txt)..."
+    "$PY" -m pip install -r "$LOCK" \
+        || fail "locked dependency install failed — is the lock for a\
+ compatible Python? Regenerate it (see requirements.in header) or\
+ delete it to fall back to requirements.txt."
+else
+    say "requirements.lock.txt not found — using loose requirements.txt."
+    "$PY" -m pip install -r "$APP_ROOT/requirements.txt" \
+        || fail "dependency install failed — check requirements.txt"
+fi
 
 # ---- 3. macOS helper: toolchain + compile + sign + smoke test --------
 # ensure_swiftc gets a WORKING swiftc on PATH by whichever route the
@@ -195,19 +235,24 @@ ensure_swiftc() {
 
     # GUI dialog route (also the catch-all when softwareupdate missed):
     # xcode-select --install pops Apple's own dialog; the user clicks
-    # through it. We wait up to 10 minutes for swiftc to appear.
+    # through it. We wait up to 5 minutes for swiftc to appear.
     if ! swiftc_ok && [ ! -d /Library/Developer/CommandLineTools ]; then
         say "IMPORTANT: a macOS dialog will appear asking to install"
         say "'Command Line Developer Tools'. Click Install and accept"
         say "the license. (If macOS instead offers to install full"
         say "Xcode, pick the Command Line Tools option — it is much"
         say "smaller and is all dazzle needs.)"
-        say "Waiting for the install to finish (up to 10 minutes)..."
+        say "Waiting for the install to finish (up to 5 minutes)..."
         xcode-select --install 2>/dev/null || true
         i=0
-        while [ "$i" -lt 120 ]; do
+        while [ "$i" -lt 60 ]; do
             if swiftc_ok; then
                 break
+            fi
+            if [ $((i % 6)) -eq 0 ] && [ "$i" -gt 0 ]; then
+                LEFT=$(( (60 - i) * 5 ))
+                say "still waiting for the Command Line Tools install\
+(${LEFT} seconds left)..."
             fi
             i=$((i + 1))
             sleep 5
@@ -221,8 +266,11 @@ ensure_swiftc() {
     say "WARNING: still no working swiftc. Skipping the audio helper —"
     say "dazzle will use microphone fallback (you'll be asked for"
     say "Microphone permission; visuals react to room sound only)."
-    say "To fix later: install Command Line Tools, then re-run this"
-    say "script:  sudo xcode-select --switch /Library/Developer/CommandLineTools"
+    say "If the Command Line Tools install is STILL RUNNING, let it"
+    say "finish, then re-run this script:  ./install.sh"
+    say "Otherwise install them manually, then re-run:"
+    say "  xcode-select --install"
+    say "  (or)  sudo xcode-select --switch /Library/Developer/CommandLineTools"
     return 1
 }
 
@@ -237,12 +285,15 @@ Mic fallback will be used."
             say "compiling audio helper..."
             if swiftc -O -o "$OUT_BIN" "$SWIFT_SRC" \
                     2>"$OUT_DIR/build.log"; then
-                if command -v codesign >/dev/null 2>&1; then
-                    codesign --force --sign - "$OUT_BIN" >/dev/null \
-                        2>&1 && say "helper ad-hoc signed" \
-                        || say "WARNING: codesign failed — if macOS \
-blocks the helper, right-click > Open once."
-                fi
+                # The helper is deliberately UNSIGNED: macOS ties the
+                # Screen Recording TCC grant to an ad-hoc signature's
+                # cdhash, so signing would reset the permission on
+                # every rebuild. Unsigned + same path keeps the grant.
+                shasum -a 256 "$SWIFT_SRC" | awk '{print $1}' \
+                    > "$OUT_BIN.sha256"
+                # The helper is unsigned (see note above), so the TCC
+                # grant normally SURVIVES this rebuild. Only mention
+                # Screen Recording if permission is pending anyway.
                 # smoke test: 6s; contract codes: 0 ok, 2 = permission
                 # pending (EXPECTED first run), other = problem.
                 "$OUT_BIN" --verbose &

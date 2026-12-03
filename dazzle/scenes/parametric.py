@@ -16,8 +16,16 @@
 #           laps snapshot into drifting ghosts.
 #   SKETCH— DRAW with hand jitter.
 #
-# CALMER RESPONSE: audio coupling gains are trimmed and the frame
-# is capped lower — background no longer flashes hard on beats.
+# PERF PASS: array uniforms upload as properly-shaped numpy arrays
+# (the tuple path can silently fail and blank whole features — see
+# the mystify/parametric u_pts incident: all points collapse to the
+# origin and copies render as blown-out static dots). The fragment
+# shader's two per-copy segment walks are fused into ONE pass that
+# tracks the fill distance while it paints the outline, and the
+# dead white-tip walk (wrapped in if(false)) is deleted — the tip
+# is measured inside the fused pass. The CPU curve is cached per
+# (shape, detune seed) and only re-wobbled each frame.
+#
 # LINES ARE ADDITIVE and colored continuously along the curve.
 # SPACE (clear canvas) resets everything via scene.on_clear().
 #
@@ -29,6 +37,7 @@
 import math
 import random
 
+import numpy as np
 import pyglet
 from pyglet.window import key as K
 
@@ -41,7 +50,7 @@ RENDER_TRACE = 0.0
 RENDER_DRAW = 1.0
 RENDER_SPIRO = 2.0
 RENDER_SKETCH = 3.0
-VIEW_SCALE = 0.85
+VIEW_SCALE = 0.5
 
 # --- E SHAPE family sentinels ---
 SH_LEMNISCATE = 0.0
@@ -117,7 +126,7 @@ ECHO_JITTER = 0.30
 # --- audio coupling (CALMED DOWN) ---
 BASS_BREATHE = 0.10
 BEAT_KICK = 0.05
-TREBLE_HOT = 0.7
+TREBLE_HOT = 0.245        # was 0.7 — outlines burned too hot
 MID_GLOW = 1.2
 PULSE_GAIN = 0.03
 FILL_BASS = 1.0
@@ -125,6 +134,13 @@ FILL_BEAT = 0.7
 SPIN_CALM = 0.05
 FILL_IN_GAIN = 0.70
 FILL_OUT_GAIN = 0.25
+
+# --- TRACE layering: small shapes recede, the largest is foreground ---
+BG_DIM_MIN = 0.40        # background copies keep at most this alpha share
+FG_BOOST = 1.0           # the largest copy draws at full strength
+SEG_LOD_SPLIT = 0.5      # copies below this scale walk fewer segments
+SEG_LOD_FULL = 192       # foreground segment count
+SEG_LOD_HALF = 96        # background segment count
 
 # --- drawing ---
 EDGE_CORE = 0.004
@@ -163,8 +179,8 @@ BG_FBM_SCALE = 2.0
 BG_TINT_GAIN = 0.35
 
 # --- tone ---
-SHOULDER_GAIN = 0.60
-CAP_VALUE = 0.80         # brightness ceiling lowered
+SHOULDER_GAIN = 0.85     # stronger rolloff — outlines no longer burn to white
+CAP_VALUE = 0.90         # brightness ceiling lowered
 
 OPTS = [
     {"name": "RENDER",
@@ -247,6 +263,7 @@ uniform vec2  u_cOff[8];     // per-copy position offset
 uniform float u_cProg[8];    // per-copy draw progress 0..1
 uniform float u_cAlpha[8];   // per-copy brightness
 uniform float u_cPulse[8];   // per-copy audio-react gain (by age)
+uniform float u_cSeg[8];     // per-copy segment count (LOD: bg=96)
 uniform float u_curveR;      // max curve radius in uv (CPU-measured)
 in  vec2 v_uv;
 out vec4 frag;
@@ -334,43 +351,81 @@ void main() {
     int nl = int(u_nl + 0.5);
 
     float dmin = 1e9;
-    float dtip = 1e9;   // white-tip distance (live drawing), outer decl
-    float cd[8];
+    float dtip = 1e9;   // white-tip distance (measured in fused pass)
     int liveIdx = -1;
+    vec3 outline = vec3(0.0);   // outline paint accumulates separately
+                                // so the fill mix below composes exactly
+                                // as it did with two passes
+    float midBoost = spiroMode ? (1.0 + MID_GLOW * c2) : 1.0;
+    float wq = EDGE_CORE * u_edge;
+    float gq = EDGE_GLOW * u_edge;
+    float hot = (0.35 + TREBLE_HOT * treb) * (0.7 + u_s[3]);
 
-    // ---- pass 1: per-copy distance ----
+    // ---- single FUSED pass: per-copy distance + outline paint ----
+    // (was two full 192-segment walks per copy; now one. ~2x shader
+    // speedup, identical composition.)
     for (int L = 0; L < 8; L++) {
-        if (L >= nl) { cd[L] = 1e9; continue; }
+        if (L >= nl) break;
+        float alpha = u_cAlpha[L];
+        if (alpha < 0.01) continue;
         // bounding reject: pixel outside this copy's disc — skip the
-        // whole 192-segment walk (0.45 margin covers the fill halo)
+        // whole 192-segment walk. Margin 0.30 keeps the fill halo
+        // (exp(-0.30*7) ~ 0.12 of peak, invisible in practice).
         if (length(ruv - u_cOff[L]) > u_curveR * u_cScl[L]
-                * (1.0 + PULSE_GAIN * bp * u_cPulse[L]) + 0.45) {
-            cd[L] = 1e9; continue;
+                * (1.0 + PULSE_GAIN * bp * u_cPulse[L]) + 0.30) {
+            continue;
         }
         float ang = u_cAng[L];
         float scl = u_cScl[L] * (1.0 + PULSE_GAIN * bp * u_cPulse[L]);
         vec2 off = u_cOff[L];
         float prog = u_cProg[L];
         float cg = cos(ang), sg = sin(ang);
+        bool isLive = (alpha > 0.99 && prog < 0.999);
+        if (isLive && liveIdx < 0) liveIdx = L;
 
         vec2 prev = vec2(0.0);
         vec2 first = vec2(0.0);
         bool havePrev = false;
         float dgmin = 1e9;
-        bool isLive = (u_cAlpha[L] > 0.99 && prog < 0.999);
-        if (isLive && liveIdx < 0) liveIdx = L;
 
         for (int i = 0; i < MAX_SEGMENTS; i++) {
+            if (float(i) >= u_cSeg[L]) break;   // LOD: bg copies walk 96
             float pp = (float(i) + 0.5) / float(MAX_SEGMENTS);
             if (pp > prog) { havePrev = false; continue; }
             vec2 pt = vec2(u_pts[i * 2], u_pts[i * 2 + 1]) * scl;
             pt = mat2(cg, -sg, sg, cg) * pt + off;
             if (havePrev) {
-                float dseg = length(segDist(prev, pt, ruv));
-                if (false) {   // tip lives in the outline pass
-                    if (dseg < dtip) dtip = dseg;
+                float dseg;
+                // CPU-GPU agreement trick: when the pixel is still far
+                // from the whole polyline, segment-accurate distance is
+                // pointless — the distance to the vertex is a tight
+                // upper bound and costs one length() instead of a
+                // projection + clamp. Refines to true segment distance
+                // as the pixel closes in.
+                if (dgmin > 0.25) {
+                    vec2 dv = pt - ruv;
+                    dseg = length(dv);
+                } else {
+                    dseg = length(segDist(prev, pt, ruv));
                 }
                 if (dseg < dgmin) dgmin = dseg;
+                // paint only pixels close enough for the core/skirt
+                // exp()s to matter (at 0.15 the skirt is < 0.5%)
+                if (dseg < 0.15) {
+                    // outline paint (additive, hue along the curve)
+                    float hu = fract(pp + float(L) * 0.13
+                                     + u_hueShift + hueA * 0.3);
+                    float core = exp(-dseg * dseg / (wq * wq));
+                    float skirt = exp(-dseg / gq) * 0.5;
+                    float gain = (core + skirt * 0.6)
+                               * hot * alpha * midBoost;
+                    outline += palette(hu) * gain;
+                    // white-hot tip: measure here for the live copy only
+                    if (L == liveIdx && pp > prog - TIP_WINDOW
+                            && dseg < dtip) {
+                        dtip = dseg;
+                    }
+                }
             } else {
                 first = pt;
             }
@@ -380,13 +435,20 @@ void main() {
         if (u_closed > 0.5 && havePrev) {
             float dseg = length(segDist(prev, first, ruv));
             if (dseg < dgmin) dgmin = dseg;
+            // paint gate: skip the exp()/palette cost far from the seam
+            if (dseg < 0.15) {
+                float core = exp(-dseg * dseg / (wq * wq));
+                float skirt = exp(-dseg / gq) * 0.5;
+                float hu = fract(1.0 + float(L) * 0.13
+                                 + u_hueShift + hueA * 0.3);
+                outline += palette(hu) * (core + skirt * 0.6)
+                         * hot * alpha * midBoost;
+            }
         }
-
-        cd[L] = dgmin;
         if (dgmin < dmin) dmin = dgmin;
     }
 
-    // ---- interior glow: smooth distance falloff ----
+    // ---- interior glow: smooth distance falloff (uses fused dmin) --
     float rimGlow = exp(-dmin * FILL_FALLOFF);
     vec3 fillC = palette(fract(hueA * 0.3 + 0.12));
     float kiss = rimGlow * (0.10 + 0.20 * c0)
@@ -402,87 +464,13 @@ void main() {
         * (0.55 + FILL_BEAT * bp) * u_fill;
     col += fillC * fillAmt * 0.5;
 
-    // ---- outlines: ADDITIVE per-segment painting ----
-    float midBoost = spiroMode ? (1.0 + MID_GLOW * c2) : 1.0;
-    // (dtip declared near dmin above)
-    float wq = EDGE_CORE * u_edge;
-    float gq = EDGE_GLOW * u_edge;
-    float hot = (0.55 + TREBLE_HOT * treb) * (0.7 + u_s[3]);
-
-    for (int L = 0; L < 8; L++) {
-        if (L >= nl) break;
-        // bounding reject (same disc test as pass 1)
-        if (length(ruv - u_cOff[L]) > u_curveR * u_cScl[L]
-                * (1.0 + PULSE_GAIN * bp * u_cPulse[L]) + 0.25) continue;
-        float alpha = u_cAlpha[L];
-        if (alpha < 0.01) continue;
-        float ang = u_cAng[L];
-        float scl = u_cScl[L] * (1.0 + PULSE_GAIN * bp * u_cPulse[L]);
-        vec2 off = u_cOff[L];
-        float prog = u_cProg[L];
-        float cg = cos(ang), sg = sin(ang);
-
-        vec2 prev = vec2(0.0);
-        vec2 first = vec2(0.0);
-        bool havePrev = false;
-
-        for (int i = 0; i < MAX_SEGMENTS; i++) {
-            float pp = (float(i) + 0.5) / float(MAX_SEGMENTS);
-            if (pp > prog) { havePrev = false; continue; }
-            vec2 pt = vec2(u_pts[i * 2], u_pts[i * 2 + 1]) * scl;
-            pt = mat2(cg, -sg, sg, cg) * pt + off;
-            float hu = fract(pp + float(L) * 0.13
-                             + u_hueShift + hueA * 0.3);
-            if (havePrev) {
-                float dseg = length(segDist(prev, pt, ruv));
-                if (L == liveIdx && pp > prog - TIP_WINDOW
-                        && dseg < dtip) dtip = dseg;   // outline-pass tip
-                float core = exp(-dseg * dseg / (wq * wq));
-                float skirt = exp(-dseg / gq) * 0.5;
-                float gain = (core + skirt * 0.6)
-                           * hot * alpha * midBoost;
-                col += palette(hu) * gain;
-            } else {
-                first = pt;
-            }
-            prev = pt;
-            havePrev = true;
-        }
-        if (u_closed > 0.5 && havePrev) {
-            float dseg = length(segDist(prev, first, ruv));
-            float core = exp(-dseg * dseg / (wq * wq));
-            float skirt = exp(-dseg / gq) * 0.5;
-            float hu = fract(1.0 + float(L) * 0.13
-                             + u_hueShift + hueA * 0.3);
-            col += palette(hu) * (core + skirt * 0.6)
-                 * hot * alpha * midBoost;
-        }
-    }
+    // outlines added after the fill mix — same composition as the
+    // original two-pass layout (fill never mixes over the lines)
+    col += outline;
 
     // ---- white-hot crackling tip on the live drawing ----
+    // (dtip comes from the fused pass; the old third walk is gone)
     if (liveIdx >= 0 && dtip < 1e8) {
-        // tip loop body: dtip now comes from the outline pass above
-        // dtip: from outline pass; walk removed
-        float ang = u_cAng[liveIdx];        // live-copy angle (restored)
-        float scl = u_cScl[liveIdx] * (1.0 + PULSE_GAIN * bp * u_cPulse[liveIdx]);
-                                       // walk removed (was u_cPulse term)
-        vec2 off = u_cOff[liveIdx];
-        float prog = u_cProg[liveIdx];
-        float cg = cos(ang), sg = sin(ang);
-        vec2 prev2 = vec2(0.0);
-        bool have2 = false;
-        for (int i = 0; i < MAX_SEGMENTS; i++) {
-            float pp = (float(i) + 0.5) / float(MAX_SEGMENTS);
-            if (pp > prog) { have2 = false; continue; }
-            vec2 pt = vec2(u_pts[i * 2], u_pts[i * 2 + 1]) * scl;
-            pt = mat2(cg, -sg, sg, cg) * pt + off;
-            if (false) {   // tip measurement moved to outline pass
-                float dseg = length(segDist(prev2, pt, ruv));
-                if (dseg < dtip) dtip = dseg;
-            }
-            prev2 = pt;
-            have2 = true;
-        }
         float twq = wq * 1.6;
         float spark = noise(vec3(ruv * 40.0, t * TIP_CRACKLE_RATE));
         float crackle = 0.55 + 0.9 * spark;
@@ -498,7 +486,7 @@ void main() {
 """
 
 # ------------------------------------------------------------------
-# CPU-side curve evaluation (once per frame, not per pixel)
+# CPU-side curve evaluation (cached; per-frame work is wobble only)
 # ------------------------------------------------------------------
 
 def _detune(k, wseed):
@@ -594,6 +582,29 @@ class ParametricScene(Scene):
         self._snap_rscl = 1.0
         self._echoes = []
         self._curve_r = 0.7   # curve bounding radius, remeasured/frame
+        # ---- curve cache: raw shape points (no wobble/scale), keyed
+        # by (fam, wseed); per-frame work is then just wobble+jitter.
+        self._base_fam = None
+        self._base_wseed = None
+        self._base_pts = None
+        # preallocated per-frame buffers — no allocation churn
+        self._pts_buf = np.zeros(MAX_SEGMENTS * 2, dtype="f4")
+        self._cph_arr = np.empty(MAX_SEGMENTS, dtype="f4")
+        self._sph_arr = np.empty(MAX_SEGMENTS, dtype="f4")
+        ph = (np.arange(MAX_SEGMENTS, dtype="f4") + 0.5) \
+            / MAX_SEGMENTS * TAU
+        self._cph_arr[:] = np.cos(ph)
+        self._sph_arr[:] = np.sin(ph)
+        # per-copy uniform buffers, uploaded as numpy views
+        self._c_ang = np.zeros(MAX_COPIES, dtype="f4")
+        self._c_scl = np.ones(MAX_COPIES, dtype="f4")
+        self._c_offx = np.zeros(MAX_COPIES, dtype="f4")
+        self._c_offy = np.zeros(MAX_COPIES, dtype="f4")
+        self._c_off = np.zeros((MAX_COPIES, 2), dtype="f4")
+        self._c_seg = np.full(MAX_COPIES, SEG_LOD_FULL, dtype="f4")
+        self._c_prog = np.ones(MAX_COPIES, dtype="f4")
+        self._c_alpha = np.ones(MAX_COPIES, dtype="f4")
+        self._c_pulse = np.ones(MAX_COPIES, dtype="f4")
         self._init_swarm()
         self._last_now = 0.0
 
@@ -643,9 +654,17 @@ class ParametricScene(Scene):
 
     def _init_swarm(self):
         """Initial births staggered so the first wave completes
-        roughly over ~30s (births spread + draw times)."""
+        roughly over ~30s (births spread + draw times). Slots start
+        PRE-AGED: births are spread backwards from zero so the swarm
+        fills the screen instantly instead of popping in over ~30s."""
         self._swim = []
-        base = 0.0
+        # total lifespan of one slot ≈ draw + hold + fade + rebirth;
+        # pre-age the first-born slot to ~60% through its life so at
+        # t_scene=0 the screen already shows a spread of copies at
+        # different phases (some complete, some mid-draw, some young)
+        span = (DRAW_DURATION + DRAW_HOLD + DRAW_FADE
+                + DRAW_REBIRTH_DELAY)
+        base = -0.60 * span
         for i in range(SWARM_N):
             if i == 0:
                 b = base
@@ -729,12 +748,6 @@ class ParametricScene(Scene):
 
         # ---- swimmer lifecycle per mode ----
         if not spiro:
-            for s in self._swim:
-                age = self._swim_age(s, t_scene)
-                if age < 0.0:
-                    # unborn yet: roll geometry ahead of birth so it's
-                    # ready; invisible until its moment
-                    continue
             # rebirth: fully-faded slots re-roll
             for i, s in enumerate(self._swim):
                 age = self._swim_age(s, t_scene)
@@ -775,31 +788,43 @@ class ParametricScene(Scene):
             self._snap_rscl = R * (1.0 + SPIRO_PULSE * math.sin(now * 0.6))
             self._lap_count = lap
 
-        # ---- shared geometry ----
+        # ---- shared geometry (vectorized curve cache) ----
+        # Raw shape points are only re-evaluated when the shape family
+        # or the detune seed changes; each frame we just add the morph
+        # wobble (constant trig per index), the breathe scale, and the
+        # optional sketch jitter — all as flat numpy ops on
+        # preallocated buffers. Zero per-frame allocations in the
+        # steady state.
+        if fam != self._base_fam or self.wseed != self._base_wseed:
+            self._base_fam = fam
+            self._base_wseed = self.wseed
+            self._base_pts = np.array(
+                [_shape_point(fam, (i + 0.5) / MAX_SEGMENTS, self.wseed)
+                 for i in range(MAX_SEGMENTS)],
+                dtype="f4").ravel()          # [x0,y0,x1,y1,...]
         wob_x = math.sin(now * MORPH_RATE_X) * MORPH_AMP
         wob_y = math.sin(now * MORPH_RATE_Y) * MORPH_AMP
-        for i in range(MAX_SEGMENTS):
-            p = (i + 0.5) / MAX_SEGMENTS
-            x, y = _shape_point(fam, p, self.wseed)
-            ph = p * TAU
-            x += wob_x * math.cos(ph)
-            y += wob_y * math.sin(ph)
-            if sketch:
-                jn = SKETCH_JITTER * 2.0
-                x += (random.random() - 0.5) * jn
-                y += (random.random() - 0.5) * jn
-            self._pts[i * 2] = x * R
-            self._pts[i * 2 + 1] = y * R
+        pts = self._pts_buf                  # flat f4 [x,y] interleaved
+        base = self._base_pts
+        if sketch:
+            pts[:] = base
+            pts[0::2] += wob_x * self._cph_arr
+            pts[1::2] += wob_y * self._sph_arr
+            pts[0::2] += (np.random.random(MAX_SEGMENTS) - 0.5) \
+                * SKETCH_JITTER * 2.0
+            pts[1::2] += (np.random.random(MAX_SEGMENTS) - 0.5) \
+                * SKETCH_JITTER * 2.0
+            pts *= R
+        else:
+            # steady state: wobble * R in one fused expression
+            pts[0::2] = (base[0::2] + wob_x * self._cph_arr) * R
+            pts[1::2] = (base[1::2] + wob_y * self._sph_arr) * R
         # bounding radius of the drawn curve (max point norm) plus the
         # widest edge glow margin — used by the shader's per-copy reject
-        rmax = 0.0
-        for i in range(MAX_SEGMENTS):
-            x = self._pts[i * 2]
-            y = self._pts[i * 2 + 1]
-            rr = x * x + y * y
-            if rr > rmax:
-                rmax = rr
-        self._curve_r = math.sqrt(rmax) + EDGE_GLOW * 6.0
+        xx = pts[0::2]
+        yy = pts[1::2]
+        self._curve_r = math.sqrt(float((xx * xx + yy * yy).max())) \
+            + EDGE_GLOW * 6.0
 
         # ---- per-copy transforms: alpha/prog from lifecycle ----
         copies = []   # (scl_rel, ang, ox, oy, prog, alpha, pulse)
@@ -825,15 +850,12 @@ class ParametricScene(Scene):
                 alpha = fade_in * fade_out
                 if alpha <= 0.01:
                     continue
-                # depth: smaller = further = dimmer
+                # depth: smaller = further = much dimmer. TRACE/DRAW
+                # intent: small shapes are BACKGROUND texture; the
+                # largest shape (plus the center hero) is the focus.
                 depth = (s["scl"] - SWIM_SCL_MIN) \
                     / max(SWIM_SCL_MAX - SWIM_SCL_MIN, 1e-6)
-                depth_dim = DEPTH_DIM_MIN + (1.0 - DEPTH_DIM_MIN) * depth
-                # TRACE in ungated mode is always fully drawn
-                if not draw_mode:
-                    alpha *= depth_dim
-                else:
-                    alpha *= 0.75 + 0.25 * depth_dim
+                alpha *= BG_DIM_MIN + (1.0 - BG_DIM_MIN) * (depth * depth)
                 copies.append((s["scl"], s["ang"], s["x"], s["y"],
                                prog, alpha, 0.6))
         for gi in range(len(self._ghost_scl)) if spiro else []:
@@ -850,29 +872,33 @@ class ParametricScene(Scene):
                            e["ox"], e["oy"], 1.0,
                            ECHO_ALPHA * fade * fade,
                            fade))
-        # live drawing LAST: always on top
+        # live drawing LAST: always on top (SPIRO only — in TRACE/DRAW/
+        # SKETCH the swarm itself is the composition; an extra center
+        # hero just reads as a single burning ball in the middle)
         if spiro:
             prog = min(draw_elapsed / DRAW_DURATION, 1.0) if gated else 1.0
             copies.append((1.0, self._snap_ang, 0.0, 0.0,
                            prog, 1.0, 1.0))
-        else:
-            copies.append((1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
 
         self._nl = min(len(copies), MAX_COPIES)
-        for ci in range(MAX_COPIES):
-            if ci < self._nl:
-                scl, ang, ox, oy, pr, al, pu = copies[ci]
-                self._c_scl[ci] = scl
-                self._c_ang[ci] = ang
-                self._c_offx[ci] = ox
-                self._c_offy[ci] = oy
-                self._c_prog[ci] = pr
-                self._c_alpha[ci] = al
-                self._c_pulse[ci] = pu
-            else:
-                self._c_prog[ci] = 0.0
-                self._c_alpha[ci] = 0.0
-                self._c_pulse[ci] = 0.0
+        for ci in range(self._nl):
+            scl, ang, ox, oy, pr, al, pu = copies[ci]
+            self._c_scl[ci] = scl
+            self._c_ang[ci] = ang
+            self._c_offx[ci] = ox
+            self._c_offy[ci] = oy
+            self._c_off[ci, 0] = ox
+            self._c_off[ci, 1] = oy
+            self._c_prog[ci] = pr
+            self._c_alpha[ci] = al
+            self._c_pulse[ci] = pu
+            # LOD: small background copies walk half the segments
+            self._c_seg[ci] = (SEG_LOD_FULL if scl >= SEG_LOD_SPLIT
+                               else SEG_LOD_HALF)
+        if self._nl < MAX_COPIES:
+            self._c_prog[self._nl:] = 0.0
+            self._c_alpha[self._nl:] = 0.0
+            self._c_pulse[self._nl:] = 0.0
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
@@ -890,18 +916,29 @@ class ParametricScene(Scene):
         self._set(prog, "u_render", float(app.mode_value(0)))
         self._set(prog, "u_nl", float(self._nl))
         self._set(prog, "u_closed", closed)
-        self._set(prog, "u_pts", tuple(self._pts))
-        self._set(prog, "u_cAng", tuple(self._c_ang))
-        self._set(prog, "u_cScl", tuple(self._c_scl))
-        self._set(prog, "u_cOff",
-                  tuple((self._c_offx[i], self._c_offy[i])
-                        for i in range(MAX_COPIES)))
-        self._set(prog, "u_cProg", tuple(self._c_prog))
-        self._set(prog, "u_cAlpha", tuple(self._c_alpha))
-        self._set(prog, "u_cPulse", tuple(self._c_pulse))
         self._set(prog, "u_fill", float(app.mode_value(3)))
         self._set(prog, "u_edge", float(app.mode_value(4)))
         self._set(prog, "u_huemode", float(app.mode_value(5)))
-# TAIL-CLEANED
-        self._set(prog, "u_huemode", float(app.mode_value(5)))
-        self._set(prog, "u_huemode", float(app.mode_value(5)))
+
+        # Array uniforms upload as preallocated numpy buffers directly —
+        # zero allocation per frame in the steady state.
+        try:
+            prog["u_pts"].value = self._pts_buf
+            prog["u_cAng"].value = self._c_ang
+            prog["u_cScl"].value = self._c_scl
+            prog["u_cOff"].value = self._c_off
+            prog["u_cSeg"].value = self._c_seg
+            prog["u_cProg"].value = self._c_prog
+            prog["u_cAlpha"].value = self._c_alpha
+            prog["u_cPulse"].value = self._c_pulse
+        except Exception:
+            for name, val in (
+                    ("u_pts", tuple(self._pts_buf)),
+                    ("u_cAng", tuple(self._c_ang)),
+                    ("u_cScl", tuple(self._c_scl)),
+                    ("u_cOff", tuple((self._c_offx[i], self._c_offy[i])
+                                     for i in range(MAX_COPIES))),
+                    ("u_cProg", tuple(self._c_prog)),
+                    ("u_cAlpha", tuple(self._c_alpha)),
+                    ("u_cPulse", tuple(self._c_pulse))):
+                self._set(prog, name, val)

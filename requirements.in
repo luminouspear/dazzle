@@ -1,0 +1,11 @@
+# dazzle direct dependencies (input for pip-compile; the LOCKED file
+# requirements.lock.txt is what installers consume — see
+# https://github.com/jazzband/pip-tools).
+# To regenerate the lock after changing this file:
+#   .venv\Scripts\pip install pip-tools
+#   .venv\Scripts\pip-compile requirements.in -o requirements.lock.txt
+numpy>=1.24
+moderngl>=5.10
+pyglet>=2.0
+soundcard>=0.4.5
+winsdk>=1.0 ; sys_platform == "win32"

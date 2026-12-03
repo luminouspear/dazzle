@@ -58,6 +58,7 @@ import time
 import warnings
 import collections
 import multiprocessing as mp
+import shutil
 import subprocess
 import traceback
 
@@ -145,7 +146,9 @@ RELEASE_BLEND = 0.10
 SILENCE_DECAY = 0.95
 
 # ---- shared-memory layout ----
-_SHARED_N = 8
+# [0..4] groups, [5] rms, [6] beat, [7] seq, [8] macOS permission flag
+# (2 = helper reports Screen Recording denied, 0 = OK/unknown).
+_SHARED_N = 9
 
 # ------------- auto-detect active playback source -------------
 _DETECT_SAMPLE_S = 1.2      # seconds to sample each candidate
@@ -673,7 +676,8 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                     print("Audio: macOS ScreenCaptureKit capture "
                           "started (worker process).", flush=True)
                     for data in _mac_capture_frames(
-                            helper, sample_rate, device_substr):
+                            helper, sample_rate, device_substr,
+                            shared=shared):
                         feed(data)
                 except KeyboardInterrupt:
                     raise
@@ -685,7 +689,6 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                     if DEBUG_AUDIO_WORKER:
                         traceback.print_exc()
                 return
-
         # ---- Windows backend: soundcard loopback ----
         # ---- outer device-retry loop: survives endpoint loss ----
         while True:
@@ -828,6 +831,58 @@ def _detect_finish(app, d, idx):
     app._detect = None
 
 
+# ------------------------------------------------------------------
+# macOS helper auto-build (hash-gated)
+# ------------------------------------------------------------------
+
+def ensure_mac_helper_built():
+    """Recompile dazzle_audio ONLY when audio-macos.swift changed
+    since the last build. The source's sha256 is stored beside the
+    binary (.sha256); a mismatch (or missing binary/stamp) triggers
+    one swiftc run. Never raises: any failure just prints and leaves
+    capture to fall back to microphone. Keeps users current after
+    pulling updates without paying a compile on every launch."""
+    if not _macos_ok():
+        return
+    import hashlib
+    here = os.path.dirname(os.path.abspath(__file__))
+    src = os.path.join(here, "audio-macos.swift")
+    helper = _find_mac_helper()
+    out_dir = os.path.join(here, "native", "bin")
+    stamp = os.path.join(out_dir, MAC_HELPER_NAME + ".sha256")
+    if not os.path.isfile(src):
+        return
+    digest = hashlib.sha256(open(src, "rb").read()).hexdigest()
+    if (helper is not None and os.path.isfile(stamp)
+            and open(stamp).read().strip() == digest):
+        return                     # binary matches the source: done
+    if shutil.which("swiftc") is None:
+        print("AUDIO-MACOS: helper needs a rebuild (source changed)"
+              " but swiftc is not on PATH — run ./install.sh.",
+              flush=True)
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    out_bin = os.path.join(out_dir, MAC_HELPER_NAME)
+    print("AUDIO-MACOS: source changed — recompiling helper...",
+          flush=True)
+    try:
+        res = subprocess.run(
+            ["swiftc", "-O", "-o", out_bin, src],
+            capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            print("AUDIO-MACOS: helper rebuild FAILED — see below. "
+                  "Using microphone fallback until fixed.", flush=True)
+            print(res.stderr[-2000:] if res.stderr else "",
+                  flush=True)
+            return
+        with open(stamp, "w") as f:
+            f.write(digest + "\n")
+        print("AUDIO-MACOS: helper rebuilt OK.", flush=True)
+    except Exception as exc:
+        print("AUDIO-MACOS: helper rebuild error: %r" % exc,
+              flush=True)
+
+
 class AudioTap:
     """Main-process handle: spawns the capture worker, reads results.
     Recreates the worker automatically if it dies (rate-limited).
@@ -849,10 +904,28 @@ class AudioTap:
         self._last_spawn = 0.0
         self.shared = None
         self.proc = None
+        # keep the compiled helper in sync with its source (macOS):
+        # recompiles only when audio-macos.swift's hash changed.
+        ensure_mac_helper_built()
         self._spawn_worker()
         # good citizenship: reap orphans left by dead previous sessions
         # (skipped while a scan is running; harmless otherwise)
         reap_orphan_workers()
+        # startup visibility: make it obvious WHEN system audio is not
+        # going to work, instead of the user discovering flat visuals.
+        if sys.platform.startswith("darwin") and _macos_ok():
+            if _find_mac_helper() is None:
+                print("=" * 62, flush=True)
+                print("SYSTEM AUDIO: OFF — microphone fallback only.", flush=True)
+                print("The macOS audio helper (dazzle_audio) was not found.", flush=True)
+                print("Build it with:  ./install.sh   (or, for a rebuild,", flush=True)
+                print("./refresh-mac-audio.sh). If a build failed, see", flush=True)
+                print("dazzle/native/bin/build.log for the compiler errors.", flush=True)
+                print("=" * 62, flush=True)
+            else:
+                print("SYSTEM AUDIO: helper found — macOS system-audio "
+                      "capture available (needs Screen Recording "
+                      "permission).", flush=True)
 
     def _spawn_worker(self):
         """Replace the current worker. Kills the old process first so

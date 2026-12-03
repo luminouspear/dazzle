@@ -1,0 +1,141 @@
+# dazzle/vismanage.py
+# Visualization lifecycle: loading, next/prev/new, per-part and warp
+# setters, throttled writes, save-as, and hot reload. Functions
+# receive the App instance; this module never imports app.py.
+
+import os
+import sys
+import time
+import random
+
+from .constants import WRITE_THROTTLE, NEW_TEMPLATE, VIS_DIR
+from .windowing import persist_state
+
+
+def load_index(app, index, reseed=True):
+    vis = app.lib.load(index)
+    if vis is not None:
+        app.vis = vis
+        app.vis_index = index
+        app.current_path = app.lib.files[index][0]
+        app.sel_part = 0
+        app._sync_modes_to_vis()
+        app._preset_cursor = None
+        if reseed:
+            pinned = vis.get("seed")
+            if isinstance(pinned, (int, float)):
+                app.seed = int(pinned)
+            else:
+                app.seed = random.randint(1, 1000000)
+        app.clear_canvas()
+        if app.editor_open:
+            app.editor.build()
+        if hasattr(app, "perf_reset"):
+            app.perf_reset()   # blank perf stats: screenshots show only this scene
+        print("Loaded [%d] %s" % (index, vis["name"]))
+        persist_state(app)
+    # note: scenes with persistent CPU state (etch pens, comet
+    # agents) detect the clear via the blanked FBO / empty levels
+    # and self-populate in their next update_cpu call.
+
+
+def next_visualization(app):
+    names = app.lib.names()
+    if names:
+        load_index(app, (app.vis_index + 1) % len(names))
+
+
+def prev_visualization(app):
+    names = app.lib.names()
+    if names:
+        load_index(app, (app.vis_index - 1) % len(names))
+
+
+def new_visualization(app):
+    path = app.lib.next_free_name()
+    app.lib.write(path, NEW_TEMPLATE)
+    idx = app.lib.index_of(path)
+    if idx is not None:
+        load_index(app, idx)
+    import subprocess
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(path)  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except OSError as e:
+        print("Could not open editor (%s)." % e)
+
+
+def set_warp(app, key, v):
+    app.vis["warp"][key] = round(v, 4)
+    app.write_current()
+
+
+def set_param(app, key, v):
+    if app.sel_part < len(app.vis["parts"]):
+        app.vis["parts"][app.sel_part]["params"][key] = round(v, 4)
+        app.write_current()
+
+
+def set_hue(app, v):
+    if app.sel_part < len(app.vis["parts"]):
+        app.vis["parts"][app.sel_part]["hue"] = round(v, 3)
+        app.write_current()
+
+
+def set_scene_param(app, key, v):
+    if "params" in app.vis:
+        app.vis["params"][key] = round(v, 4)
+        app.write_current()
+
+
+def write_current(app, force=False):
+    now = time.time()
+    if not force and now - app.last_write < WRITE_THROTTLE:
+        return
+    app.last_write = now
+    try:
+        if app.current_path:
+            app.lib.write(app.current_path, app.vis)
+            app.lib.touch(app.vis_index)
+    except OSError as e:
+        print("Write failed: %s" % e)
+
+
+def start_save_as(app):
+    app.saving_as = True
+    app.save_buf = ""
+
+
+def commit_save_as(app):
+    name = "".join(ch for ch in app.save_buf.strip()
+                   if ch.isalnum() or ch in "-_ ")
+    app.saving_as = False
+    if not name:
+        return
+    app.vis["name"] = name
+    path = os.path.join(VIS_DIR, name.replace(" ", "_") + ".json")
+    app.lib.write(path, app.vis)
+    idx = app.lib.index_of(path)
+    if idx is not None:
+        app.vis_index = idx
+        app.current_path = path
+        app.lib.touch(idx)
+    if app.editor_open:
+        app.editor.build()
+    print("Saved as %s" % path)
+    persist_state(app)
+
+
+def poll_hot_reload(app):
+    for i in app.lib.check_reload():
+        if i == app.vis_index and not app.editor_open:
+            vis = app.lib.load(i)
+            if vis is not None:
+                app.vis = vis
+                print("Hot-reloaded %s" % vis["name"])
+        elif i == app.vis_index and app.editor_open:
+            app.lib.touch(i)

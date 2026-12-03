@@ -1,0 +1,1474 @@
+{
+  "clock": {
+    "_last": {
+      "blink": true,
+      "colon_x": 20,
+      "colon_y": 20,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    },
+    "builtin01_hyper_tunnel.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "centered",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    },
+    "builtin02_comet_lines.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "centered",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    },
+    "builtin03_pipe_dreams.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin04_fractal_flight.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin05_starfield_vortex.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "builtin06_nebula_lightshow.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin07_flying_stars.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin08_aurora_drift.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin09_laser_rave.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin10_plasma_swirl.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "builtin11_etch_a_sketch.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": true
+    },
+    "builtin12_vortex_storm_2.json": {
+      "blink": false,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Noto Sans",
+      "format": "am/pm large",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 12,
+      "opacity": 100,
+      "placement": "centered",
+      "scale": 1.31,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin13_nebula_ribbons.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin14_nebula_bloom.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin15_plasma_warp.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin16_plasma_tide.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin17_synthwave_drive.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "",
+      "format": "am/pm small",
+      "hue_b": 100,
+      "hue_g": 100,
+      "hue_r": 100,
+      "kerning": 0,
+      "opacity": 100,
+      "placement": "bottom-right",
+      "scale": 1.0,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": false
+    },
+    "builtin18_sound_wave.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": false,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "24 hr",
+      "hue_b": 70,
+      "hue_g": 48,
+      "hue_r": 68,
+      "kerning": 8,
+      "opacity": 52,
+      "placement": "bottom-right",
+      "scale": 0.5,
+      "size_date": 100,
+      "size_main": 100,
+      "size_sub": 100,
+      "visible": true
+    },
+    "builtin19_kaleidoscope.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin20_big_brother.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Savate",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": 28,
+      "opacity": 72,
+      "placement": "bottom-right",
+      "scale": 0.52,
+      "size_date": 140,
+      "size_main": 144,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin21_vortex_storm.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "builtin22_black_hole.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin23_matrix.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin24_mystify.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin25_parametric_beats.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "builtin26_storm.json": {
+      "blink": true,
+      "colon_x": -2,
+      "colon_y": 20,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Roboto Mono",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": 12,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin27_hypertube.json": {
+      "blink": true,
+      "colon_x": 20,
+      "colon_y": 20,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Noto Sans",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": 12,
+      "opacity": 62,
+      "placement": "centered",
+      "scale": 0.37,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "builtin28_colorbars.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin29_dots.json": {
+      "blink": true,
+      "colon_x": 20,
+      "colon_y": 19,
+      "date": true,
+      "date_kerning": 96,
+      "font": "Savate",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": 28,
+      "opacity": 62,
+      "placement": "bottom-left",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "builtin30_digital_fire.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "user_blocks.json": {
+      "blink": true,
+      "colon_x": 20,
+      "colon_y": 20,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    },
+    "user_etch2.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": false
+    },
+    "user_glassworks.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "bottom-right",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 168,
+      "visible": true
+    },
+    "user_solitaire.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "centered",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    },
+    "user_strings.json": {
+      "blink": true,
+      "colon_x": 0,
+      "colon_y": 0,
+      "date": true,
+      "date_kerning": 0,
+      "font": "Rationale",
+      "format": "am/pm small",
+      "hue_b": 70,
+      "hue_g": 76,
+      "hue_r": 78,
+      "kerning": -28,
+      "opacity": 62,
+      "placement": "centered",
+      "scale": 0.46,
+      "size_date": 128,
+      "size_main": 120,
+      "size_sub": 164,
+      "visible": false
+    }
+  },
+  "clock_default": {
+    "blink": true,
+    "date": true,
+    "font": "Rationale",
+    "format": "am/pm small",
+    "hue_b": 70,
+    "hue_g": 76,
+    "hue_r": 78,
+    "kerning": -28,
+    "opacity": 62,
+    "placement": "bottom-right",
+    "scale": 0.46,
+    "size_date": 128,
+    "size_main": 120,
+    "size_sub": 168,
+    "visible": true
+  },
+  "defaults": {
+    "builtin01_hyper_tunnel.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin02_comet_lines.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin03_pipe_dreams.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin04_fractal_flight.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin05_starfield_vortex.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin06_nebula_lightshow.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin07_flying_stars.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin08_aurora_drift.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin09_laser_rave.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin10_plasma_swirl.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin11_etch_a_sketch.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin12_vortex_storm_2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin13_nebula_ribbons.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin14_nebula_bloom.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin15_plasma_warp.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin16_plasma_tide.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin17_synthwave_drive.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin18_sound_wave.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin19_kaleidoscope.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin20_big_brother.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin21_vortex_storm.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin22_black_hole.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin23_matrix.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin24_mystify.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin25_parametric_beats.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin26_storm.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin27_hypertube.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin28_colorbars.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin29_dots.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin30_digital_fire.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "user_blocks.json": {
+      "filter": 0,
+      "indices": [
+        1,
+        2,
+        1,
+        2,
+        0,
+        0
+      ],
+      "label": "",
+      "overrides": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    },
+    "user_etch2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "user_glassworks.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "user_solitaire.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "user_strings.json": {
+      "filter": 0,
+      "indices": [
+        3,
+        0,
+        1,
+        1,
+        0,
+        3
+      ],
+      "label": "",
+      "overrides": [
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ]
+    }
+  },
+  "global_favorites": {},
+  "scene_presets": {
+    "builtin01_hyper_tunnel.json": {
+      "3": {
+        "clock": {
+          "blink": true,
+          "date": true,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "centered",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 164,
+          "visible": true
+        },
+        "filter": 2,
+        "indices": [
+          3,
+          0,
+          0,
+          1,
+          3,
+          0
+        ],
+        "label": "Rings, -, Square, Groove, Warp, Steady",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin04_fractal_flight.json": {
+      "1": {
+        "filter": 2,
+        "indices": [
+          3,
+          0,
+          1,
+          0,
+          1,
+          1
+        ],
+        "label": "Still, -, Standard, Off, Calm, Rotate",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin07_flying_stars.json": {
+      "3": {
+        "clock": {
+          "blink": true,
+          "colon_x": 0,
+          "colon_y": 0,
+          "date": true,
+          "date_kerning": 0,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "bottom-right",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 168,
+          "visible": false
+        },
+        "filter": 27,
+        "indices": [
+          0,
+          0,
+          1,
+          1,
+          3,
+          3
+        ],
+        "label": "Dots, -, Nebula, Normal, Ludicrous, Angled",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin11_etch_a_sketch.json": {
+      "3": {
+        "filter": 2,
+        "indices": [
+          0,
+          2,
+          0,
+          2,
+          2,
+          3
+        ],
+        "label": "Band rows, Single tone, Blank, Light, Med, 20",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "7": {
+        "filter": 1,
+        "indices": [
+          4,
+          1,
+          1,
+          4,
+          0,
+          1
+        ],
+        "label": "All, Mono green, Stripes, Seismo, Thin, 10",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin17_synthwave_drive.json": {
+      "3": {
+        "filter": 27,
+        "indices": [
+          7,
+          0,
+          2,
+          2,
+          0,
+          1
+        ],
+        "label": "Bridge, -, Drift, Med, Still, Pinpoint",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin18_sound_wave.json": {
+      "1": {
+        "filter": 2,
+        "indices": [
+          0,
+          0,
+          1,
+          0,
+          1,
+          1
+        ],
+        "label": "Waveform, -, Glow, Off, Gentle, Jagged",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "2": {
+        "filter": 2,
+        "indices": [
+          0,
+          0,
+          0,
+          0,
+          2,
+          0
+        ],
+        "label": "Waveform, -, None, Off, Alive, Silky",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin20_big_brother.json": {
+      "1": {
+        "clock": {
+          "blink": true,
+          "colon_x": 0,
+          "colon_y": 0,
+          "date": true,
+          "date_kerning": 0,
+          "font": "Savate",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": 28,
+          "opacity": 72,
+          "placement": "bottom-right",
+          "scale": 0.52,
+          "size_date": 140,
+          "size_main": 144,
+          "size_sub": 168,
+          "visible": false
+        },
+        "filter": 25,
+        "indices": [
+          4,
+          0,
+          3,
+          1,
+          0,
+          2
+        ],
+        "label": "Hal-9000, Recolor, Searing, Subtle, Center, 6",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "2": {
+        "clock": {
+          "blink": true,
+          "colon_x": 0,
+          "colon_y": 0,
+          "date": true,
+          "date_kerning": 0,
+          "font": "Savate",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": 28,
+          "opacity": 72,
+          "placement": "bottom-right",
+          "scale": 0.52,
+          "size_date": 140,
+          "size_main": 144,
+          "size_sub": 168,
+          "visible": false
+        },
+        "filter": 2,
+        "indices": [
+          4,
+          0,
+          0,
+          3,
+          1,
+          1
+        ],
+        "label": "Hal-9000, Recolor, Dim, Punchy, Drift, 4",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin22_black_hole.json": {
+      "1": {
+        "filter": 13,
+        "indices": [
+          4,
+          0,
+          3,
+          2,
+          3,
+          0
+        ],
+        "label": "Quasar, -, Searing, Frenzied, Wild, Weak",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "builtin29_dots.json": {
+      "1": {
+        "filter": 14,
+        "indices": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          1
+        ],
+        "label": "Med, -, Candy, Zen, Diamond, Scroll",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "user_etch2.json": {
+      "1": {
+        "clock": {
+          "blink": true,
+          "date": true,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "bottom-right",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 168,
+          "visible": true
+        },
+        "filter": 0,
+        "indices": [
+          0,
+          3,
+          0,
+          0,
+          1,
+          3
+        ],
+        "label": "Band rows, Random, Hair, Straight, Short, 40",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "4": {
+        "clock": {
+          "blink": true,
+          "date": true,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "bottom-right",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 168,
+          "visible": true
+        },
+        "filter": 15,
+        "indices": [
+          3,
+          3,
+          3,
+          1,
+          3,
+          4
+        ],
+        "label": "Plotter, Random, Bold, Faint, Long, 60",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "5": {
+        "clock": {
+          "blink": true,
+          "date": true,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "bottom-right",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 168,
+          "visible": true
+        },
+        "filter": 0,
+        "indices": [
+          5,
+          4,
+          1,
+          1,
+          1,
+          3
+        ],
+        "label": "Silky, Auto 10s, Thin, Faint, Short, 40",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "user_strings.json": {
+      "2": {
+        "filter": 22,
+        "indices": [
+          0,
+          2,
+          3,
+          0,
+          4,
+          2
+        ],
+        "label": "Sleepy, Hot, Sitar, Clean, Gold, Bars",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "3": {
+        "filter": 27,
+        "indices": [
+          0,
+          1,
+          2,
+          0,
+          1,
+          3
+        ],
+        "label": "Sleepy, Normal, Bass, Clean, Ocean, Echo",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    }
+  }
+}

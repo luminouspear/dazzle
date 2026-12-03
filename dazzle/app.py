@@ -1,0 +1,1238 @@
+# dazzle/app.py
+# Application orchestration: context/program setup, the render loop,
+# channel state, and run(). Supporting concerns live in sibling modules:
+#   windowing.py  — window, monitors, FBO factory, settings persistence
+#   input.py      — keyboard/mouse routing and the ESC ladder
+#   overlays.py   — HUD, list, quit-confirm, lyrics drawing
+#   filters.py    — global full-frame post-filters (F/D cycling)
+#   scenes/       — one self-contained module per visualization
+#   modes.py      — QWERTY mode system (options/overrides)
+#   presets.py    — scene presets + global favorites
+#   autorandom.py — music-reactive auto-randomizer
+#   vismanage.py  — visualization lifecycle (load/save/hot-reload)
+#
+# INTERACTION MODEL: five abstract channels, app-owned. Q/W/E/R/T
+# select channel 0-4; UP/DOWN adjusts the selected channel's amount
+# (persisted). Levels are smoothed audio-band signals scaled by the
+# amounts; each scene's shader interprets u_ch[5]/u_amt[5] freely.
+#
+# AUDIO POLICY: there is no synthetic idle signal anywhere. The tap
+# always returns real captured data or flat zeros — the render loop
+# never fabricates levels.
+
+import os
+import sys
+import random
+import time
+import traceback
+import ctypes
+
+import numpy as np
+import moderngl
+import pyglet
+
+from .constants import (MAX_PARTS, N_GROUPS, PARAM_SPEC, BUILTINS,
+                        ensure_builtin_files)
+from .shaders import VERT_SRC, BLIT_FRAG_SRC, SCENES
+from .schema import sanitize_vis, pack_parts_for_shader
+from .bands import BandState
+from .audio import AudioTap
+from .library import VisLibrary
+from .menu import Menu
+from .scenes import get_scene
+from . import filters as filters_mod
+from .windowing import (load_settings, save_settings, write_json,
+                        create_window, fullscreen_on_current, extent,
+                        make_fbo, persist_state, note_window_changed,
+                        reconcile_window)
+from . import input as inputmod
+from . import modes as modes_mod
+from . import presets as presets_mod
+from . import autorandom as autorandom_mod
+from . import vismanage as vismanage_mod
+from .overlays import Overlays
+from . import nowplaying
+# from .lyrics import LyricsResolver
+from . import scene_settings as ss_mod
+from . import screenshots as screenshots_mod
+from .fonts import load_editor_fonts
+from .overlays import set_overlay_bold
+from .audio import detect_tick
+from . import windowing as windowing_mod
+from .perf import PerfManager
+
+np_provider = nowplaying.np_provider
+# resolver = LyricsResolver()
+# NOTE: AudioTap is deliberately NOT created here. With the Windows
+# spawn start method, capture child processes re-import __main__,
+# which imports this module — a module-level AudioTap would spawn a
+# new capture process per child, cascading without end and starving
+# the original worker.
+
+_shutdown_requested = False
+# legacy path: part-type name -> shader index. Constant; hoisted out
+# of render() so the dict isn't rebuilt every frame.
+TYPE_INDEX = {nm: i for i, nm in enumerate(
+    ["core", "ring", "spiral", "streaks", "plasma", "sparks",
+     "petals", "shell"])}
+
+# ---- fps counter configuration ----
+# Master switch for the periodic "[fps] xxx fps | avg render" console
+# line. Set to False to silence the counter without touching the loop.
+FPS_COUNTER_ENABLED = True
+# How often the counter reports, in seconds (one window of measurement
+# per print — the window resets after each report).
+FPS_LOG_INTERVAL_S = 2.0
+
+def _on_sigint(signum, frame):
+    """Ctrl+C in the console: request a graceful shutdown instead of
+    raising KeyboardInterrupt (which can land mid-COM-call inside
+    pyglet's DirectWrite text renderer and spew a traceback)."""
+    global _shutdown_requested
+    _shutdown_requested = True
+
+
+def _restore_mirrors(app):
+    """Open mirror windows saved in settings (and added via --mirror).
+    Scheduled: runs after the deferred startup move has placed the
+    master window."""
+    names = app.settings.get("mirrors") or []
+    main_dev = windowing_mod.current_monitor_name(app)
+    opened = 0
+    for name in names:
+        if not isinstance(name, str) or not name:
+            continue
+        if name == main_dev:
+            continue   # never mirror the master's own monitor
+        win = windowing_mod.create_mirror_window(app, name)
+        if win is not None:
+            app.mirrors[name] = win
+            opened += 1
+    if opened:
+        print("[diag] restored %d mirror window(s)" % opened)
+
+
+class App:
+    # ---- paint-loop error rate limiting (see on_window_draw) ----
+    _paint_err_count = 0        # failures since last report
+    _paint_err_last = 0.0       # monotonic time of last report
+    def __init__(self):
+        self._was_silent = False
+        self._silent_since = None
+        self.settings = load_settings()
+        self.scene_settings = ss_mod.load_scene_settings()
+        self.lib = VisLibrary()
+        ss_mod.seed_defaults(self.scene_settings, self.lib)
+
+        # ---- auto-randomizer state (single source of truth) ----
+        # modes: "off" | "variations" (A: re-roll configs in current
+        # scene) | "scenes" (Shift+A: hop to new scenes).
+        stored_mode = self.settings.get("auto_random_mode")
+        if stored_mode in ("off", "variations", "scenes"):
+            self.auto_mode = stored_mode
+        else:
+            # legacy boolean setting
+            self.auto_mode = ("variations"
+                              if self.settings.get("auto_random") else "off")
+        self.settings["auto_random_mode"] = self.auto_mode
+        self.settings["auto_random"] = self.auto_mode != "off"
+        self._auto_slow = 0.0
+        self._auto_battery = 0.0
+        self._auto_last_fire = -1e9
+        self._auto_last_dbg = 0.0
+        self.mirrors = {}   # device_name -> mirror window
+        load_editor_fonts()
+
+        # audio capture — created here (post-__main__-guard), never at
+        # module level; settings pass through so "audio_device" is
+        # actually honored by the worker
+        self.tap = AudioTap(self.settings)
+
+        set_overlay_bold(bool(self.settings.get("editor_bold", False)))
+        self.toast_text = ""
+        self.toast_until = 0.0
+        self.pending_hold = None     # armed by input.py for hold-to-save
+        self._preset_cursor = None
+        self._fav_cursor = None
+
+        # restore last visualization (by filename, fallback: index 0)
+        last_vis = self.settings.get("last_visualization")
+        start_index = 0
+        if last_vis:
+            base = os.path.basename(str(last_vis))
+            for i, (path, _) in enumerate(self.lib.files):
+                if os.path.basename(path) == base:
+                    start_index = i
+                    break
+        self.vis = sanitize_vis(BUILTINS[0])
+        self.vis_index = start_index
+        self.current_path = (self.lib.files[start_index][0]
+                             if self.lib.files else None)
+        if self.lib.files and start_index < len(self.lib.files):
+            vis = self.lib.load(start_index)
+            if vis is not None:
+                self.vis = vis
+
+        # ---- core state ----
+        self.decay = 0.95
+        self.beat_flash = 0.6
+        self.show_hud = bool(self.settings.get("show_hud", True))
+        self.list_open = False
+        self.list_sel = 0
+        self.editor_open = False
+        self.sel_part = 0
+        self.last_write = 0.0
+        self.saving_as = False
+        self.save_buf = ""
+        self.band = BandState()
+        self.t0 = time.perf_counter()
+        self.last_dt = 1.0 / 60.0
+        self.seed = random.randint(1, 1000000)
+
+        # ---- five abstract interaction channels (legacy) ----
+        amounts = self.settings.get("channel_amounts", [1.0] * N_GROUPS)
+        try:
+            amounts = [min(3.0, max(0.0, float(a))) for a in amounts][:N_GROUPS]
+            while len(amounts) < N_GROUPS:
+                amounts.append(1.0)
+        except (TypeError, ValueError):
+            amounts = [1.0] * N_GROUPS
+        self.channel_amounts = amounts
+        self.channel_levels = [0.0] * N_GROUPS
+        self.sel_channel = 0
+
+        # ---- mode system (state owned here; logic in modes.py) ----
+        # modes[i] = index of the selected mode for scene option i
+        # overrides[i] = fine-tuned value or None (None = use modes[i])
+        self.modes = []
+        self.overrides = []
+        self.sel_mode = 0
+
+        # ---- global post-filters ----
+        # index 0 = passthrough (skip the pass entirely); programs are
+        # compiled lazily on first use, one VAO rebound per active filter.
+        self.filters = filters_mod
+        self.filter_index = int(self.settings.get("filter", 0) or 0)
+        if not (0 <= self.filter_index < len(self.filters.FILTERS)):
+            self.filter_index = 0
+        self.filter_progs = [None] * len(self.filters.FILTERS)
+        self.filter_vao = None
+        self.filter_prog_idx = -1
+
+        # ---- misc UI state ----
+        self.last_click_time = 0.0
+        self.last_click_pos = (0, 0)
+        self.drag_state = None       # armed on left press; drives window drag
+        self.confirm_quit = False
+        self.confirm_stamp = 0.0
+        # self.lyrics_mode = False
+        self.sync_offset = 0.0
+        self.last_track_key = None
+        self.dim_uniform = 0.0
+        self._screenshot_requested = False   # consumed at end of render()
+        self._screenshot_last = 0.0          # monotonic time of last shot
+        # self.resolver = resolver             # lyrics resolver (module global)
+        
+        # ---- mouse auto-hide ----
+        # Seconds of pointer inactivity before the cursor is hidden;
+        # any mouse event makes it visible again instantly.
+        self.MOUSE_IDLE_HIDE_S = 3.0
+        self._mouse_last_active = time.perf_counter()
+        self._mouse_hidden = False
+
+        # ---- window (delegated to windowing) ----
+        self.win, self.restored_fullscreen, self.target_monitor = \
+            create_window(self)
+
+        # live window-tracking state (create_window populates it; this
+        # fallback keeps the attributes defined in every code path)
+        if not hasattr(self, "win_geom"):
+            self.win_geom = {"pos": None, "size": None,
+                             "monitor": None, "last_change": 0.0}
+            self._persist_pending = False
+
+        # ---- GL context & programs ----
+        self.ctx = moderngl.create_context()
+         # Presentation pacing is decided once by apply_fps_limit().
+        # No raw WGL swap-interval handling anymore.
+
+                                    
+        self.prog = None          # legacy monolith, compiled on demand
+        self.blit = self.ctx.program(vertex_shader=VERT_SRC,
+                                     fragment_shader=BLIT_FRAG_SRC)
+        self.quad = self.ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1],
+                                             dtype="f4").tobytes())
+        # the fullscreen quad never changes: upload once, never per frame
+        self.quad.write(np.array([-1, -1, 1, -1, -1, 1, 1, 1],
+                                 dtype="f4").tobytes())
+        self.vao = None           # rebuilt per program (lazy)
+        self._vao_prog = None
+        self.blit_vao = self.ctx.vertex_array(self.blit,
+                                              [(self.quad, "2f", "in_pos")])
+
+        w, h = self.win.get_framebuffer_size()
+        self.ping = make_fbo(self.ctx, w, h)
+        self.pong = make_fbo(self.ctx, w, h)
+        self.size = (w, h)
+
+        self.overlays = Overlays()
+        # self.editor = EditorPanel(self)
+        self.editor = Menu(self)
+        self.apply_fps_limit()
+        self.perf = PerfManager(self)
+        
+        if self.restored_fullscreen:
+            # Enter fullscreen via the MANUAL WS_POPUP path, after the
+            # deferred startup move has landed on the remembered monitor.
+            # pyglet's set_fullscreen is broken here (frozen GL buffer,
+            # corner clip) and is never used by this codebase.
+            pyglet.clock.schedule_once(
+                lambda dt: fullscreen_on_current(self), 1.2)
+    # ------------- scene & program helpers -------------
+    def current_scene_obj(self):
+        sid = self.vis.get("scene")
+        if isinstance(sid, int):
+            return None                    # legacy numeric scene id
+        obj = get_scene(sid)
+        return obj if (obj is not None and obj.interactive) else None
+
+    def _extent(self):
+        """Half-extents of the scene coordinate space, delegating to
+        windowing.extent (uv = v_uv - 0.5, x aspect-scaled)."""
+        return extent(self)
+
+    def _legacy_program(self):
+        """Compile the legacy monolith shader lazily — only needed for
+        old JSONs with numeric scene ids / parts visualizations.
+        Also keeps self.vao bound to THIS program: the ported-scene
+        path rebinds self.vao to each scene's own program, so after
+        visiting any ported scene the legacy path must rebind too —
+        moderngl's VertexArray.render() uses the program the VAO was
+        created with, and rendering through a foreign VAO silently
+        draws nothing (the 'frozen last frame' bug)."""
+        if self.prog is None:
+            from .shaders import FRAG_SRC
+            self.prog = self.ctx.program(vertex_shader=VERT_SRC,
+                                         fragment_shader=FRAG_SRC)
+        if self.vao is None or \
+                getattr(self, "_vao_prog", None) is not self.prog:
+            self.vao = self.ctx.vertex_array(
+                self.prog, [(self.quad, "2f", "in_pos")])
+            self._vao_prog = self.prog
+        return self.prog
+
+    # ------------- window event shims (delegating) -------------
+    def on_window_draw(self):
+        if _shutdown_requested:
+            pyglet.app.exit()
+            return
+        try:
+            self.render(self.last_dt)
+        except Exception:
+            # We are inside a WM_PAINT ctypes callback: letting this
+            # raise means Python prints a full traceback on EVERY
+            # repaint (33 MB of log in one session). Catch here,
+            # report at most once per 5 seconds.
+            App._paint_err_count += 1
+            now = time.monotonic()
+            if now - App._paint_err_last > 5.0:
+                traceback.print_exc()
+                print("!! on_window_draw: render failed x%d "
+                      "(further repeats suppressed 5s)"
+                      % App._paint_err_count, flush=True)
+                App._paint_err_count = 0
+                App._paint_err_last = now
+
+    def on_key(self, symbol, modifiers):
+        return inputmod.on_key(self, symbol, modifiers)
+
+    def on_window_key_release(self, symbol, modifiers):
+        return inputmod.on_key_release(self, symbol, modifiers)
+
+    def on_text(self, text):
+        inputmod.on_text(self, text)
+
+    def _mouse_activity(self):
+        """Any mouse interaction: show the cursor and reset the
+        idle timer used by the auto-hide."""
+        self._mouse_last_active = time.perf_counter()
+        if self._mouse_hidden:
+            self._mouse_hidden = False
+            try:
+                self.win.set_mouse_visible(True)
+            except Exception:
+                pass
+
+    def on_mouse_press(self, x, y, button, modifiers):
+        self._mouse_activity()
+        return inputmod.on_mouse_press(self, x, y, button, modifiers)
+
+    def on_mouse_drag(self, x, y, dx, dy, buttons, modifiers):
+        self._mouse_activity()
+        inputmod.on_mouse_drag(self, x, y, dx, dy, buttons, modifiers)
+
+    def on_mouse_motion(self, x, y, dx, dy):
+        self._mouse_activity()
+        inputmod.on_mouse_motion(self, x, y, dx, dy)
+
+    def on_mouse_scroll(self, x, y, scroll_x, scroll_y):
+        self._mouse_activity()
+        inputmod.on_mouse_scroll(self, x, y, scroll_x, scroll_y)
+        
+    def on_window_move(self, x, y):
+        note_window_changed(self)
+
+    def on_window_resize(self, w, h):
+        note_window_changed(self)
+
+    def apply_fps_limit(self):
+        """Presentation pacing, re-run after a settings change or a
+        monitor transition. Two mechanisms, with the driver's actual
+        state as the arbiter:
+          * vsync (swap interval 1): requested only when it cannot
+            undercut the user's rate (cap > refresh, or uncapped with
+            the vsync preference). Set DIRECTLY via wglSwapIntervalEXT
+            — pyglet's set_vsync is not trusted on this machine.
+          * software pacer (fixed-cadence deadlines in run()): enforces
+            the cap whenever vsync is not genuinely active.
+        Verification: the next rendered frame reads the driver's real
+        swap interval; if it disagrees, set_swap_interval retries once,
+        and if the driver still refuses, the pacer takes over."""
+        # perf tier cap override (low=30, medium=60, high=user setting)
+        tier_cap = getattr(self, "perf", None) is not None \
+            and self.perf.fps_cap
+        cap = None if bool(self.settings.get("fps_unlocked", False)) \
+            else int(self.settings.get("fps_cap", 60) or 60)
+        if tier_cap is not None and tier_cap is not False:
+            cap = min(cap, int(tier_cap)) if cap else int(tier_cap)
+        want_vsync = bool(self.settings.get("vsync", True))
+        refresh = None
+        try:
+            refresh = windowing_mod.get_refresh_rate(self.win)
+        except Exception:
+            pass
+
+        # vsync paces at 'refresh' fps. It's safe only when that
+        # can't undercut what the user asked for:
+        #   - no cap (unlock): never vsync — user wants maximum rate
+        #   - cap <= refresh: never vsync — pacer must reach the cap
+        #   - cap > refresh or cap unknown: vsync is fine IF wanted
+        #   - no cap and vsync preference: vsync ON (native refresh,
+        #     tear-free), which is also the effective pace
+        if cap is None:
+            vsync_on = want_vsync
+        elif refresh is None:
+            vsync_on = False          # can't verify it won't undercut
+        else:
+            vsync_on = want_vsync and cap > refresh
+
+        # Set the swap interval DIRECTLY on the window's context. This
+        # works only if the context is current; from the render thread
+        # (monitor/menu triggers) it always is. From __init__ it may
+        # not be — the readback in render() catches that and retries.
+        try:
+            ok = windowing_mod.set_swap_interval(1 if vsync_on else 0)
+        except Exception as e:
+            ok = False
+            print("[fps] set_swap_interval(%s) failed: %r"
+                  % (vsync_on, e), flush=True)
+        # vsync_effective=True means the pump loop's software pacer
+        # backs off because the hardware is doing the pacing. Starts
+        # provisional; render()'s readback corrects it.
+        self.vsync_effective = vsync_on and ok
+        self._vsync_want = vsync_on
+        self._vsync_pending_verify = True
+        # Remember which monitor this pacing decision was made for;
+        # render() re-runs the decision when the window moves to a
+        # monitor whose refresh rate differs.
+        try:
+            self._pacing_monitor = windowing_mod.current_monitor_name(self)
+        except Exception:
+            self._pacing_monitor = None
+        state = (vsync_on, want_vsync, cap, refresh, ok)
+        if state != getattr(self, "_last_fps_state", None):
+            self._last_fps_state = state
+            print("[fps] vsync=%s (setting=%s, cap=%s, refresh=%s, "
+                  "wgl_set=%s)" % (vsync_on, want_vsync, cap, refresh,
+                                   ok), flush=True)
+                
+    # ------------- settings save (thin delegate) -------------
+    def persist_state(self, final=False):
+        persist_state(self, final=final)
+        
+    def on_window_close(self):
+        """X button / system close: shut down cleanly instead of
+        destroying the window while the event loop keeps running."""
+        print("[diag] window close requested (X button)")
+        # The app runs a MANUAL pump loop (run() in app.py), not
+        # pyglet's event loop, so pyglet.app.exit() is a no-op here.
+        # Raise the flag the pump loop actually checks.
+        self._quit_requested = True
+        pyglet.app.exit()   # harmless; also covers a future switch
+        return pyglet.event.EVENT_HANDLED
+
+    # ------------- global post-filters -------------
+    def cycle_filter(self, direction=1):
+        """F/D: cycle the global full-frame filter and persist it."""
+        n = len(self.filters.FILTERS)
+        self.filter_index = (self.filter_index + direction) % n
+        self.settings["filter"] = self.filter_index
+        save_settings(self.settings)
+        print("Filter: %s" % self.filters.filter_name(self.filter_index))
+
+    # ------------- mode system (delegates -> modes.py) -------------
+    def _opts(self):
+        return modes_mod.opts(self)
+
+    def _sync_modes_to_vis(self):
+        modes_mod.sync_modes_to_vis(self)
+
+    def _modes_write(self):
+        modes_mod.modes_write(self)
+
+    def _mode_store(self):
+        return modes_mod.mode_store(self)
+
+    def mode_value(self, i):
+        return modes_mod.mode_value(self, i)
+
+    def mode_uniforms(self):
+        return modes_mod.mode_uniforms(self)
+
+    def mode_label(self, i):
+        return modes_mod.mode_label(self, i)
+
+    def cycle_mode(self, slot, direction=1):
+        modes_mod.cycle_mode(self, slot, direction)
+
+    def mode_adjust(self, sign):
+        return modes_mod.mode_adjust(self, sign)
+
+    def randomize_config(self):
+        modes_mod.randomize_config(self)
+
+    # ------------- presets (delegates -> presets.py) -------------
+    def _preset_store(self):
+        return presets_mod.preset_store(self)
+
+    def _preset_key(self):
+        return presets_mod.preset_key(self)
+
+    def _saved_slots(self):
+        return presets_mod.saved_slots(self)
+
+    def _auto_label(self):
+        return presets_mod.auto_label(self)
+
+    def _snapshot_config(self, with_scene=False):
+        return presets_mod.snapshot_config(self, with_scene)
+
+    def _apply_config(self, snap):
+        presets_mod.apply_config(self, snap)
+
+    def _save_ss(self):
+        presets_mod.save_ss(self)
+
+    def preset_save(self, slot):
+        presets_mod.preset_save(self, slot)
+
+    def preset_load(self, slot):
+        presets_mod.preset_load(self, slot)
+
+    def preset_step(self, direction=1):
+        presets_mod.preset_step(self, direction)
+
+    def preset_random(self):
+        presets_mod.preset_random(self)
+
+    def preset_save_global(self, slot):
+        presets_mod.preset_save_global(self, slot)
+
+    def preset_load_global(self, slot):
+        presets_mod.preset_load_global(self, slot)
+
+    def favorite_step(self, direction=1):
+        presets_mod.favorite_step(self, direction)
+
+    def _switch_to_scene(self, scene_id):
+        return presets_mod.switch_to_scene(self, scene_id)
+
+    def _favorite_get(self, bank, slot):
+        return presets_mod.favorite_get(self, bank, slot)
+
+    def favorite_apply(self, bank, slot):
+        presets_mod.favorite_apply(self, bank, slot)
+
+    def favorite_rename(self, bank, slot, text):
+        presets_mod.favorite_rename(self, bank, slot, text)
+
+    def favorite_delete(self, bank, slot):
+        presets_mod.favorite_delete(self, bank, slot)
+
+    # ------------- auto-randomizer (delegates -> autorandom.py) -----
+    def _auto_tick(self, data, now):
+        autorandom_mod.auto_tick(self, data, now)
+
+    def _auto_fire(self, reason, hop_pref=False):
+        autorandom_mod.auto_fire(self, reason, hop_pref)
+
+    def auto_set(self, mode):
+        autorandom_mod.auto_set(self, mode)
+
+    def break_auto_random(self, reason=""):
+        autorandom_mod.break_auto_random(self, reason)
+
+    def _disarm_auto(self):
+        autorandom_mod.disarm_auto(self)
+
+    def randomize_any_scene(self, auto=False):
+        autorandom_mod.randomize_any_scene(self, auto)
+
+    # ------------- visualization mgmt (-> vismanage.py) ------------
+    def load_index(self, index, reseed=True):
+        vismanage_mod.load_index(self, index, reseed)
+
+    def next_visualization(self):
+        vismanage_mod.next_visualization(self)
+
+    def prev_visualization(self):
+        vismanage_mod.prev_visualization(self)
+
+    def new_visualization(self):
+        vismanage_mod.new_visualization(self)
+
+    def set_warp(self, key, v):
+        vismanage_mod.set_warp(self, key, v)
+
+    def set_param(self, key, v):
+        vismanage_mod.set_param(self, key, v)
+
+    def set_hue(self, v):
+        vismanage_mod.set_hue(self, v)
+
+    def set_scene_param(self, key, v):
+        vismanage_mod.set_scene_param(self, key, v)
+
+    def write_current(self, force=False):
+        vismanage_mod.write_current(self, force)
+
+    def start_save_as(self):
+        vismanage_mod.start_save_as(self)
+
+    def commit_save_as(self):
+        vismanage_mod.commit_save_as(self)
+
+    def poll_hot_reload(self):
+        vismanage_mod.poll_hot_reload(self)
+
+
+    def tap_poll_throttled(self):
+        """The audio tap updates at capture-buffer rate (~20-50 Hz);
+        polling it and recomputing band values every render call wastes
+        ~95% of the work when unlocked. Cache at 50 Hz."""
+        now = time.perf_counter()
+        if now - getattr(self, "_tap_last", 0.0) > 0.02:
+            self._tap_last = now
+            self._tap_cache = self.tap.poll()
+            self._band_vals = self.band.update(
+                self.last_dt, self._tap_cache["groups"])
+        return self._tap_cache, self._band_vals
+    
+    # ------------- toasts (shared by the split modules) -------------
+    def preset_toast(self, text, seconds=None):
+        """Brief on-screen confirmation (drawn by overlays). Lifetime
+        defaults to the persisted 'toast_secs' setting (SETUP tab)."""
+        if seconds is None:
+            try:
+                seconds = float(self.settings.get("toast_secs", 2.0))
+            except (TypeError, ValueError):
+                seconds = 2.0
+        self.toast_text = text
+        self.toast_until = time.monotonic() + seconds
+
+    def _render_filter(self, src, dst, now):
+        """Run the active global filter: sample src, write dst.
+        Passthrough (index 0) is skipped by the caller entirely."""
+        idx = self.filter_index
+        src_f, src_name = self.filters.FILTERS[idx]
+        if self.filter_progs[idx] is None:
+            self.filter_progs[idx] = self.ctx.program(
+                vertex_shader=self.filters.VERT_SRC,
+                fragment_shader=src_f)
+            print("filter compiled: %s" % src_name)
+        prog = self.filter_progs[idx]
+        if self.filter_vao is None or self.filter_prog_idx != idx:
+            self.filter_vao = self.ctx.vertex_array(
+                prog, [(self.quad, "2f", "in_pos")])
+            self.filter_prog_idx = idx
+        w, h = self.size
+        src.color_attachments[0].use(0)
+        prog["u_tex"].value = 0
+        if "u_res" in prog:
+            prog["u_res"].value = (float(w), float(h))
+        if "u_time" in prog:
+            prog["u_time"].value = now
+        dst.use()
+        self.filter_vao.render(moderngl.TRIANGLE_STRIP)
+
+    # ------------- render loop -------------
+    # ---- per-stage frame timing (perf HUD, toggled with ';') ----
+    _PERF_WIN_S = 30.0          # worst-case/jitter window
+
+    def perf_reset(self):
+        self._perf = {}
+        self._perf_win = {}     # name -> [window_start, max_in_window]
+        self._perf_spk = {"frames": 0, "s16": 0, "s33": 0, "min": None}
+
+    def _perf_frame(self, secs):
+        """Per-frame stats for frame_total: spike counts, min."""
+        if not hasattr(self, "_perf_spk"):
+            self._perf_spk = {"frames": 0, "s16": 0, "s33": 0, "min": None}
+        spk = self._perf_spk
+        spk["frames"] += 1
+        if secs > 0.0166:
+            spk["s16"] += 1
+        if secs > 0.0333:
+            spk["s33"] += 1
+        if spk.get("min") is None or secs < spk["min"]:
+            spk["min"] = secs
+
+    def _perf_ema(self, name, value):
+        """EMA-smooth a per-frame stage timing (seconds), and track
+        window max/min for worst-case + jitter display."""
+        prev = self._perf.get(name)
+        if prev is None:
+            self._perf[name] = value
+        else:
+            self._perf[name] = prev + (value - prev) * 0.1
+        if not hasattr(self, "_perf_win"):
+            self._perf_win = {}
+        now_m = time.monotonic()
+        w = self._perf_win.get(name)
+        if w is None or now_m - w[0] > self._PERF_WIN_S:
+            self._perf_win[name] = [now_m, value, value]
+        else:
+            w[1] = max(w[1], value)
+            w[2] = min(w[2], value)
+
+    def render(self, dt):
+        # ---- perf HUD staging (toggled with ';') ----
+        _pf = time.perf_counter
+        _stage = {}
+        _stage["t0"] = _pf()
+        _t1 = _pf()
+        self._perf_stage = _stage
+        if not hasattr(self, "_perf"):
+            self._perf = {}
+        self.last_dt = dt
+        # monitor transition: re-decide pacing once. Probing monitor
+        # identity is a Win32 enumeration every call — throttle the
+        # probe to 2 Hz instead of every frame. Drag-to-monitor
+        # latency of 0.5s is imperceptible.
+        try:
+            _now_mono = time.monotonic()
+            if _now_mono - getattr(self, "_monprobe_last", 0.0) > 0.5:
+                self._monprobe_last = _now_mono
+                now_mon = windowing_mod.current_monitor_name(self)
+                last_mon = getattr(self, "_pacing_monitor", None)
+                if last_mon is None:
+                    self._pacing_monitor = now_mon   # first probe: record
+                elif now_mon and now_mon != last_mon:
+                    self._pacing_monitor = now_mon
+                    self.apply_fps_limit()
+        except Exception:
+            pass
+        # ---- verify the driver ACTUALLY took the vsync we asked for ----
+        # set_swap_interval is called directly, but the context may not
+        # have been current when apply_fps_limit ran (startup); read the
+        # driver's real interval, retry once, then defer to the pacer.
+        if getattr(self, "_vsync_pending_verify", False):
+            self._vsync_pending_verify = False
+            try:
+                got = windowing_mod.get_swap_interval(self.win)
+            except Exception:
+                got = None
+            want = getattr(self, "_vsync_want", False)
+            msg = None
+            if got is None:
+                # can't read the driver state -> don't trust vsync at all
+                self.vsync_effective = False
+                msg = "[fps] driver swap interval unreadable -> pacer ACTIVE"
+            elif (got >= 1) != want:
+                # disagreement: retry the direct set from THIS context
+                windowing_mod.set_swap_interval(1 if want else 0)
+                got2 = None
+                try:
+                    got2 = windowing_mod.get_swap_interval(self.win)
+                except Exception:
+                    pass
+                if got2 is not None and (got2 >= 1) == want:
+                    self.vsync_effective = want
+                    msg = ("[fps] swap interval corrected on retry "
+                           "(was %s, now %s)" % (got, got2))
+                else:
+                    # driver refuses: the pacer owns pacing at the cap
+                    self.vsync_effective = False
+                    msg = ("[fps] driver swap interval readback=%s "
+                           "(wanted %s) -> pacer ACTIVE" % (got, want))
+            else:
+                self.vsync_effective = want
+                msg = ("[fps] driver swap interval readback=%s (wanted "
+                       "%s) -> pacer STANDBY" % (got, want))
+            if msg != getattr(self, "_last_verify_msg", None):
+                self._last_verify_msg = msg
+                print(msg, flush=True)
+
+        # ---- mouse auto-hide ----
+        if not self._mouse_hidden and \
+                time.perf_counter() - self._mouse_last_active > self.MOUSE_IDLE_HIDE_S:
+            self._mouse_hidden = True
+            try:
+                self.win.set_mouse_visible(False)
+            except Exception:
+                pass
+        # window reconciliation + hot-reload polling are event-driven
+        # concerns; running them at ~2 Hz instead of every frame keeps
+        # the render loop lean without any behavioral difference
+        now_mono = time.monotonic()
+        if now_mono - getattr(self, "_poll_last", 0.0) > 0.5:
+            self._poll_last = now_mono
+            reconcile_window(self)
+            self.poll_hot_reload()
+        # self.update_lyrics()
+
+        if self.confirm_quit and time.monotonic() - self.confirm_stamp > 5.0:
+            self.confirm_quit = False
+
+        w, h = self.win.get_framebuffer_size()
+        # perf tier: internal render scale (feedback FBOs render smaller
+        # on medium/low; the present blit upscales to the window).
+        # PerfManager is created ONCE in __init__/run() — recreating it
+        # per frame re-applied fps limits every frame.
+        perf = getattr(self, "perf", None)
+        if perf is None:
+            perf = self.perf = PerfManager(self)
+        rw, rh = perf.render_size(w, h)
+        # FBO reallocation ONLY on a size change. Allocating two float
+        # RGBA textures per frame leaked gigabytes per second on macOS
+        # (deferred GL deletion) and churned the allocator everywhere.
+        if (rw, rh) != getattr(self, "size", None) or \
+                self.ping is None or self.pong is None:
+            self.ping = make_fbo(self.ctx, rw, rh)
+            self.pong = make_fbo(self.ctx, rw, rh)
+            self.size = (rw, rh)
+            print("[fbo] resized to %dx%d (perf=%s)"
+                  % (rw, rh, perf.quality), flush=True)
+
+        self.ctx.screen.viewport = (0, 0, w, h)
+
+        # the tap ALWAYS returns usable data: real levels when the
+        # capture worker delivers, flat zeros otherwise — no synthetic
+        # idle signal exists anywhere in the pipeline anymore
+        data, vals = self.tap_poll_throttled()
+        now = time.perf_counter() - self.t0
+        self._auto_tick(data, now)
+        detect_tick(self)
+
+        # ---- stale pinned audio_device watchdog ----
+        # If the pinned capture device stays silent while the OS
+        # confirms media is playing, clear the pin once and fall back
+        # to the default output (auto-heal; persists immediately).
+        # np_provider.playing() is a COM call — throttle to 1 Hz;
+        # a per-frame COM round-trip stalls the render loop.
+        if not getattr(self, "_detect", None):
+            _stale_now = time.monotonic()
+            if _stale_now - getattr(self, "_stale_chk_last", 0.0) > 1.0:
+                self._stale_chk_last = _stale_now
+                try:
+                    if self.tap.maybe_clear_stale_device(
+                            np_provider.playing()):
+                        self.persist_state()
+                except Exception:
+                    pass
+
+        # ---- channel levels: smoothed band signal x user amount ----
+        for i in range(N_GROUPS):
+            lvl = vals[i] * self.channel_amounts[i]
+            self.channel_levels[i] += (lvl - self.channel_levels[i]) \
+                                      * min(1.0, dt * 10.0)
+
+        scene_obj = self.current_scene_obj()
+
+        target_dim = 0.0
+        self.dim_uniform += (target_dim - self.dim_uniform) * min(1.0, dt * 8)
+
+        src, dst = self.ping, self.pong
+
+        if scene_obj is not None:
+            # ---- ported scene: own program, own uniforms ----
+            # NOTE: no explicit program activation — moderngl's
+            # VertexArray.render() binds the program the VAO was
+            # created with, which sidesteps Program.use()/use_program
+            # API differences between moderngl versions.
+            self.last_beat = data["beat"]
+            self.last_rms = data["rms"]
+            scene_obj.update_cpu(self, vals, dt, now)
+            self._perf_ema("cpu_sim", _pf() - _t1); _t1 = _pf()
+            prog = scene_obj.program(self.ctx)
+            if self.vao is None or getattr(self, "_vao_prog", None) is not prog:
+                self.vao = self.ctx.vertex_array(
+                    prog, [(self.quad, "2f", "in_pos")])
+                self._vao_prog = prog
+            scene_obj.bind_uniforms(prog, self, vals, data, now)
+            self._perf_ema("bind", _pf() - _t1); _t1 = _pf()
+            dst.use()
+            self.vao.render(moderngl.TRIANGLE_STRIP)
+            self._perf_ema("draw", _pf() - _t1)
+            self.ping, self.pong = dst, src
+        else:
+            # ---- legacy monolith path (numeric scene ids only) ----
+            prog = self._legacy_program()
+            src.color_attachments[0].use(0)
+            u = prog
+            u["u_prev"].value = 0
+            u["u_res"].value = (float(w), float(h))
+            u["u_time"].value = now
+            u["u_dt"].value = dt
+            u["u_beat"].value = data["beat"]
+            u["u_rms"].value = data["rms"]
+            u["u_decay"].value = self.decay
+            u["u_beat_flash"].value = self.beat_flash
+            u["u_dim"].value = self.dim_uniform
+            u["u_zoom"].value = vis["warp"]["zoom"]
+            u["u_spin"].value = vis["warp"]["spin"]
+            u["u_pull"].value = vis["warp"]["pull"]
+            u["u_hue_rot"].value = vis["warp"]["hue_rot"]
+            u["u_kaleido"].value = float(vis["warp"].get("kaleido", 0.0))
+            u["u_seed"].value = float(self.seed)
+            u["u_bv"].value = tuple(float(v) for v in vals)
+            u["u_bh"].value = tuple((self.band.hue_accum[i] + self.band.hue[i])
+                                    % 1.0 for i in range(N_GROUPS))
+            u["u_ba"].value = tuple(self.band.amount)
+            u["u_scene"].value = scene
+            u["u_s"].value = tuple(float(vis["params"][k]) for k in
+                                   ("speed", "hue", "complexity", "glow"))
+            parts = vis.get("parts", [])[:MAX_PARTS]
+            n = len(parts)
+            u["u_np"].value = n
+            u["u_pt"].value = tuple(
+                [TYPE_INDEX[p["type"]] for p in parts]
+                + [0] * (MAX_PARTS - n))
+            u["u_pb"].value = tuple(
+                [p["band"] for p in parts] + [0] * (MAX_PARTS - n))
+            u["u_ph"].value = tuple(
+                [p["hue"] for p in parts] + [0.0] * (MAX_PARTS - n))
+            pp = list(pack_parts_for_shader(parts, PARAM_SPEC, MAX_PARTS))
+            while len(pp) < MAX_PARTS:
+                pp.append((0.0, 0.0, 0.0, 0.0))
+            u["u_pp"].value = tuple(pp)
+            dst.use()
+            self.vao.render(moderngl.TRIANGLE_STRIP)
+            self.ping, self.pong = dst, src
+
+        # ---- present to screen ----
+        # Fresh frame is in self.ping (both branches swapped already).
+        # The filter samples ping, writes the filtered copy to pong,
+        # and we present pong; ping keeps the RAW scene frame so
+        # feedback scenes never read filtered history.
+        if self.filter_index != 0:
+            self._render_filter(self.ping, self.pong, now)
+            self._perf_ema("filter", _pf() - _t1); _t1 = _pf()
+            present_fbo = self.pong
+        else:
+            present_fbo = self.ping
+
+        self.ctx.screen.use()
+        present_fbo.color_attachments[0].use(0)
+        self.blit["u_tex"].value = 0
+        self.blit_vao.render(moderngl.TRIANGLE_STRIP)
+        self._perf_ema("blit", _pf() - _t1)
+
+        # (pre-overlay capture retired; live capture runs after overlays)
+        if self.confirm_quit:
+            self.overlays.draw_confirm(self)
+        elif self.editor_open:
+            self.editor.draw()
+            self.overlays.draw_clock(self)   # clock live under the menu
+        elif self.list_open:
+            self.overlays.draw_list(self)
+        else:
+            if self.show_hud:
+                self.overlays.draw_hud(self, vals, scene_obj)
+            self.overlays.draw_clock(self)
+        # ---- screenshot (Ctrl+S / Cmd+S): the screen now holds the
+        # fully composited frame (scene + filter + HUD/clock/toast
+        # overlays), so the shot matches what's presented.
+        if self._screenshot_requested:
+            self._screenshot_requested = False
+            self._screenshot_last = time.monotonic()
+            try:
+                screenshots_mod.take_screenshot(self)
+            except Exception:
+                traceback.print_exc()
+                print("!! screenshot failed — continuing", flush=True)
+        # ---- mirror windows: expose the presented frame ----
+        self.last_present_tex = present_fbo.color_attachments[0]
+        # first frame drawn: dismiss the launch splash
+        if not getattr(self, "_splash_done", False):
+            self._splash_done = True
+            try:
+                from .windowing import splash_dismiss
+                splash_dismiss()
+            except Exception:
+                pass
+        # self.ping.clear(0.0, 0.0, 0.0, 0.0)
+
+    def clear_canvas(self):
+        # alpha = 0 means "never born", so all stored ink vanishes
+        self.ping.clear(0.0, 0.0, 0.0, 0.0)
+        self.pong.clear(0.0, 0.0, 0.0, 0.0)
+
+    # # ------------- lyrics / now playing -------------
+    # def update_lyrics(self):
+    #     track = np_provider.current_track()
+    #     if not track:
+    #         return
+    #     key = (track["artist"], track["title"])
+    #     if key != self.last_track_key:
+    #         self.last_track_key = key
+    #         resolver.request(track["artist"], track["title"],
+    #                          track.get("duration"))
+    #         print("Now playing: %s — %s" % (track["artist"], track["title"]))
+
+
+def run():
+    global _shutdown_requested
+    removed = ensure_builtin_files(write_json)
+    if removed:
+        print("Removed %d stale builtin visualization file(s)." % removed)
+
+    app = App()
+    app.win.set_visible(True)
+
+    # warm-up: compile every scene program up front, one at a time,
+    # with markers — a driver stall points at a named scene instead
+    # of freezing the first frame silently.
+    from .scenes import SCENE_REGISTRY
+    for sid, obj in SCENE_REGISTRY.items():
+        try:
+            t0 = time.perf_counter()
+            obj.program(app.ctx)
+            print("warmed %-12s %.3fs" % (sid, time.perf_counter() - t0),
+                  flush=True)
+        except Exception as e:
+            print("warmup FAILED for %s: %s" % (sid, e), flush=True)
+
+    # warm-up the non-passthrough filters too (skips first-press hiccups)
+    for idx, (fname, ffrag) in enumerate(app.filters.FILTERS):
+        if ffrag is None or app.filter_progs[idx] is not None:
+            continue
+        try:
+            t0 = time.perf_counter()
+            app.filter_progs[idx] = app.ctx.program(
+                vertex_shader=app.filters.VERT_SRC, fragment_shader=ffrag)
+            print("warmed filter %-10s %.3fs"
+                  % (fname, time.perf_counter() - t0), flush=True)
+        except Exception as e:
+            print("filter warmup FAILED for %s: %s" % (fname, e), flush=True)
+
+    app.load_index(app.vis_index, reseed=True)
+    app.win.set_visible(True)
+
+    def frame(dt):
+        try:
+            if _shutdown_requested:
+                pyglet.app.exit()
+                return
+            app.render(dt)
+        except Exception:
+            traceback.print_exc()
+            print("!! render raised — clock KEPT alive for debugging",
+                  flush=True)
+            # pyglet.clock.unschedule(frame)   # disabled while debugging
+
+    # Ctrl+C: graceful shutdown instead of an asynchronous exception.
+    import signal
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError) as e:
+        print("SIGINT handler not installed (%s); Ctrl+C raises." % e)
+
+    np_provider.start()
+    print("Now-playing backend: started (GSMTC)")
+    # Focus: activation must happen INSIDE the running event loop.
+    pyglet.clock.schedule_once(lambda dt: app.win.activate(), 0.0)
+
+    # High timer resolution so the fps-cap sleeps don't overshoot
+    # by the default ~15.6ms Windows granularity (costs ~10% at low caps).
+    try:
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
+
+    app.win.switch_to()
+
+    try:
+        # ---- manual pump loop ----
+        # No pyglet.app.run(): the app dispatches events and
+        # manually renders as fast as the GPU allows. dispatch_events()
+        # keeps input and window events alive, clock.tick() runs the
+        # pyglet timers (mirrors, toasts, diagnostics).
+        win = app.win
+        prev = time.perf_counter()
+
+        # ---- freeze watchdog ----
+        import threading as _threading
+        _hb_lock = _threading.Lock()
+        _hb = {"t": time.monotonic()}
+
+        def _heartbeat():
+            with _hb_lock:
+                _hb["t"] = time.monotonic()
+
+        def _watchdog():
+            import faulthandler
+            last_dump = 0.0
+            while True:
+                time.sleep(1.0)
+                with _hb_lock:
+                    stale = time.monotonic() - _hb["t"]
+                if stale > 5.0 and time.monotonic() - last_dump > 30.0:
+                    last_dump = time.monotonic()
+                    print("[watchdog] render loop stalled %.0fs — "
+                          "dumping all thread stacks:" % stale,
+                          flush=True)
+                    faulthandler.dump_traceback(file=sys.stderr)
+
+        _threading.Thread(target=_watchdog, daemon=True).start()
+        print("[fps] pump loop alive: cap=%s unlocked=%s" % (
+            app.settings.get("fps_cap"),
+            app.settings.get("fps_unlocked")), flush=True)
+
+        # ---- fps + render-time metering (toggle + interval are
+        # module-level: FPS_COUNTER_ENABLED / FPS_LOG_INTERVAL_S) ----
+        _metering = FPS_COUNTER_ENABLED
+        _fps_frames = 0
+        _fps_t0 = prev
+        _render_ms_acc = 0.0
+        _flip_ms_acc = 0.0
+        _next_deadline = None
+
+
+        while not _shutdown_requested and not getattr(app, "_quit_requested", False):
+            win.dispatch_events()
+            pyglet.clock.tick()
+            now = time.perf_counter()
+            dt = now - prev
+            prev = now
+
+            cap = None if bool(app.settings.get("fps_unlocked", False)) \
+                else int(app.settings.get("fps_cap", 60) or 60)
+            # ---- fixed-cadence pacer ----
+            # Frames are scheduled on an absolute grid: each deadline
+            # is the previous deadline + interval, so per-frame
+            # overhead (dispatch/tick/render) is corrected by the next
+            # sleep instead of accumulating as steady undershoot.
+            if cap is None:
+                _next_deadline = None
+            else:
+                interval = 1.0 / cap
+                # Pacing mode flipped (monitor move / menu change re-ran
+                # apply_fps_limit): the old deadline grid belongs to the
+                # previous mode. Rebuild from now so the wait below can't
+                # chase a stale target and spin.
+                _eff = getattr(app, "vsync_effective", False)
+                if _eff is not getattr(app, "_last_pace_mode", None):
+                    app._last_pace_mode = _eff
+                    _next_deadline = None
+                    prev = time.perf_counter()   # keep dt sane across flip
+                now_pc = time.perf_counter()
+                if _next_deadline is None or now_pc - _next_deadline > interval:
+                    # first frame, or we fell far behind: resync
+                    _next_deadline = now_pc + interval
+                if not getattr(app, "vsync_effective", False) \
+                        and _next_deadline > now_pc:
+                    remaining = _next_deadline - time.perf_counter()
+                    if remaining > 0.001:
+                        time.sleep(remaining - 0.001)
+                    _spin_until = time.perf_counter() + 0.002
+                    while time.perf_counter() < _next_deadline:
+                        # bounded busy-wait: spin at most 2ms, then sleep
+                        # 0.5ms and re-arm. Prevents the watchdog-stall
+                        # wedge when a deadline sits far from the clock
+                        # after a pacing-mode flip.
+                        if time.perf_counter() > _spin_until:
+                            time.sleep(0.0005)
+                            _spin_until = time.perf_counter() + 0.002
+                    now = time.perf_counter()
+                    dt = now - prev
+                    prev = now
+                _next_deadline += interval
+                
+            if _metering:
+                _r0 = time.perf_counter()
+            try:
+                app.render(min(dt, 0.25) if dt > 0.0 else 1.0 / 60.0)
+            except Exception:
+                traceback.print_exc()
+                print("!! render raised — pump loop continues", flush=True)
+            _render_ms = 0.0
+            _flip_ms = 0.0
+            if _metering:
+                _render_ms = (time.perf_counter() - _r0) * 1000.0
+                if getattr(app, "perf_hud", False):
+                    app._perf_ema("frame_total", _render_ms / 1000.0)
+                    app._perf_frame(_render_ms / 1000.0)
+                _f0 = time.perf_counter()
+            win.flip()
+            if _metering:
+                _flip_ms = (time.perf_counter() - _f0) * 1000.0
+                _render_ms_acc += _render_ms
+                _flip_ms_acc += _flip_ms
+                _fps_frames += 1
+                # ---- fps report: one window per print ----
+                _now = time.perf_counter()
+                if _now - _fps_t0 >= FPS_LOG_INTERVAL_S:
+                    _elapsed = _now - _fps_t0
+                    _fps = _fps_frames / _elapsed if _elapsed > 0 else 0.0
+                    _avg_ms = _render_ms_acc / _fps_frames \
+                        if _fps_frames else 0.0
+                    _avg_fl = _flip_ms_acc / _fps_frames \
+                        if _fps_frames else 0.0
+                    _scr = None
+                    try:
+                        _scr = win.screen.get_rate()
+                    except Exception:
+                        pass
+                    # print("[fps] %.1f fps | render %.2fms | "
+                    #       "flip %.2fms | screen=%s vsync=%s"
+                    #       % (_fps, _avg_ms, _avg_fl, _scr,
+                    #          getattr(app, "vsync_effective", "?")), flush=True)
+                    _fps_frames = 0
+                    _render_ms_acc = 0.0
+                    _flip_ms_acc = 0.0
+                    _fps_t0 = _now
+                    
+            _heartbeat()
+
+        if getattr(app, "_quit_requested", False) or _shutdown_requested:
+            try:
+                app.win.set_visible(False)
+            except Exception:
+                pass
+    except KeyboardInterrupt:
+        print("Interrupted — shutting down.", flush=True)
+    finally:
+        _shutdown_requested = False
+        try:
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
+        try:
+            app.tap.shutdown()
+        except Exception:
+            pass
+        for name in list(getattr(app, "mirrors", {}).keys()):
+            windowing_mod.mirror_close(app, name)
+        persist_state(app, final=True)
+        print("Settings saved.")

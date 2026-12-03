@@ -1,0 +1,22 @@
+# dazzle requirements — build environment (pinned to the tested venv)
+#
+# Difference from requirements.txt: this pins the exact versions the
+# release build was produced and smoke-tested with, and adds the BUILD
+# dependencies (pyinstaller + pillow). Pillow is required by
+# build_windows.py's make_icon() — without it the exe is built
+# silently iconless.
+#
+# Recreate the build venv with:
+#   python -m venv .venv
+#   .venv\Scripts\pip install -r requirements-built.txt
+
+# ---- runtime (see requirements.txt for the loose constraints) ----
+numpy==2.5.5
+moderngl==5.13.0
+pyglet==2.1.19
+soundcard==0.4.6
+winsdk==1.0.0b10 ; sys_platform == "win32"
+
+# ---- build ----
+pyinstaller==6.22.3
+pillow>=10.0          # .ico generation for the exe icon (make_icon)

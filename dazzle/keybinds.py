@@ -1,0 +1,129 @@
+# dazzle/keybinds.py
+# Remappable key bindings: registry, persistence, capture.
+#
+# The 1..0 keys are NOT remappable (they are the 10 preset/favorite
+# slots — the Setup tab explains this). Everything else routes its
+# play-mode dispatch through binding_for(), so rebinding here takes
+# effect without code changes elsewhere.
+
+_DEFAULTS = [
+    # (action_id, label, symbol_name, mods)  mods: "", "SHIFT", "CTRL",
+    # "ALT" — stored as names so settings.json stays readable.
+    ("filter_next",   "cycle filter forward",   "F",   ""),
+    ("filter_prev",   "cycle filter back",      "D",   ""),
+    ("filter_clear",  "clear filter",           "S",   ""),
+    ("vis_next",      "next visualization",     "N",   ""),
+    ("vis_prev",      "previous visualization", "B",   ""),
+    ("list_open",     "open list",              "L",   ""),
+    ("toggle_hud",    "show/hide overlay",      "H",   ""),
+    ("lyrics",        "lyrics overlay",         "K",   ""),
+    ("toggle_clock",  "toggle clock overlay",   "C",   ""),
+    ("cycle_clock_pos", "move clock to next position", "C", "SHIFT"),
+
+    ("clear_canvas",  "clear canvas",           "SPACE", ""),
+    ("fullscreen",    "fullscreen (current monitor)", "F11", ""),
+    ("random_config", "random config",          "GRAVE", ""),
+    ("random_scene",  "random NEW scene",       "GRAVE", "SHIFT"),
+    ("random_scene_nf", "random NEW scene (no filter)", "GRAVE", "CTRL"),
+    ("preset_prev",   "previous saved config",  "MINUS", ""),
+    ("preset_next",   "next saved config",      "EQUAL", ""),
+    ("fav_prev",      "previous global favorite", "MINUS", "ALT"),
+    ("fav_next",      "next global favorite",   "EQUAL", "ALT"),
+    ("auto_vars",     "auto-random variations", "A",    ""),
+    ("auto_scenes",   "auto-random scenes",     "A",    "SHIFT"),
+    ("decay_down",    "trail decay down",       "BRACKETLEFT", ""),
+    ("decay_up",      "trail decay up",         "BRACKETRIGHT", ""),
+    ("sync_down",     "lyric sync offset -0.5s", "COMMA", ""),
+    ("sync_up",       "lyric sync offset +0.5s", "PERIOD", ""),
+]
+
+import pyglet.window.key as _K
+import json
+
+_SYM_BY_NAME = {
+    "A": 65, "B": 66, "C": 67, "D": 68, "F": 70, "H": 72, "K": 75, "L": 76,
+    "N": 78, "S": 83, "F11": 290,
+    "SPACE": 32, "MINUS": 45, "EQUAL": 61, "GRAVE": 96,
+    "BRACKETLEFT": 91, "BRACKETRIGHT": 93, "COMMA": 44, "PERIOD": 46,
+}
+_NAME_BY_SYM = {v: k for k, v in _SYM_BY_NAME.items()}
+
+_MODS_BY_NAME = {"": 0, "SHIFT": 1, "CTRL": 2, "ALT": 4}
+
+def _canon_sym(sym):
+    """Lowercase letter codes (delivered by some pyglet builds /
+    layouts) map to their uppercase registry symbol."""
+    return sym - 32 if 97 <= sym <= 122 else sym
+
+def mod_flags(name):
+    return _MODS_BY_NAME.get(name, 0)
+
+
+def key_name(sym, mods):
+    base = _NAME_BY_SYM.get(sym)
+    if base is None:
+        return None
+    for nm, fl in (("CTRL", 2), ("ALT", 4), ("SHIFT", 1)):
+        if mods & fl:
+            return nm
+    return base if not mods else None
+
+
+def bindings(app):
+    """List of [action_id, symbol_name, mods_name], defaults overlaid
+    with the user's saved overrides from settings.json."""
+    saved = app.settings.get("keybinds", {}) or {}
+    out = []
+    for aid, _label, sym, mods in _DEFAULTS:
+        d = saved.get(aid) or {}
+        out.append([aid, d.get("sym", sym), d.get("mods", mods)])
+    return out
+
+
+def lookup(app, sym, mods):
+    """Reverse lookup: symbol+mods -> action_id or None.
+    Modifiers are masked to SHIFT/CTRL/ALT ONLY — NumLock/CapsLock/
+    scroll-lock state bits from the OS must never block a bare key."""
+    print("lookup sym=%r mods=%r" % (sym, mods))   # TEMP — delete after
+    sym = _canon_sym(sym)
+    
+    mods = mods & (_K.MOD_SHIFT | _K.MOD_CTRL | _K.MOD_ALT)
+    for aid, sym_name, mods_name in bindings(app):
+        if sym_name not in _SYM_BY_NAME:
+            continue
+        if _SYM_BY_NAME[sym_name] == sym \
+                and mod_flags(mods_name) == mods:
+            return aid
+    return None
+
+def set_binding(app, aid, sym, mods_name):
+    saved = app.settings.setdefault("keybinds", {})
+    saved[aid] = {"sym": sym, "mods": mods_name}
+    app.persist_state()
+
+
+def reset_defaults(app):
+    app.settings.pop("keybinds", None)
+    app.persist_state()
+
+
+def capture_from_symbol(sym, mods):
+    """Turn a captured pyglet key event into ('NAME', 'MODS') or None
+    if the key cannot be bound."""
+    import pyglet.window.key as K
+    name = key_name(_canon_sym(sym),
+                    mods & ~(K.MOD_NUMLOCK | K.MOD_CAPSLOCK
+                             | K.MOD_SCROLLLOCK))
+    if name is None:
+        return None
+    if name in ("CTRL", "ALT", "SHIFT", "COMMAND"):
+        return None            # bare modifier: not a bindable key
+    mods_name = ""
+    for nm, fl in (("SHIFT", K.MOD_SHIFT), ("CTRL", K.MOD_CTRL),
+                   ("ALT", K.MOD_ALT)):
+        if mods & fl:
+            mods_name = (mods_name + "+" + nm) if mods_name else nm
+    # store single mod only (registry uses one); prefer highest
+    if "+" in mods_name:
+        mods_name = mods_name.split("+")[0]
+    return name, mods_name

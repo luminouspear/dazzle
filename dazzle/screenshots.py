@@ -1,0 +1,85 @@
+# dazzle/screenshots.py
+# Screenshot capture: Ctrl+S (Windows/Linux) / Cmd+S (macOS) saves the
+# currently presented frame (captured AFTER overlays/HUD draw, so the
+# image includes the HUD, clock, toast, etc. exactly as shown) as a
+# PNG in <project root>/screenshots/, named:
+#     dazzle_screenshot_YYYYMMDD_0001.png
+# with the index incrementing through the day (0002, 0003, ...) based
+# on the highest index already on disk for today's date.
+#
+# The screen back buffer is 8-bit RGBA, so no float conversion is
+# needed here — read, flip vertically (GL origin is bottom-left), and
+# write. Output is written with a minimal built-in PNG encoder — no
+# external imaging dependency.
+
+import os
+import re
+import struct
+import zlib
+import datetime
+
+import numpy as np
+
+DIR_NAME = "screenshots"
+PREFIX = "dazzle_screenshot_"
+
+def _shots_dir():
+    """<project root>/screenshots, created on demand. The project root
+    is the parent of this package directory (where settings.json lives)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    path = os.path.join(root, DIR_NAME)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+def _next_path(directory):
+    """Next free dazzle_screenshot_YYYYMMDD_NNNN.png for today,
+    resuming after the highest index already saved today."""
+    today = datetime.date.today().strftime("%Y%m%d")
+    pat = re.compile(r"^" + PREFIX + today + r"_(\d{4})\.png$")
+    highest = 0
+    try:
+        for name in os.listdir(directory):
+            m = pat.match(name)
+            if m:
+                highest = max(highest, int(m.group(1)))
+    except OSError:
+        pass
+    return os.path.join(
+        directory, "%s%s_%04d.png" % (PREFIX, today, highest + 1))
+
+def write_png(path, width, height, rgba):
+    """Minimal PNG writer: 8-bit RGBA (color type 6), no per-row
+    filtering, single zlib-compressed IDAT."""
+    stride = width * 4
+    rows = np.zeros((height, stride + 1), dtype=np.uint8)
+    rows[:, 1:] = np.frombuffer(rgba, dtype=np.uint8).reshape(height, stride)
+    raw = rows.tobytes()
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", ihdr)
+           + chunk(b"IDAT", zlib.compress(raw, 6))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
+
+def take_screenshot(app):
+    """Read the window's back buffer (the fully composited frame:
+    scene + global filter + overlays), flip vertically, and save as
+    the next daily PNG. Called from app.render() AFTER the overlay
+    pass, inside the GL context thread."""
+    directory = _shots_dir()
+    path = _next_path(directory)
+    w, h = app.win.get_framebuffer_size()
+    # RGBA, 1-byte alignment so there is no stride padding.
+    data = app.ctx.screen.read(components=4, alignment=1)
+    arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
+    arr = arr[::-1]            # flip vertically for PNG
+    write_png(path, w, h, arr.tobytes())
+    app.preset_toast("SCREENSHOT SAVED")
+    print("Screenshot saved: %s" % path, flush=True)

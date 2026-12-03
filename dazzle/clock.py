@@ -1,0 +1,695 @@
+# dazzle/clock.py
+# Optional clock overlay. Per-scene settings live in scene_settings.json
+# under "clock": { "<vis_filename>": {cfg} }. Rendering mirrors the HUD
+# strategy: labels are drawn into an offscreen texture at most 1 Hz (and
+# on any settings change), then only the text's bounding box is blitted
+# 1:1 to the screen each frame — the per-frame cost is a tiny textured
+# quad, regardless of scene shader load.
+
+import os
+import struct
+import time as _time
+import datetime
+
+import numpy as np
+import pyglet
+
+FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "assets", "fonts", "clock")
+
+# nominal point sizes at 1080p; scaled by (h / 1080) * user scale
+_TIME_PX = 144.0
+_SUB_PX = 32.0
+_MARGIN_PX = 20.0          # distance from the screen edge
+_GAP_PX = 16.0             # time <-> am/pm and time <-> date gap
+_PAD_PX = 8.0              # blit-rect padding around the text
+
+PLACEMENTS = ["bottom-right", "bottom-left", "top-right", "top-left",
+              "centered"]
+FORMATS = ["am/pm small", "24 hr", "am/pm large"]
+
+_FALLBACK_FAMILY = "Sometype Mono"
+
+DEFAULTS = {
+    "visible": False,
+    "date": True,
+    "blink": True,
+    "placement": "bottom-right",
+    "format": "am/pm small",
+    "font": "",                # family name; "" -> fallback mono
+    "scale": 1.0,              # 0.25 .. ~1.72, grows from corner/center
+    "size_main": 100,          # % of base 144pt time size
+    "size_sub": 100,           # % of base 32pt am/pm size
+    "size_date": 100,          # % of base 32pt date size
+    "kerning": 0,              # -100 .. +100, extra tracking px at 144pt
+    "date_kerning": 0,         # -100 .. +100, extra tracking px, date row
+    "colon_x": 0,              # -20 .. +20 px, nudge the ':' horizontally
+    "colon_y": 0,              # -20 .. +20 px, nudge the ':' vertically
+    "hue_r": 100, "hue_g": 100, "hue_b": 100,   # 0..100 (%)
+    "opacity": 100,            # 0..100 (%)
+}
+
+# ------------- font discovery (startup scan) -------------
+def _family_from_ttf(path):
+    """Minimal sfnt 'name' table reader: returns the family name
+    (nameID 1), preferring the Windows (platform 3) record. Returns
+    None if anything is off — callers fall back to the file stem."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            if len(head) < 12 or head[:4] not in (
+                    b"\x00\x01\x00\x00", b"true", b"OTTO"):
+                return None
+            num_tables = struct.unpack(">H", head[4:6])[0]
+            name_off = None
+            for _i in range(num_tables):
+                rec = f.read(16)
+                if len(rec) < 16:
+                    return None
+                if rec[:4] == b"name":
+                    name_off = struct.unpack(">I", rec[8:12])[0]
+                    break
+            if name_off is None:
+                return None
+            f.seek(name_off)
+            hdr = f.read(6)
+            if len(hdr) < 6:
+                return None
+            count, str_off = struct.unpack(">HH", hdr[2:6])
+            best = None
+            for _i in range(count):
+                r = f.read(12)
+                if len(r) < 12:
+                    break
+                pid, _eid, _lid, nid, ln, off = struct.unpack(
+                    ">HHHHHH", r)
+                if nid != 1 or ln <= 0:
+                    continue
+                cur = f.tell()
+                f.seek(name_off + str_off + off)
+                raw = f.read(ln)
+                f.seek(cur)
+                try:
+                    fam = (raw.decode("utf-16-be") if pid == 3
+                           else raw.decode("latin-1")).strip()
+                except Exception:
+                    continue
+                if fam and best is None:
+                    best = fam
+                if fam and pid == 3:
+                    best = fam
+                    break
+            return best
+    except Exception:
+        return None
+
+_font_registry = None          # list of (family_name, path)
+
+def scan_fonts():
+    """Scan dazzle/assets/fonts/clock once, register each file with
+    pyglet, and build the menu list. Family name from the TTF name
+    table, or the filename minus extension when it can't be parsed."""
+    global _font_registry
+    if _font_registry is not None:
+        return _font_registry
+    reg = []
+    seen = set()
+    if os.path.isdir(FONT_DIR):
+        for fn in sorted(os.listdir(FONT_DIR)):
+            if not fn.lower().endswith((".ttf", ".otf")):
+                continue
+            path = os.path.join(FONT_DIR, fn)
+            fam = _family_from_ttf(path) or os.path.splitext(fn)[0]
+            if fam in seen:
+                continue
+            try:
+                pyglet.font.add_file(path)
+            except Exception as e:
+                print("clock font not registered %s: %s" % (fn, e),
+                      flush=True)
+                continue
+            seen.add(fam)
+            reg.append((fam, path))
+    _font_registry = reg
+    return reg
+
+def font_names():
+    return [fam for fam, _p in scan_fonts()]
+
+def fallback_name():
+    return _FALLBACK_FAMILY
+
+# ------------- per-scene config (scene_settings.json) -------------
+def _scene_key(app):
+    path = getattr(app, "current_path", None)
+    return os.path.basename(path) if path else None
+
+def get_cfg(app):
+    key = _scene_key(app)
+    store = app.scene_settings.setdefault("clock", {})
+    entry = store.get(key) if key else None
+    if not isinstance(entry, dict):
+        dflt = app.scene_settings.get("clock_default")
+        if isinstance(dflt, dict):
+            entry = dict(dflt)      # user's saved default clock
+        else:
+            # No saved default: new scenes inherit the LAST state the
+            # user left the clock in (so an OFF survives scene hops
+            # even before a default was saved). One store-wide dict.
+            entry = store.get("_last")
+            entry = dict(entry) if isinstance(entry, dict) \
+                else dict(DEFAULTS)
+        if key:
+            store[key] = entry
+    for k, v in DEFAULTS.items():        # forward-compat fill-in
+        entry.setdefault(k, v)
+    return entry
+
+def save_cfg(app):
+    # Snapshot the current scene's clock config as the store-wide
+    # "last state" — new scenes without their own entry (and without a
+    # saved clock_default) seed from this, so toggling the clock OFF
+    # and switching scenes keeps it off.
+    try:
+        key = _scene_key(app)
+        if key:
+            app.scene_settings.setdefault("clock", {})["_last"] = \
+                dict(app.scene_settings["clock"].get(key) or {})
+    except Exception:
+        pass
+    from . import scene_settings as ss_mod
+    ss_mod.save_scene_settings(app.scene_settings)
+
+def set_value(app, key, value):
+    cfg = get_cfg(app)
+    cfg[key] = value
+    save_cfg(app)
+
+def cfg_copy(app):
+    return dict(get_cfg(app))
+
+def apply_cfg(app, snap):
+    """Merge a saved clock dict (from a preset/favorite snapshot)."""
+    if not isinstance(snap, dict):
+        return
+    cfg = get_cfg(app)
+    for k in DEFAULTS:
+        if k in snap:
+            cfg[k] = snap[k]
+    save_cfg(app)
+
+def toggle(app):
+    cfg = get_cfg(app)
+    cfg["visible"] = not cfg.get("visible", False)
+    save_cfg(app)
+    app.preset_toast("CLOCK %s" % ("ON" if cfg["visible"] else "OFF"))
+
+
+def save_as_default(app):
+    """Lock the current clock config in as the default every scene
+    starts from (per-scene settings still override it). Stored under
+    scene_settings['clock_default']."""
+    app.scene_settings["clock_default"] = cfg_copy(app)
+    save_cfg(app)
+    app.preset_toast("CLOCK SAVED AS DEFAULT")
+
+
+def load_default(app):
+    """Reset this scene's clock to the saved default (or the built-in
+    DEFAULTS when none was saved). The scene entry is overwritten, so
+    any per-scene overrides are dropped."""
+    dflt = app.scene_settings.get("clock_default")
+    entry = dict(dflt) if isinstance(dflt, dict) else dict(DEFAULTS)
+    key = _scene_key(app)
+    if key:
+        app.scene_settings.setdefault("clock", {})[key] = entry
+    save_cfg(app)
+    app.preset_toast("CLOCK: %s" % ("DEFAULT LOADED" if dflt
+                                    else "FACTORY DEFAULT"))
+
+
+def cycle_placement(app):
+    """Shift+C: rotate the clock through its 5 placements (and turn
+    it visible if it isn't already — moving an invisible clock is a
+    no-op the user can't see, so show it)."""
+    cfg = get_cfg(app)
+    cur = cfg.get("placement", "bottom-right")
+    try:
+        nxt = PLACEMENTS[(PLACEMENTS.index(cur) + 1) % len(PLACEMENTS)]
+    except ValueError:
+        nxt = PLACEMENTS[0]
+    cfg["placement"] = nxt
+    if not cfg.get("visible"):
+        cfg["visible"] = True
+    save_cfg(app)
+    app.preset_toast("CLOCK: %s" % nxt.upper())
+
+# Live preview: while the menu's focus sits on a clock-settings row,
+# app._clock_preview_active is True and ClockOverlay.draw forces the
+# clock visible at bottom-left — WITHOUT touching the saved config, so
+# leaving the section simply restores the previous visibility (hidden
+# clocks stay hidden).
+
+# ------------- renderer -------------
+_BLIT_FRAG = """#version 330 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_tex;
+uniform float u_x0;        // left of the blit band, 0..1
+uniform float u_xrange;    // band width / screen width
+uniform float u_y0;        // bottom of the blit band, 0..1
+uniform float u_yrange;    // band height / screen height
+void main() {
+    frag = texture(u_tex, vec2(u_x0 + v_uv.x * u_xrange,
+                               u_y0 + v_uv.y * u_yrange));
+}
+"""
+
+_BLIT_VERT = """#version 330 core
+in vec2 in_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = in_pos * 0.5 + 0.5;
+    gl_Position = vec4(in_pos, 0.0, 1.0);
+}
+"""
+
+class ClockOverlay:
+    def __init__(self):
+        self._tex = None
+        self._fbo = None
+        self._size = None
+        self._last_sec = -1
+        self._sig = None
+        self._rect = None
+        self._blit = None            # (prog, quad, vao), built lazily
+        self._family = _FALLBACK_FAMILY
+        self._measure_cache = {}     # (ch, size) -> (cw, asc, desc)
+
+    def _ensure_blit(self, ctx):
+        if self._blit is None:
+            prog = ctx.program(vertex_shader=_BLIT_VERT,
+                               fragment_shader=_BLIT_FRAG)
+            quad = ctx.buffer(np.array(
+                [-1, -1, 1, -1, -1, 1, 1, 1], dtype="f4").tobytes())
+            vao = ctx.vertex_array(prog, [(quad, "2f", "in_pos")])
+            self._blit = (prog, quad, vao)
+        return self._blit
+
+    def _mk_label(self, text, size, color, anchor_x="left"):
+        return pyglet.text.Label(
+            text, font_name=self._family, font_size=size, dpi=96,
+            x=-10000, y=-10000, color=color,
+            anchor_x=anchor_x, anchor_y="bottom")
+
+    def _measure(self, ch, size, color):
+        """Glyph metrics, memoized per (char, size). The first call
+        per glyph draws a throwaway label to force layout (the FBO
+        must already be bound); afterwards rebuilds draw only the
+        final compose labels, so per-second allocation churn drops
+        sharply. No label pooling: pyglet Labels misbehave when
+        reused across rebuilds (stale vertex lists => garbled text).
+        """
+        key = (ch, size)
+        hit = self._measure_cache.get(key)
+        if hit is not None:
+            return hit
+        lab = pyglet.text.Label(
+            ch, font_name=self._family, font_size=size, dpi=96,
+            x=0, y=0, color=color,
+            anchor_x="left", anchor_y="baseline")
+        lab.draw()          # forces layout (into the bound FBO)
+        cw = int(getattr(lab, "width", 0) or 0)
+        asc = int(getattr(lab, "ascent", 0) or size)
+        desc = int(getattr(lab, "descent", 0) or 0)
+        lab.delete()
+        res = (cw or int(size * 0.62), asc, desc)
+        self._measure_cache[key] = res
+        return res
+
+    # ------------- per-second rebuild -------------
+    def _rebuild(self, app, cfg, w, h):
+        """Render the clock into the offscreen texture; returns the
+        blit rect (x0, y0, bw, bh) in GL pixel coordinates."""
+        import moderngl
+        ctx = app.ctx
+
+        # resolve family ("" or unknown -> fallback mono)
+        names = font_names()
+        fam = cfg.get("font") or ""
+        self._family = fam if fam in names else _FALLBACK_FAMILY
+        try:
+            pyglet.font.load(self._family, size=12)
+        except Exception:
+            self._family = _FALLBACK_FAMILY
+
+        k = h / 1080.0
+        scl = float(cfg.get("scale", 1.0))
+        size_main = max(8, int(round(144.0 * k * scl
+                                     * float(cfg.get("size_main", 100))
+                                     / 100.0)))
+        size_sub = max(7, int(round(32.0 * k * scl
+                                    * float(cfg.get("size_sub", 100))
+                                    / 100.0)))
+        size_date = size_sub
+        if cfg.get("date"):
+            size_date = max(7, int(round(32.0 * k * scl
+                                         * float(cfg.get("size_date", 100))
+                                         / 100.0)))
+        margin = int(round(_MARGIN_PX * k))
+        gap = int(round(_GAP_PX * k))
+        alpha = int(round(255 * max(0, min(100,
+                    int(cfg.get("opacity", 100)))) / 100.0))
+        color = (int(round(2.55 * max(0, min(100,
+                    int(cfg.get("hue_r", 100)))))),
+                 int(round(2.55 * max(0, min(100,
+                    int(cfg.get("hue_g", 100)))))),
+                 int(round(2.55 * max(0, min(100,
+                    int(cfg.get("hue_b", 100)))))),
+                 alpha)
+
+        sec = int(_time.time())
+        now = datetime.datetime.now()
+        fmt = cfg.get("format", "am/pm small")
+        # Blink: keep the real ":" glyph in the string (identical
+        # layout every beat) and make it invisible on off-beats — a
+        # space has a different advance and makes centered mode wobble.
+        blink_off = bool(cfg.get("blink")) and sec % 2 == 1
+        mer = ""
+        if fmt == "24 hr":
+            time_text = now.strftime("%H:%M")
+        elif fmt == "am/pm large":
+            time_text = now.strftime("%I:%M %p") \
+                .upper().lstrip("0")
+        else:
+            time_text = now.strftime("%I:%M").lstrip("0")
+            mer = now.strftime("%p").lower()
+
+        date_text = now.strftime("%A, %B %d, %Y") \
+            if cfg.get("date") else ""
+
+        if self._size != (w, h) or self._tex is None:
+            self._size = (w, h)
+            if self._tex is not None:
+                try:
+                    self._fbo.release()
+                    self._tex.release()
+                except Exception:
+                    pass
+            self._tex = ctx.texture((w, h), 4)
+            self._tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._fbo = ctx.framebuffer(color_attachments=[self._tex])
+
+        placement = cfg.get("placement", "bottom-right")
+        kern_base = int(cfg.get("kerning", 0))
+        kern_main = int(round(kern_base * k * float(cfg.get("scale", 1.0))
+                              * size_main / 144.0))
+        kern_sub = int(round(kern_base * k * float(cfg.get("scale", 1.0))
+                             * size_sub / 144.0))
+        # Date row has its own tracking control; falls back to the
+        # global kerning for older configs via DEFAULTS fill-in.
+        kern_date = int(round(
+            int(cfg.get("date_kerning", cfg.get("kerning", 0)))
+            * k * float(cfg.get("scale", 1.0))
+            * size_date / 144.0))
+        # ':' nudge (px at 1080p), scaled like every other px quantity
+        colon_dx = int(round(float(cfg.get("colon_x", 0)) * k * scl))
+        colon_dy = int(round(float(cfg.get("colon_y", 0)) * k * scl))
+
+        # Bind the offscreen FBO FIRST — every measurement draw below
+        # paints pixels, and if the screen is still the render target
+        # they land in the corner of the real framebuffer (the
+        # "jumbled glyph pile" flash bug).
+        self._fbo.use()
+        ctx.clear(0.0, 0.0, 0.0, 0.0)
+        ctx.viewport = (0, 0, w, h)
+
+        def _compose(text, size, kern, color):
+            """Measure each char (cached metrics — no draw), return
+            (items, width, max_ascent, max_descent). Items are tuples
+            (label, x_offset, char); fresh Labels per rebuild, deleted
+            at the end of _rebuild. Allocation churn stays low because
+            _measure no longer creates a label per character."""
+            items = []
+            x = 0
+            amax = 0
+            dmax = 0
+            for ch in text:
+                cw, asc, desc = self._measure(ch, size, color)
+                c = color
+                if blink_off and ch == ":":
+                    c = (color[0], color[1], color[2], 0)
+                lab = pyglet.text.Label(
+                    ch, font_name=self._family, font_size=size, dpi=96,
+                    x=0, y=0, color=c,
+                    anchor_x="left", anchor_y="baseline")
+                items.append((lab, x, ch))
+                x += cw + kern
+                amax = max(amax, asc)
+                dmax = max(dmax, desc)
+            if items:
+                x -= kern       # no trailing kern
+            return items, max(x, 1), max(amax, 1), dmax
+
+        main_items, tw, th_a, th_d = _compose(time_text, size_main,
+                                              kern_main, color)
+        mer_items, mw, mh_a, mh_d = (_compose(mer, size_sub, kern_sub,
+                                              color)
+                                     if mer else ([], 0, 0, 0))
+        date_items, dw, dh_a, dh_d = (_compose(date_text, size_date,
+                                               kern_date, color)
+                                      if date_text else ([], 0, 0, 0))
+
+        def _place_main(y):
+            """Position the time-line labels; the ':' gets the user's
+            nudge offsets, everything else sits on the grid."""
+            for lab, xo, ch in main_items:
+                lab.position = (x_time + xo
+                                + (colon_dx if ch == ":" else 0),
+                                y + (colon_dy if ch == ":" else 0), 0)
+
+        # ---- INK-space vertical layout ----
+        # Font metrics overstate the ink: ascent reserves headroom that
+        # digits never use, and metric descent pads below the baseline.
+        # Centering on metric boxes pushed the clock visibly off-center
+        # (unequal rectangles above/below in the screenshot). Estimate
+        # real ink extents instead: cap height ~72% of ascent; a
+        # descender ~21% of ascent, only when text HAS descenders.
+        _DESC_CHARS = "pgjqy"
+
+        def _cap(ascent):
+            return ascent * 0.72
+
+        def _desc(text, ascent):
+            return ascent * 0.21 if any(c in _DESC_CHARS
+                                        for c in text) else 0.0
+
+        cap_main = _cap(th_a)                    # digits: 0 below base
+        below_main = _desc(mer, mh_a)            # "pm" descends ('p')
+        cap_date = _cap(dh_a)
+        below_date = _desc(date_text, dh_a)      # 'y' in e.g. Friday
+        # Visual gap between the time-line ink bottom and date ink top
+        # is exactly `gap` — not metric-descent + metric-ascent paddings.
+        ink_below_time = below_main
+        date_drop = ink_below_time + gap + cap_date   # baseline delta
+        ink_h = cap_main + below_main + gap + cap_date + below_date
+
+        line_h = th_a + th_d            # metric height (blit rect use)
+        comp_w = tw + (gap + mw if mer_items else 0)
+        date_h = (th_d + dh_a + gap) if date_items else 0
+        total_h = line_h + date_h
+
+        # Edge inset: 50 px at 1080p from the nearest edges — applied
+        # per-corner so every placement keeps the same breathing room.
+        edge = int(round(50.0 * k))
+
+        # Total drawn width including the am/pm suffix; the widest of
+        # the two rows drives centering/right-flush so neither row can
+        # poke outside the composition.
+        row_w = max(comp_w, dw if date_items else 0)
+
+        # x: grow-from-corner anchoring (centered grows from center)
+        if placement.endswith("right"):
+            x_right = w - margin - edge
+            x_time = x_right - row_w
+            x_date = x_right - (dw if date_items else 0)
+        elif placement == "centered":
+            x_time = (w - row_w) // 2
+            x_date = (w - (dw if date_items else 0)) // 2
+        else:
+            x_time = margin + edge
+            x_date = margin + edge
+        # y: the TIME BASELINE, in ink space. Bottom placements: the
+        # lowest ink (descender or date bottom) clears the margin.
+        if placement.startswith("top"):
+            y_top_ink = h - margin - edge          # highest ink edge
+            y_base = y_top_ink - cap_main
+        elif placement == "centered":
+            # true vertical center: equal ink above and below
+            y_base = (h + cap_main - ink_h) // 2
+        else:
+            lowest = below_main + (date_drop + below_date
+                                   if date_items else 0.0)
+            y_base = int(margin + edge + lowest)
+
+        _place_main(y_base)
+        x_mer = x_time + tw + gap
+        for lab, xo, _ch in mer_items:
+            lab.position = (x_mer + xo, y_base, 0)   # same baseline
+        if date_items:
+            y_date = y_base - date_drop
+            for lab, xo, _ch in date_items:
+                lab.position = (x_date + xo, y_date, 0)
+
+        ctx.clear(0.0, 0.0, 0.0, 0.0)
+        for lab, _xo, _ch in main_items + mer_items + date_items:
+            lab.draw()
+
+        # ---- measured ink correction (vertical) ----
+        # The cap-height estimates above are font-dependent guesses;
+        # for centered placement measure the REAL ink bounds from the
+        # just-rendered FBO band and shift so ink is truly centered.
+        if placement == "centered":
+            try:
+                import numpy as _np
+                bx0 = max(0, min(x_time, x_date) - 4)
+                bx1 = min(w, max(x_time + comp_w,
+                                 (x_date + dw) if date_items
+                                 else x_time + comp_w) + 4)
+                # Read window must cover BOTH rows' ink — generously,
+                # since the cap estimates undershoot real glyphs (same
+                # root cause as the cropping bug). GL origin is
+                # bottom-left, so by0 must reach well below the date.
+                by0 = max(0, y_base - date_drop - dh_a * 1.2 - 24) \
+                    if date_items else max(0, y_base - th_d * 3 - 24)
+                by1 = min(h, y_base + th_a * 1.5 + 24)
+                bh = max(1, by1 - by0)
+                # components=4 is REQUIRED: the default read is RGB,
+                # and we reshape to 4 channels — without it the reshape
+                # throws, the except swallows it, and the correction
+                # silently never applies (the "off-center" bug).
+                raw = self._fbo.read(bx0, by0, bx1 - bx0, bh, components=4)
+                arr = _np.frombuffer(raw, dtype=_np.uint8)
+                arr = arr.reshape(bh, bx1 - bx0, 4)
+                rows = _np.where(arr[:, :, 3].max(axis=1) > 8)[0]
+                if len(rows):
+                    ink_mid = by0 + (int(rows[0]) + int(rows[-1])) / 2.0
+                    dy = int(round(h / 2.0 - ink_mid))
+                else:
+                    dy = 0
+            except Exception:
+                dy = 0
+            if dy:
+                y_base += dy
+                if date_items:
+                    y_date += dy
+                _place_main(y_base)
+                for lab, xo, _ch in mer_items:
+                    lab.position = (x_mer + xo, y_base, 0)
+                for lab, xo, _ch in date_items:
+                    lab.position = (x_date + xo, y_date, 0)
+                ctx.clear(0.0, 0.0, 0.0, 0.0)
+                for lab, _xo, _ch in main_items + mer_items + date_items:
+                    lab.draw()
+        ctx.screen.use()
+        ctx.viewport = (0, 0, w, h)
+        for lab, _xo, _ch in main_items + mer_items + date_items:
+            lab.delete()
+
+        # Blit rect: METRIC-based bounds + pad. Ink-ratio heuristics
+        # (0.72 cap etc.) are positioning aids only — fonts vary enough
+        # that clipping the band to estimated ink crops real glyphs.
+        # Metric ascent/descent are the true outer envelope of drawn
+        # text, so they can never crop; the cost is a slightly larger
+        # (still tiny) blit band.
+        ink_top = y_base + th_a + (mh_a if mer_items else 0)
+        ink_bot = y_base - th_d
+        if date_items:
+            ink_bot = min(ink_bot, y_date - dh_d)
+        x_left = min(x_time, x_date if date_items else x_time)
+        x_right_edge = max(x_time + comp_w,
+                           (x_date + dw) if date_items else x_time)
+        y_top = min(h, ink_top + _PAD_PX)
+        y_bot = max(0, ink_bot - _PAD_PX)
+        x0 = max(0, x_left - _PAD_PX)
+        x1 = min(w, x_right_edge + _PAD_PX)
+        return (x0, y_bot, x1 - x0, y_top - y_bot)
+
+    # ------------- per-frame entry point -------------
+    def toggle(self, app):
+        toggle(app)
+
+    def cycle_placement(self, app):
+        cycle_placement(app)
+
+    def draw(self, app):
+        cfg = get_cfg(app)
+        preview = bool(getattr(app, "_clock_preview_active", False))
+        if not cfg.get("visible") and not preview:
+            return
+        # Live preview (clock settings in focus under the menu): show
+        # at bottom-left for editing — unless the user's own placement
+        # is already top-left, then leave it there. Overridden at draw
+        # time only; the saved config is never touched, so exiting the
+        # section restores the previous visibility/placement naturally.
+        if preview and cfg.get("placement") not in ("bottom-left",
+                                                    "top-left"):
+            cfg = dict(cfg)
+            cfg["placement"] = "bottom-left"
+        # spec: the bottom-left clock hides while the HUD is visible;
+        # every other placement is independent of the H toggle. The
+        # preview ignores this rule (it's an editing aid).
+        if not preview and cfg.get("placement") == "bottom-left" \
+                and app.show_hud:
+            return
+        w, h = app.win.get_framebuffer_size()
+        sig = (cfg.get("placement"), cfg.get("format"), cfg.get("font"),
+               cfg.get("date"), cfg.get("blink"), cfg.get("scale"),
+               cfg.get("kerning"), cfg.get("size_main"),
+               cfg.get("size_sub"), cfg.get("size_date"),
+               cfg.get("hue_r"), cfg.get("hue_g"), cfg.get("hue_b"),
+               cfg.get("opacity"), cfg.get("colon_x"),
+               cfg.get("colon_y"))
+        if self._size != (w, h):
+            self._size = (w, h)
+            self._tex = None
+        sec = int(_time.time())
+        if sec != self._last_sec or sig != self._sig \
+                or self._tex is None:
+            if sig != self._sig:
+                self._measure_cache.clear()
+            self._last_sec = sec
+            self._sig = sig
+            try:
+                self._rect = self._rebuild(app, cfg, w, h)
+            except Exception:
+                import traceback
+                traceback.print_exc()
+                self._rect = None
+                return
+        rect = self._rect
+        if not rect:
+            return
+        x0, y0, bw, bh = rect
+        import moderngl
+        ctx = app.ctx
+        try:
+            ctx.enable(moderngl.BLEND)
+            ctx.blend_func = (moderngl.SRC_ALPHA,
+                              moderngl.ONE_MINUS_SRC_ALPHA)
+            prog, _quad, vao = self._ensure_blit(ctx)
+            ctx.viewport = (int(x0), int(y0), int(bw), int(bh))
+            prog["u_x0"].value = x0 / float(w)
+            prog["u_xrange"].value = bw / float(w)
+            prog["u_y0"].value = y0 / float(h)
+            prog["u_yrange"].value = bh / float(h)
+            self._tex.use(0)
+            prog["u_tex"].value = 0
+            vao.render(moderngl.TRIANGLE_STRIP)
+            ctx.viewport = (0, 0, w, h)
+            ctx.disable(moderngl.BLEND)
+        except Exception:
+            try:
+                ctx.viewport = (0, 0, w, h)
+            except Exception:
+                pass

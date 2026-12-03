@@ -1,0 +1,675 @@
+# dazzle/overlays.py
+# Screen-space UI drawn after the render pass: HUD, visualization
+# list, quit confirmation, preset toast, and the lyrics overlay.
+# Restyled to match the TUI editor: mono font, yellow/purple palette.
+# 'editor_bold' setting force-bolds ALL overlay text (accessibility).
+import time
+
+import pyglet
+
+from .constants import (APP_NAME, TEXT_COL, TEXT_DIM, VAL_COL,
+                        FRAME_COL)
+from .keybinds import bindings, _DEFAULTS
+from . import clock as clock_mod
+
+MONO = "Sometype Mono"
+
+# editor palette mapped to overlay roles
+C_TITLE   = TEXT_COL          # bright text
+C_ACCENT  = VAL_COL           # yellow: values, selection, titles
+C_HEADER  = FRAME_COL         # purple: section headers
+C_DIM     = TEXT_DIM          # legends, hints
+C_HIGHLIGHT = (140, 255, 170, 230)
+
+BAR_WIDTH = 24
+PIXELS_PER_CHAR = 7
+LIST_ROW_PITCH = 18           # px between list rows
+
+LEGEND_TITLE = "(N) Next    (B) Previous    (SPACE) Clear"
+LEGEND_PRESETS = "(-) Prev config    (+) Next config    (`) Random " \
+                 "config    (digits) Save/Load slots"
+LEGEND_GLOBAL = "(A/Shift+A) Auto-random: %s      (TAB) Editor    " \
+                "(H) Hide Overlay"
+LEGEND_MODE = ("Q/SHIFT+Q select+cycle   UP/DOWN adjust value   "
+               "LEFT/RIGHT slot   SHIFT+letter backwards")
+LEGEND_CHANNEL = ("Q-W-E-R-T-Y select channel   UP/DOWN amount   "
+                  "LEFT/RIGHT cycle")
+
+_FORCE_BOLD = False
+
+CHANNEL_NAMES = ["LOW", "LOW-MID", "MID", "HIGH-MID", "HIGH"]
+
+
+def set_overlay_bold(on):
+    global _FORCE_BOLD
+    _FORCE_BOLD = bool(on)
+
+
+def make_label(text="", font_size=11, x=0, y=0, color=C_TITLE,
+               anchor_x="left", anchor_y="center", width=None,
+               bold=True, dpi=96):
+    bold = bold or _FORCE_BOLD
+    kwargs = dict(font_size=font_size, x=x, y=y, color=color,
+                  anchor_x=anchor_x, anchor_y=anchor_y, dpi=dpi,
+                  font_name=MONO)
+    if width is not None:
+        kwargs["width"] = width
+        kwargs["multiline"] = True
+    if bold:
+        try:
+            return pyglet.text.Label(text, weight="bold", **kwargs)
+        except TypeError:
+            return pyglet.text.Label(text, bold=True, **kwargs)
+    return pyglet.text.Label(text, **kwargs)
+
+
+_HUD_BLIT_FRAG = """#version 330 core
+in vec2 v_uv;
+out vec4 frag;
+uniform sampler2D u_tex;
+uniform float u_yrange;   // band_h / screen_h: sample only the band
+void main() {
+    frag = texture(u_tex, vec2(v_uv.x, v_uv.y * u_yrange));
+}
+"""
+
+_HUD_BLIT_VERT = """#version 330 core
+in vec2 in_pos;
+out vec2 v_uv;
+void main() {
+    v_uv = in_pos * 0.5 + 0.5;
+    gl_Position = vec4(in_pos, 0.0, 1.0);
+}
+"""
+
+class Overlays:
+    _HUD_REBUILD_INTERVAL = 0.05   # HUD text rebuilds at most 20 Hz
+
+    def __init__(self):
+        self._init_labels()
+        # HUD band-blit state: the HUD occupies only a band at the top
+        # of the screen, so the offscreen texture is only that band
+        # tall and the per-frame blit covers just that band — a
+        # fraction of the pixel work of a fullscreen 1920x1080 resolve.
+        self._hud_band_h = None       # texture height in px
+        self.clock = clock_mod.ClockOverlay()
+        self._hud_blit = None         # (prog, quad, vao), built lazily
+
+    def _ensure_hud_blit(self, ctx):
+        """Own blit pipeline: clip-space passthrough quad. The HUD is
+        rendered into a full-size offscreen texture (so pyglet's
+        framebuffer-sized projection is correct), and the per-frame
+        blit covers only the bottom band, sampling that band 1:1."""
+        if self._hud_blit is None:
+            import numpy as np
+            import moderngl
+            prog = ctx.program(vertex_shader=_HUD_BLIT_VERT,
+                               fragment_shader=_HUD_BLIT_FRAG)
+            quad = ctx.buffer(np.array(
+                [-1, -1, 1, -1, -1, 1, 1, 1], dtype="f4").tobytes())
+            vao = ctx.vertex_array(prog, [(quad, "2f", "in_pos")])
+            self._hud_blit = (prog, quad, vao)
+        return self._hud_blit
+
+    def _init_labels(self):
+        """All persistent labels are created here so set_bold() can
+        rebuild them all when the accessibility bold flag flips."""
+        self.hud_label = make_label(
+            "", font_size=11, x=10, y=10, width=1400,
+            color=C_TITLE, anchor_y="bottom")
+        self.list_rows = []
+        for i in range(16):
+            sh = make_label("", font_size=13, x=41, y=619, width=700,
+                            color=(0, 0, 0, 200), anchor_y="top")
+            tx = make_label("", font_size=13, x=40, y=620, width=700,
+                            color=C_HIGHLIGHT, anchor_y="top")
+            self.list_rows.append((sh, tx))
+        self.list_header_shadow = make_label(
+            "", font_size=13, x=41, y=641, width=700,
+            color=(0, 0, 0, 200), anchor_y="top")
+        self.list_header = make_label(
+            "", font_size=13, x=40, y=642, width=700,
+            color=C_ACCENT, anchor_y="top")
+        self.confirm_label = make_label(
+            "", font_size=18, x=0, y=0, color=C_ACCENT,
+            anchor_x="center")
+        self.confirm_sub_label = make_label(
+            "", font_size=12, x=0, y=0, color=C_DIM,
+            anchor_x="center", bold=False)
+        self.toast_label = make_label(
+            "", font_size=16, x=0, y=0, color=C_ACCENT,
+            anchor_x="center")
+        # fire meter: separate label so its color can lerp white->orange
+        self.fire_label = make_label(
+            "", font_size=11, x=10, y=10, color=C_TITLE,
+            anchor_y="bottom", width=1400)
+        self.fire_frac = 0.0
+        self.fire_text = None
+        self._toast_shown = ""
+
+    def set_bold(self, on):
+        """Editor 'bold' toggle: force-bold all overlay text
+        (accessibility). Rebuilds every persistent label."""
+        set_overlay_bold(on)
+        for lab in (self.hud_label, self.toast_label,
+                    self.confirm_label, self.confirm_sub_label,
+                    self.list_header, self.list_header_shadow):
+            lab.delete()
+        for sh, tx in self.list_rows:
+            sh.delete()
+            tx.delete()
+        self._init_labels()
+
+    # ------------- HUD helpers -------------
+    @staticmethod
+    def _bar(level):
+        return "█" * int(min(level, 1.0) * BAR_WIDTH)
+
+    def _mode_pair_text(self, app, scene_obj, slot):
+        from pyglet.window import key as K
+        key_names = {K.Q: "Q", K.W: "W", K.E: "E",
+                     K.R: "R", K.T: "T", K.Y: "Y"}
+        letters = [key_names[k] for k in
+                   (K.Q, K.W, K.E, K.R, K.T, K.Y)]
+        opt = scene_obj.OPTS[slot]
+        name = opt.get("name", "?")
+        labels = opt.get("labels", [])
+        val = app.mode_value(slot)
+        pos = 0
+        values = opt.get("values", [val])
+        if values:
+            pos = min(range(len(values)),
+                      key=lambda j: abs(values[j] - val))
+        total = max(len(labels), len(values), 1)
+        counter = "(%d/%d)" % (pos + 1, total) if total > 1 else ""
+        label = labels[pos] if pos < len(labels) else "%.2f" % val
+        if label == "-":
+            hook = getattr(scene_obj, "action_slot_label", None)
+            if callable(hook):
+                label = hook(slot)
+        cursor = "> " if app.sel_mode == slot else "  "
+        return "%s(%s) %s %-11s [ %s ]" % (
+            counter.ljust(7) if counter else " " * 7,
+            letters[slot] if slot < len(letters) else "?",
+            cursor.strip(), name, label)
+
+    def draw_clock(self, app):
+        """Clock overlay: rebuilds at 1 Hz into its own offscreen
+        texture, then blits only the text's bounding box per frame."""
+        self.clock.draw(app)
+
+    # ------------- toast -------------
+    def draw_toast(self, app):
+        text = app.toast_text or ""
+        if not text or time.monotonic() >= app.toast_until:
+            self._toast_shown = ""
+            return
+        if text != self._toast_shown:
+            self.toast_label.text = text
+            self._toast_shown = text
+        w, h = app.win.get_framebuffer_size()
+        self.toast_label.x = w // 2
+        self.toast_label.y = h - 80
+        self.toast_label.draw()
+
+    @staticmethod
+    def _legend_strings(app):
+        cur = {e[0]: e for e in bindings(app)}
+
+        def k(aid):
+            e = cur.get(aid)
+            if e is None:
+                return "?"
+            return (e[2] + "+" if e[2] else "") + e[1]
+        return (
+            "(%s) next vis   (%s) prev vis   (%s) filter next   (%s) filter prev   (%s) filter clear   (%s) clock   (%s) move clock"
+            % (k("vis_next"), k("vis_prev"), k("filter_next"),
+               k("filter_prev"), k("filter_clear"), k("toggle_clock"),
+               k("cycle_clock_pos")),
+            "(%s) list   (%s) overlay   (%s) lyrics   (%s) clear canvas   (%s) fullscreen"
+            % (k("list_open"), k("toggle_hud"), k("lyrics"),
+               k("clear_canvas"), k("fullscreen")),
+        )
+    # ------------- fire meter -------------
+    def _draw_fire_meter(self, app, screen_h):
+        """The auto-random fire meter as its own tinted label, drawn
+        just under the HUD band. Color lerps white -> orange as the
+        fill fraction rises, so 'is it filling up?' is obvious."""
+        ftxt = getattr(self, "fire_text", None)
+        if not ftxt or getattr(app, "auto_mode", "off") == "off" \
+                or not getattr(app, "show_hud", True) \
+                or getattr(app, "list_open", False) \
+                or getattr(app, "editor_open", False):
+            return
+        fr = getattr(self, "fire_frac", 0.0)
+        c = (255, int(255 - 110 * fr), int(255 - 235 * fr), 230)
+        self.fire_label.text = ftxt
+        self.fire_label.color = c
+        self.fire_label.y = 10 + (getattr(self, "_hud_band_h", 0) or 0) + 6
+        self.fire_label.draw()
+
+    # ------------- quit confirmation -------------
+    def draw_confirm(self, app):
+        w, h = app.win.get_framebuffer_size()
+        cx = w // 2
+        cy = int(h * 0.5)
+        self.confirm_label.text = "Quit %s?" % APP_NAME
+        self.confirm_label.x = cx
+        self.confirm_label.y = cy
+        self.confirm_label.draw()
+        self.confirm_sub_label.text = \
+            "press ESC again to exit  ·  any other key to stay " \
+            "(auto-dismiss in 5s)"
+        self.confirm_sub_label.x = cx
+        self.confirm_sub_label.y = cy - 30
+        self.confirm_sub_label.draw()
+
+    # ------------- HUD -------------
+    def draw_hud(self, app, vals, scene_obj=None):
+        """HUD rendered into a full-size offscreen texture at most
+        20 Hz (pyglet's projection assumes the full framebuffer, so
+        the label must render at full resolution), then the bottom
+        band is blitted 1:1 each frame — no scaling, no distortion."""
+        import moderngl
+        from .constants import N_GROUPS, OPTIONS
+
+        w, h = app.win.get_framebuffer_size()
+
+        # ---- rebuild gate: 20 Hz ----
+        now = time.monotonic()
+        rebuild = now - getattr(self, "_hud_last_build", 0.0) \
+            >= self._HUD_REBUILD_INTERVAL
+        size_changed = getattr(self, "_hud_size", None) != (w, h)
+        if size_changed:
+            self._hud_size = (w, h)
+            self._hud_tex = None
+            self._hud_band_h = None
+            rebuild = True
+        if not getattr(self, "_hud_built", False):
+            rebuild = True
+
+        if rebuild:
+            self._hud_last_build = now
+            self._hud_built = True
+            try:
+                ctx = app.ctx
+                self._build_hud_label(app, vals, scene_obj)
+                # measure the band the text actually occupies
+                lines = (self.hud_label.text or "").count("\n") + 1
+                band_h = min(h, int(lines * self.hud_label.font_size
+                                    * 1.7) + 24)
+                band_h = max(32, band_h)
+                if self._hud_tex is None:
+                    self._hud_tex = ctx.texture((w, h), 4)
+                    self._hud_tex.filter = (moderngl.NEAREST,
+                                            moderngl.NEAREST)
+                    self._hud_fbo = ctx.framebuffer(
+                        color_attachments=[self._hud_tex])
+                # render the HUD text at FULL resolution: pyglet's
+                # projection is sized for the whole framebuffer, so a
+                # band-sized viewport here would compress the text.
+                self._hud_fbo.use()
+                ctx.clear(0.0, 0.0, 0.0, 0.0)
+                ctx.viewport = (0, 0, w, h)
+                self.hud_label.draw()
+                ctx.screen.use()
+                ctx.viewport = (0, 0, w, h)
+                self._hud_band_h = band_h
+                self._hud_dirty = True
+            except Exception:
+                # fallback: direct draw (previous behavior)
+                try:
+                    ctx.screen.use()
+                    ctx.viewport = (0, 0, w, h)
+                except Exception:
+                    pass
+                self._build_hud_label(app, vals, scene_obj)
+                self.hud_label.draw()
+                return
+
+        # ---- per-frame blit: 1:1 over just the HUD band ----
+        tex = getattr(self, "_hud_tex", None)
+        band_h = self._hud_band_h
+        if tex is None or band_h is None:
+            return
+        ctx = app.ctx
+        try:
+            ctx.enable(moderngl.BLEND)
+            ctx.blend_func = (moderngl.SRC_ALPHA,
+                              moderngl.ONE_MINUS_SRC_ALPHA)
+            prog, _quad, vao = self._ensure_hud_blit(ctx)
+            # viewport limits the draw to the band; u_yrange maps the
+            # quad's 0..1 v to just the bottom band_h pixels of the
+            # texture, so pixels land 1:1 with zero distortion.
+            ctx.viewport = (0, 0, w, band_h)
+            prog["u_yrange"].value = band_h / float(h)
+            tex.use(0)
+            prog["u_tex"].value = 0
+            vao.render(moderngl.TRIANGLE_STRIP)
+            ctx.viewport = (0, 0, w, h)
+            ctx.disable(moderngl.BLEND)
+            self._draw_fire_meter(app, h)
+        except Exception:
+            try:
+                ctx.viewport = (0, 0, w, h)
+            except Exception:
+                pass
+            
+                        
+    # ---- header: app name, vis index/name, filter + perf-tier tags --
+    def _hud_header_lines(self, app):
+        lines = []
+        lines.append("%s  [%d] %s" % (APP_NAME.upper(),
+                                      app.vis_index + 1,
+                                      app.vis["name"]))
+        if app.filter_index != 0:
+            lines[-1] += "   FILTER [%s]" % \
+                app.filters.filter_name(app.filter_index)
+        pf = getattr(app, "perf", None)
+        if pf is not None:
+            lines[-1] += "   PERF [%s]" % pf.hud_summary()
+        lines.append("─" * 40)
+        return lines
+
+    # ---- debug perf block (toggled with ';') -----------------------
+    def _hud_perf_debug_lines(self, app):
+        perf = getattr(app, "_perf", None)
+        if not getattr(app, "perf_hud", False) or not perf:
+            return []
+        lines = []
+        pw = getattr(app, "_perf_win", {})
+        lines.append("PERF  EMA / worst(30s) ms")
+        for nm in ("frame_total", "cpu_sim", "bind", "draw",
+                   "filter", "blit"):
+            v = perf.get(nm)
+            if v is None:
+                lines.append("  %-11s       n/a" % nm)
+                continue
+            wv = pw.get(nm)
+            wmax = "%.2f" % (wv[1] * 1000.0) if wv else "?"
+            wmin = "%.2f" % (wv[2] * 1000.0) if wv else "?"
+            lines.append("  %-11s %5.2f  %s/%s"
+                         % (nm, v * 1000.0, wmax, wmin))
+        spk = getattr(app, "_perf_spk", None)
+        if spk and spk.get("frames"):
+            cap = None
+            try:
+                cap = None if bool(app.settings.get(
+                    "fps_unlocked", False)) else int(
+                    app.settings.get("fps_cap", 60) or 60)
+            except Exception:
+                pass
+            interval = (1.0 / cap) if cap else (1.0 / 60.0)
+            ft = perf.get("frame_total", 0.0)
+            lines.append("  budget %.0f%%  of %.1fms  jit %.2f"
+                         % (ft / interval * 100.0,
+                            interval * 1000.0,
+                            max(0.0, wv[1] - wv[2]) * 1000.0
+                            if wv else 0.0))
+            lines.append("  spikes >16.6ms:%d >33ms:%d  min %.2f"
+                         % (spk["s16"], spk["s33"],
+                            (spk.get("min") or 0.0) * 1000.0))
+        return lines
+
+    # ---- auto-randomizer status + fire meter ------------------------
+    def _hud_auto_lines(self, app):
+        from . import autorandom as _ar
+        now_m = time.monotonic()
+        auto_txt = {"off": "off",
+                    "variations": "variations",
+                    "scenes": "scenes"}.get(
+            getattr(app, "auto_mode", "off"), "off")
+        reactive = app.settings.get("auto_reactive", True)
+        gap = app.settings.get("auto_interval", 10.0)
+        lines = ["AUTO-RANDOM  mode=%s react=%s gap=%.1fs"
+                 % (auto_txt, "music" if reactive else "timer", gap)]
+        self.fire_frac = None
+        self.fire_text = ""
+        if auto_txt == "off":
+            return lines
+        last = getattr(app, "_auto_last_fire", now_m)
+        age = now_m - last
+        maxage_at = gap * getattr(_ar, "AUTO_MAXAGE_FACTOR", 3.0)
+        idle_at = getattr(_ar, "AUTO_IDLE_TRIGGER_S", 4.0)
+        sil = getattr(app, "_silent_since", None)
+        remain = maxage_at - age
+        if sil is not None:
+            remain = min(remain, idle_at - (now_m - sil))
+        remain = max(0.0, remain)
+        horizon = maxage_at if sil is None else \
+            min(maxage_at, idle_at + max(
+                0.0, maxage_at - idle_at - age))
+        frac = (1.0 - remain / horizon) if horizon > 0 else 1.0
+        n = int(min(frac, 1.0) * BAR_WIDTH)
+        bar = "█" * n + "░" * (BAR_WIDTH - n)
+        self.fire_frac = min(frac, 1.0)
+        self.fire_text = "  fire %s %.1fs->%s" % (
+            bar, remain, "SCENE" if auto_txt == "scenes" else "VAR")
+        if reactive:
+            slow = getattr(app, "_auto_slow", 0.0)
+            rms = getattr(app, "last_rms", 0.0)
+            floor = getattr(_ar, "AUTO_SURGE_FLOOR", 0.015)
+            ratio = getattr(_ar, "AUTO_SURGE_RATIO", 1.15)
+            surging = (rms > slow * ratio and rms > floor)
+            bat = getattr(app, "_auto_battery", 0.0)
+            hold = getattr(_ar, "AUTO_SURGE_HOLD", 0.5)
+            n = int(min(bat / hold, 1.0) * BAR_WIDTH)
+            bbar = "█" * n + "░" * (BAR_WIDTH - n)
+            lines.append("  surge %s rms %.3f/%.3f"
+                         % ("YES " if surging else "no ", rms, slow))
+            lines.append("  batt  %s %.2f/%.2fs" % (bbar, bat, hold))
+            sil_s = "%.1fs" % (now_m - sil) if sil else "-"
+            lines.append("  silent %-5s age %.1fs" % (sil_s, age))
+        return lines
+
+    # ---- scene mode rows (Q/W/E/R/T/Y) ------------------------------
+    def _hud_mode_lines(self, app, scene_obj, wrap_chars):
+        mode_opts = getattr(scene_obj, "OPTS", None) \
+            if scene_obj is not None else None
+        if not mode_opts:
+            return []
+        import textwrap
+        lines = []
+        pairs = []
+        for slot in range(len(mode_opts)):
+            if slot == app.sel_mode:
+                pairs.append(self._mode_pair_text(app, scene_obj, slot))
+            else:
+                pairs.append(self._mode_pair_plain(app, scene_obj, slot))
+        wrapped = textwrap.wrap("  ".join(pairs), width=wrap_chars,
+                                subsequent_indent="    ",
+                                break_long_words=False,
+                                break_on_hyphens=False)
+        lines.extend(wrapped)
+        lines.append(LEGEND_MODE)
+        return lines
+
+    # ---- channel level rows (legacy EQ block) -----------------------
+    def _hud_eq_lines(self, app, vals):
+        from .constants import N_GROUPS, OPTIONS
+        lines = []
+        for i in range(N_GROUPS):
+            marker = ">" if i == app.band.sel_band else " "
+            frozen = " FROZEN" if app.band.freeze[i] else ""
+            opt_line = ""
+            if i == app.band.sel_band:
+                o = OPTIONS[app.band.sel_opt]
+                cur = {"AMOUNT": app.band.amount[i],
+                       "SENSITIVITY": app.band.sens[i],
+                       "FREEZE": "ON/OFF",
+                       "SPEED": app.band.speed[i],
+                       "HUE": app.band.hue[i]}[o]
+                opt_line = "  <- %s: %s" % (o, cur if o == "FREEZE"
+                                            else "%.2f" % cur)
+            lines.append("%2s %-8s %s  %.2f%s%s" %
+                         (marker, CHANNEL_NAMES[i], self._bar(vals[i]),
+                          vals[i], frozen, opt_line))
+        lines.append(LEGEND_CHANNEL)
+        return lines
+
+    def _build_hud_label(self, app, vals, scene_obj):
+        """Assemble HUD text and assign it to the persistent label
+        (called only on rebuild ticks)."""
+        from .constants import N_GROUPS
+
+        w, _h = app.win.get_framebuffer_size()
+        self.hud_label.width = w - 20
+        wrap_chars = max(40, (w - 20) // PIXELS_PER_CHAR)
+        show_eq = bool(app.settings.get("show_eq_in_hud", True))
+
+        # ---- header always first: lines[-1] is guaranteed valid ----
+        lines = self._hud_header_lines(app)
+
+        dbg = self._hud_perf_debug_lines(app)
+        if dbg:
+            lines.extend(dbg)
+            lines.append("─" * 40)
+
+        autolines = self._hud_auto_lines(app)
+        if autolines:
+            lines.extend(autolines)
+            lines.append("─" * 40)
+
+        if show_eq:
+            lines.append("CHANNEL LEVELS")
+            for i in range(N_GROUPS):
+                marker = ">" if i == app.sel_channel else " "
+                lines.append("%2s %-8s %s" %
+                             (marker, CHANNEL_NAMES[i],
+                              self._bar(app.channel_levels[i])))
+            lines.append("─" * 40)
+
+        leg = self._legend_strings(app)
+        lines.append("%s" % app.vis.get("name", "?"))
+        lines.append(leg[0])
+        lines.append(leg[1])
+
+        mode_lines = self._hud_mode_lines(app, scene_obj, wrap_chars)
+        if mode_lines:
+            lines.extend(mode_lines)
+        elif show_eq:
+            lines.extend(self._hud_eq_lines(app, vals))
+
+        auto_txt = {"off": "off",
+                    "variations": "variations",
+                    "scenes": "scenes"}.get(
+            getattr(app, "auto_mode", "off"), "off")
+        interval = app.settings.get("auto_interval", 10.0)
+        reactive = "music" if app.settings.get("auto_reactive", True) \
+            else "timer"
+        lines.append(LEGEND_GLOBAL % (
+            "%s/%ss/%s" % (auto_txt, interval, reactive)))
+        self.hud_label.text = "\n".join(lines)
+
+    @staticmethod
+    def _mode_pair_plain(app, scene_obj, slot):
+        letters = {0: "Q", 1: "W", 2: "E", 3: "R", 4: "T", 5: "Y"}
+        opt = scene_obj.OPTS[slot]
+        name = opt.get("name", "?")
+        labels = opt.get("labels", [])
+        val = app.mode_value(slot)
+        values = opt.get("values", [val])
+        pos = 0
+        if values:
+            pos = min(range(len(values)),
+                      key=lambda j: abs(values[j] - val))
+        label = labels[pos] if pos < len(labels) else "%.2f" % val
+        return "(%s) %s [ %s ]" % (letters.get(slot, "?"), name, label)
+
+    # ------------- visualization list -------------
+    def draw_list(self, app):
+        names = app.lib.names()
+        header = "── visualizations (UP/DOWN · ↵ load · ESC close)"
+        self.list_header_shadow.text = header
+        self.list_header.text = header
+        self.list_header_shadow.y = 641
+        self.list_header.y = 642
+        self.list_header_shadow.draw()
+        self.list_header.draw()
+
+        start = max(0, min(app.list_sel - 6, max(0, len(names) - 15)))
+        shown = 0
+        y = 620
+        for i in range(start, min(len(names), start + 15)):
+            mark = "▓▓ " if i == app.list_sel else "   "
+            cur = "  (playing)" if i == app.vis_index else ""
+            row = "%s%02d %s%s" % (mark, i + 1, names[i], cur)
+            sh, tx = self.list_rows[shown]
+            sh.text = row
+            tx.text = row
+            sh.y = y - 1
+            tx.y = y
+            sh.draw()
+            tx.draw()
+            shown += 1
+            y -= LIST_ROW_PITCH
+        if not names:
+            self.list_rows[0][0].text = "(empty — press N to create one)"
+            self.list_rows[0][1].text = "(empty — press N to create one)"
+            self.list_rows[0][0].y = 619
+            self.list_rows[0][1].y = 620
+            self.list_rows[0][0].draw()
+            self.list_rows[0][1].draw()
+
+    # ------------- lyrics overlay -------------
+    def draw_lyrics(self, app):
+        from . import nowplaying
+        from .lyrics import LyricsResolver
+        np_provider = nowplaying.np_provider
+        if not np_provider.available():
+            hint = np_provider.error or "no now-playing provider"
+            w, _ = app.win.get_framebuffer_size()
+            make_label("now-playing unavailable: %s" % hint,
+                       font_size=13, x=w // 2, y=60,
+                       anchor_x="center",
+                       color=(255, 170, 120, 220)).draw()
+            return
+        result = app.resolver.current()
+        if result is None:
+            track = np_provider.current_track() or {}
+            w, _ = app.win.get_framebuffer_size()
+            make_label("looking up lyrics…  %s — %s" %
+                       (track.get("artist", "?"),
+                        track.get("title", "?")),
+                       font_size=13, x=w // 2, y=60,
+                       anchor_x="center", color=C_DIM).draw()
+            return
+
+        pos = np_provider.current_position()
+        synced = result["synced"]
+        if synced is None and result["plain"]:
+            dur = None
+            tr = np_provider.current_track()
+            if tr:
+                dur = tr.get("duration")
+            synced = LyricsResolver.plain_spread(result["plain"], dur)
+        if not synced:
+            w, _ = app.win.get_framebuffer_size()
+            make_label("(no lyrics found for %s — %s)" %
+                       (result["artist"], result["title"]),
+                       font_size=13, x=w // 2, y=60,
+                       anchor_x="center", color=C_DIM).draw()
+            return
+
+        idx = LyricsResolver.line_at(synced, pos, app.sync_offset)
+        if idx is None:
+            return
+        line = synced[idx].text
+        nxt = synced[idx + 1].text if idx + 1 < len(synced) else ""
+
+        w, h = app.win.get_framebuffer_size()
+        cx = w // 2
+        if line:
+            make_label(line, font_size=30, x=cx, y=int(h * 0.82),
+                       anchor_x="center", color=C_TITLE).draw()
+        if nxt:
+            make_label(nxt, font_size=18, x=cx, y=int(h * 0.74),
+                       anchor_x="center", color=C_DIM,
+                       bold=False).draw()
+        make_label(
+            "%s — %s   [%s]   offset %+0.1fs (,/.)" %
+            (result["artist"], result["title"],
+             "synced" if result["synced"] else "spread",
+             app.sync_offset),
+            font_size=11, x=cx, y=int(h * 0.68), anchor_x="center",
+            color=C_DIM, bold=False).draw()

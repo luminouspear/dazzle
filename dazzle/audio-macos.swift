@@ -92,7 +92,7 @@ final class AudioTapDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         // mid-quit) the 64 KiB pipe buffer fills and this thread parks
         // instead of leaking a runaway writer.
         let data = samples.withUnsafeBytes { Data($0) }
-        _ = try? FileHandle.standardOutput.write(data)
+        _ = FileHandle.standardOutput.write(data)
     }
 
     func stop() {

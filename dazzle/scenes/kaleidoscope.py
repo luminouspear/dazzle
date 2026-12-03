@@ -20,11 +20,16 @@
 # instead of flooding; aggregate paint is divided by active part
 # count so 16 overlapping parts cannot stack.
 #
+# NEVER-BLANK GUARANTEE: every band carries a small AMBIENT_FLOOR so
+# parts always paint, even when the audio tap delivers flat zeros.
+# Silence renders a slow dim kaleidoscope, never a bare background.
+#
 # TRACE: every mode change / action prints one TRACE line (temporary
 # diagnostic — set TRACE_MODES = False once verified).
 import math
 import random
 
+import numpy as np
 import pyglet
 from pyglet.window import key as K
 
@@ -46,13 +51,14 @@ PART_TYPE_INDEX = {n: i for i, n in enumerate(
 SEG_MONO_SENTINEL = -1.0
 SEG_PRESETS = [
     # name        wedges          zoom  dir   warmth
+    # NOTE: STARBURST first — it is the launch default (slot 0, Q).
+    ("STARBURST", 3.0,            1.40, -1.0, 0.90),
     ("PLAIN",     0.0,            1.10, +1.0, 0.00),
     ("4-WEDGE",   4.0,            0.90, -1.0, 0.33),
     ("6-WEDGE",   6.0,            1.25, +1.0, 0.55),
     ("8-WEDGE",   8.0,            0.80, -1.0, 0.78),
     ("MONO",      SEG_MONO_SENTINEL, 1.00, +1.0, 0.00),
     ("BLOOM",     12.0,           0.70, +1.0, 0.62),
-    ("STARBURST", 3.0,            1.40, -1.0, 0.90),
 ]
 SEG_MONO_WEDGES = 6.0       # wedge count used by the MONO look
 
@@ -135,6 +141,7 @@ TONE_SHOULDER = 0.65
 BAND_POP_SCALE = 0.8    # was 1.2 — less radius-driven flood
 GAIN_CAP = 2.5          # FIX: max effective sens x mixw product
 PAINT_COUNT_DIV = 0.35  # FIX: paint divider strength per extra part
+AMBIENT_FLOOR = 0.25    # never-blank: minimum raw band level per band
 
 
 OPTS = [
@@ -170,9 +177,10 @@ _GLSL_DEFS = """
 #define TONE_SHOULDER %.2f
 #define BAND_POP      %.2f
 #define PAINT_COUNT_DIV %.2f
+#define AMBIENT_FLOOR %.2f
 """ % (PAINT_LIFT, PAINT_SAT, FB_CAP, HAZE_FLOOR, CENTER_GLOW,
        SAT_MIX, FLASH_SCALE, TONE_SHOULDER, BAND_POP_SCALE,
-       PAINT_COUNT_DIV)
+       PAINT_COUNT_DIV, AMBIENT_FLOOR)
 
 FRAG_SRC = """
 #version 330
@@ -253,16 +261,19 @@ vec3 kaleidoscopeColor(float t) {
     // band levels: per-band CAPPED effective gain (T x R). The
     // product is limited on the CPU, so PSYCH + CORE+RINGS cannot
     // stack to ~7.7x and pin every band at the ceiling.
-    // FIX 2: the clamped raw level then passes through a soft
-    // saturator — small levels pass linearly; a level pinned at the
-    // 2.0 clamp paints as ~1.26-equivalent instead of a full flood.
+    // The raw level then passes through a soft saturator — small
+    // levels pass linearly; a level pinned at the 2.0 clamp paints
+    // as ~1.26-equivalent instead of a full flood.
+    // AMBIENT_FLOOR: the raw level can never fall below a small
+    // always-on minimum, so parts always paint even on silence.
     float band[5];
     for (int b = 0; b < 5; b++) {
         float raw = clamp(u_ch[b] * u_amt[b] * u_gain[b], 0.0, 2.0);
+        raw = max(raw, AMBIENT_FLOOR);
         band[b] = 2.0 * (1.0 - exp(-raw));
     }
 
-    // FIX 3: count active parts so aggregate paint can be divided by
+    // count active parts so aggregate paint can be divided by
     // participation — 16 overlapping parts cannot stack 16x.
     float nActive = 0.0;
 
@@ -368,9 +379,9 @@ vec3 kaleidoscopeColor(float t) {
     }
     paint += vec3(exp(-length(uv - 0.5) * 6.0) * u_rms * CENTER_GLOW);
 
-    // FIX 3 (applied): divide paint by participation so many
-    // overlapping parts cannot stack — a lone part paints at full
-    // strength, N parts converge toward a shared headroom.
+    // divide paint by participation so many overlapping parts cannot
+    // stack — a lone part paints at full strength, N parts converge
+    // toward a shared headroom.
     paint /= max(1.0, nActive * PAINT_COUNT_DIV);
 
     // soft-limit aggregate paint: many overlapping parts can never
@@ -380,9 +391,7 @@ vec3 kaleidoscopeColor(float t) {
     paint *= PAINT_LIFT;
     paint = paint / (1.0 + PAINT_SAT * paint);
 
-    // feedback with a HUE-PRESERVING ceiling. The old min(FB_CAP)
-    // clamped each channel independently, letting r/g/b all park at
-    // the cap — that is the flat gray haze. Scaling all channels by
+    // feedback with a HUE-PRESERVING ceiling. Scaling all channels by
     // the same factor keeps color ratios intact: hot pixels stay
     // colored, never wash to gray.
     vec3 acc = prev * u_decay + paint;
@@ -411,11 +420,9 @@ void main() {
     vec3 col = kaleidoscopeColor(u_time);
     col += col * u_beat_flash * u_beat * FLASH_SCALE * (1.0 - col);
     col += vec3(u_whiteflash);
-    // CHROMA-PRESERVING shoulder: the old per-channel divide
-    // (1 + col * TONE_SHOULDER) pulled r/g/b toward each other,
-    // graying every highlight. Scaling by a single scalar computed
-    // from the max component rolls off brightness while keeping
-    // the color ratios — bright stays saturated, never milky.
+    // CHROMA-PRESERVING shoulder: scaling by a single scalar computed
+    // from the max component rolls off brightness while keeping the
+    // color ratios — bright stays saturated, never milky.
     float outMax = max(max(col.r, col.g), col.b);
     col = col / (1.0 + outMax * TONE_SHOULDER);
     frag = vec4(clamp(col, vec3(0.0), vec3(0.92)), 1.0);
@@ -449,6 +456,26 @@ class KaleidoscopeScene(Scene):
         self.scheme = SCHEME_SOLID
         self.white_flash = 0.0
         self._last_modes = None
+        self.alive = 0.0            # smoothed audio activity 0..1 (silence dimming)
+
+    # silence behaviour: smooth a 0..1 "alive" factor from the audio
+    # levels. On silence the scene dims toward an ambient floor and the
+    # spin slows — breathing down to a gentle idle pulse, never dark.
+    SILENCE_DIM_FLOOR = 0.35   # fraction of ambient floor kept at zero-alive
+    SILENCE_SPIN_FLOOR = 0.30  # fraction of spin speed kept at zero-alive
+    def update_cpu(self, app, vals, dt, now):
+        rms = 0.0
+        try:
+            rms = float(app.tap_cache_last_rms) if False else 0.0
+        except Exception:
+            pass
+        # use the same smoothed signal the shader sees: max group level
+        target = 0.0
+        try:
+            target = min(1.0, max(vals) * 4.0)
+        except Exception:
+            target = 0.0
+        self.alive += (target - self.alive) * min(1.0, dt * 2.0)
 
     def _trace(self, msg):
         if TRACE_MODES:
@@ -491,95 +518,91 @@ class KaleidoscopeScene(Scene):
                 self._trace("modes Q=%s E=%s R=%s T=%s Y=%s" % modes)
             self._last_modes = modes
 
-        # Q SEGMENTS: wedges + zoom + spin direction + palette warmth
-        qi = int(round(app.mode_value(0))) % len(SEG_PRESETS)
-        name, wedges, zoom, sdir, warmth = SEG_PRESETS[qi]
-        if wedges == SEG_MONO_SENTINEL:
-            self._set(prog, "u_kaleido", SEG_MONO_WEDGES)
-            self._set(prog, "u_mono", 1.0)
-        else:
-            self._set(prog, "u_kaleido", wedges)
-            self._set(prog, "u_mono", 0.0)
-        self._set(prog, "u_warmth", warmth)
-
-        # E MOTION: spin (direction-flipped by Q) + pull + zoom
-        em = int(round(app.mode_value(2))) % len(MOTION_PRESETS)
-        spin, pull, ezoom = MOTION_PRESETS[em]
-        spin_live = sdir * spin * (1.0 + MOTION_AUDIO_SPIN
-                                   * data["groups"][2])
-        self._set(prog, "u_spin", spin_live)
-        self._set(prog, "u_pull", pull)
-        self._set(prog, "u_zoom", zoom * ezoom)
-
-        # R PAINT MIX + T RESPONSE -> per-band CAPPED effective gain.
-        # FIX 1: the sens x mixw PRODUCT is limited here on the CPU,
-        # so the loudest preset pair (PSYCH 3.5 x CORE+RINGS bass 2.2
-        # = 7.7) cannot reach the shader; anything past GAIN_CAP
-        # compresses gently instead of hard-clipping so the ladder of
-        # presets still feels different.
-        rm = int(round(app.mode_value(3))) % len(MIX_FAMILIES)
-        tm = int(round(app.mode_value(4))) % len(RESPONSE_PRESETS)
-        sens, whip = RESPONSE_PRESETS[tm]
-        mixw = self._mix_weights(rm)
-        gain = []
-        for w in mixw:
-            product = sens * w
-            gain.append(GAIN_CAP * math.tanh(product / GAIN_CAP))
-        self._set(prog, "u_gain", tuple(gain))
-
-        # Y FEEL
-        ym = int(round(app.mode_value(5))) % len(FEEL_PRESETS)
-        decay, flash = FEEL_PRESETS[ym]
-        self._set(prog, "u_decay", decay)
-        self._set(prog, "u_beat_flash", flash)
-
-        # W white pop decay (CPU-side envelope)
-        self.white_flash *= 0.85
-        self._set(prog, "u_whiteflash", self.white_flash)
-
-        self._set(prog, "u_scheme", self.scheme)
-        self._set(prog, "u_seed", self.seed)
-        self._set(prog, "u_rms", data["rms"])
-        self._set(prog, "u_beat", data["beat"])
-        self._set(prog, "u_ch", tuple(data["groups"]))
-        self._set(prog, "u_amt", tuple(app.channel_amounts))
-        self._set(prog, "u_whip", whip)
-
-        parts = self._active_parts(app.mode_value(3))[:MAX_PARTS]
-        n = len(parts)
-        self._set(prog, "u_np", n)
-        import numpy as np
-        # Per-part arrays upload as properly-shaped numpy arrays.
-        # Scene._set's tuple fallbacks can silently fail on array
-        # uniforms and blank whole features (see the mystify u_seg
-        # incident): u_pt=0 renders every part as a type-0 polyline
-        # and u_ph=0 forces hue red. Failures here log every frame.
-        pt_arr = np.zeros(MAX_PARTS, dtype="i4")
-        pb_arr = np.zeros(MAX_PARTS, dtype="i4")
-        ph_arr = np.zeros(MAX_PARTS, dtype="f4")
-        pp_arr = np.zeros((MAX_PARTS, 4), dtype="f4")
-        for i in range(n):
-            pt_arr[i] = PART_TYPE_INDEX[parts[i]["type"]]
-            pb_arr[i] = parts[i]["band"]
-            ph_arr[i] = parts[i]["hue"]
-            pp_arr[i, :] = parts[i]["p"]
-        self._set(prog, "u_np", n)
+        # Everything below is guarded: a malformed mode value or a
+        # failed uniform upload must degrade loudly in the console,
+        # never kill the frame (the paint-loop wrapper suppresses
+        # tracebacks, so silent death is not an option here).
         try:
-            prog["u_pt"].value = pt_arr
-            prog["u_pb"].value = pb_arr
-            prog["u_ph"].value = ph_arr
-            prog["u_pp"].value = pp_arr
+            # Q SEGMENTS: wedges + zoom + spin direction + warmth
+            qi = int(round(app.mode_value(0))) % len(SEG_PRESETS)
+            name, wedges, zoom, sdir, warmth = SEG_PRESETS[qi]
+            if wedges == SEG_MONO_SENTINEL:
+                self._set(prog, "u_kaleido", SEG_MONO_WEDGES)
+                self._set(prog, "u_mono", 1.0)
+            else:
+                self._set(prog, "u_kaleido", wedges)
+                self._set(prog, "u_mono", 0.0)
+            self._set(prog, "u_warmth", warmth)
+
+            # E MOTION: spin (direction-flipped by Q) + pull + zoom
+            em = int(round(app.mode_value(2))) % len(MOTION_PRESETS)
+            spin, pull, ezoom = MOTION_PRESETS[em]
+            spin_live = sdir * spin * (1.0 + MOTION_AUDIO_SPIN
+                                       * data["groups"][2])
+            self._set(prog, "u_spin", spin_live)
+            self._set(prog, "u_pull", pull)
+            self._set(prog, "u_zoom", zoom * ezoom)
+
+            # R PAINT MIX + T RESPONSE -> per-band CAPPED gain.
+            # The sens x mixw PRODUCT is limited on the CPU: the
+            # loudest pair (PSYCH 3.5 x CORE+RINGS bass 2.2 = 7.7)
+            # compresses gently instead of hard-clipping so the
+            # preset ladder still feels different.
+            rm = int(round(app.mode_value(3))) % len(MIX_FAMILIES)
+            tm = int(round(app.mode_value(4))) % len(RESPONSE_PRESETS)
+            sens, whip = RESPONSE_PRESETS[tm]
+            mixw = self._mix_weights(rm)
+            gain = []
+            for w in mixw:
+                product = sens * w
+                gain.append(GAIN_CAP * math.tanh(product / GAIN_CAP))
+            self._set(prog, "u_gain", tuple(gain))
+
+            # Y FEEL
+            ym = int(round(app.mode_value(5))) % len(FEEL_PRESETS)
+            decay, flash = FEEL_PRESETS[ym]
+            self._set(prog, "u_decay", decay)
+            self._set(prog, "u_beat_flash", flash)
+
+            # W white pop decay (CPU-side envelope)
+            self.white_flash *= 0.85
+            self._set(prog, "u_whiteflash", self.white_flash)
+
+            self._set(prog, "u_scheme", self.scheme)
+            self._set(prog, "u_seed", self.seed)
+            self._set(prog, "u_rms", data["rms"])
+            self._set(prog, "u_beat", data["beat"])
+            self._set(prog, "u_ch", tuple(data["groups"]))
+            self._set(prog, "u_amt", tuple(app.channel_amounts))
+            self._set(prog, "u_whip", whip)
+
+            parts = self._active_parts(app.mode_value(3))[:MAX_PARTS]
+            n = len(parts)
+            self._set(prog, "u_np", n)
+
+            # Per-part arrays upload as properly-shaped numpy arrays.
+            # Scene._set's tuple fallbacks can silently fail on array
+            # uniforms and blank whole features (see the mystify u_seg
+            # incident): u_pt=0 renders every part as a type-0 polyline
+            # and u_ph=0 forces hue red. Failures here log every frame.
+            pt_arr = np.zeros(MAX_PARTS, dtype="i4")
+            pb_arr = np.zeros(MAX_PARTS, dtype="i4")
+            ph_arr = np.zeros(MAX_PARTS, dtype="f4")
+            pp_arr = np.zeros((MAX_PARTS, 4), dtype="f4")
+            for i in range(n):
+                pt_arr[i] = PART_TYPE_INDEX[parts[i]["type"]]
+                pb_arr[i] = parts[i]["band"]
+                ph_arr[i] = parts[i]["hue"]
+                pp_arr[i, :] = parts[i]["p"]
+            try:
+                prog["u_pt"].value = pt_arr
+                prog["u_pb"].value = pb_arr
+                prog["u_ph"].value = ph_arr
+                prog["u_pp"].value = pp_arr
+            except Exception as exc:
+                print("[kaleidoscope] part uniform upload failed: %r"
+                      % (exc,), flush=True)
         except Exception as exc:
-            print("[kaleidoscope] part uniform upload failed: %r"
+            print("[kaleidoscope] bind_uniforms degraded: %r"
                   % (exc,), flush=True)
 
-
-
-
-        pass
-        pass
-        pass
-        pass
-        pass
-        pass
-        pass

@@ -62,7 +62,9 @@ Requires Xcode command-line tools (free from Apple — no paid developer account
 ```bash
 git clone https://github.com/luminouspear/dazzle.git
 cd dazzle
+chmod +x install.sh 
 ./install.sh        # creates .venv, installs deps, compiles the audio helper
+chmod +x run.sh
 ./run.sh            # starts dazzle
 ```
 

@@ -32,9 +32,6 @@ TRACE_MODES = False         # temporary: prints mode/action changes
 AUTO_FOLD_IDX = 4           # E-slot index of the AUTO sentinel
 
 # --- Q CUT: (name, tri scale, wobble, band center-pull, gem odds) ---
-# scale = triangle height in screen units (smaller = finer mosaic)
-# wobble = lattice irregularity (0 = crisp triangles)
-# center-pull = how much low bands cluster toward the middle
 CUT_PRESETS = [
     # name        scale  wobble  pull   gems
     ("MOSAIC",     0.16,  0.10,   0.35,  0.18),
@@ -48,11 +45,12 @@ FOLD_PRESETS = [4, 6, 8, 12]        # AUTO is a separate sentinel index
 
 # --- R LIGHT: (brightness gain, shimmer gain) ---
 LIGHT_PRESETS = [
-    (0.80, 0.40),                   # STILL
-    (1.30, 0.80),                   # BREATH
-    (2.00, 1.30),                   # SWAY
-    (3.00, 2.00),                   # SURGE
+    (1.10, 0.90),                   # STILL
+    (1.80, 1.60),                   # BREATH
+    (2.60, 2.40),                   # SWAY
+    (3.80, 3.40),                   # SURGE
 ]
+
 
 # --- T MORPH ---
 MORPH_INTERVALS = [0.0, 8.0, 4.0, 0.0]      # NEVER/SLOW/RESTLESS/BEAT
@@ -67,27 +65,34 @@ DEPTH_PRESETS = [
 ]
 
 # --- coloring / shaping ---
+POP_SCALE = 1.230            # band pop on cell brightness
+SHIMMER_RATE = 14.0         # sparkle twinkle rate (Hz-ish)
+SHIMMER_POWER = 14.0        # sparkle sharpness (lower = more sparkles)
+BACKLIGHT = 0.40            # warm glow shining through from behind
+
 LEADING_DARK = 0.07         # leading (grout) brightness
 LEADING_W = 0.10            # leading width fraction of triangle size
-BASE_BRI = 0.42             # cell fill at zero audio
-POP_SCALE = 1.05            # band pop on cell brightness
+BASE_BRI = 0.38             # cell fill at silence (more headroom to pop)
+POP_EXP = 1.6               # band-level exponent: quiet bands stay quiet,
+                            # loud bands surge (responsiveness curve shape)
+PULSE_DEPTH = 0.55          # beat-driven global pulse on fill brightness
+PULSE_TREBLE = 0.35         # high-band triangles pulse harder on beat
 SATURATION = 0.95           # glass saturation
 GEM_HUE_GAP = 0.45          # gem accent sits this far from the band hue
 HUE_BAND_STEP = 0.13        # hue advance per frequency band (warm->cool)
 HUE_DRIFT = 0.010           # continuous hue drift (per second)
-SHIMMER_RATE = 9.0          # sparkle twinkle rate (Hz-ish)
-SHIMMER_POWER = 24.0        # sparkle sharpness (higher = rarer stars)
-BACKLIGHT = 0.34            # warm glow shining through from behind
+SHIMMER_SCALE = 5.0         # sparkle brightness multiplier
+BEAT_SPARKLE = 0.9          # extra shimmer burst on the beat itself
 SPIN_RATE = 0.05            # ambient rotation (rad/sec)
-BREATH_SCALE = 0.05         # bass radial breathing
+BREATH_SCALE = 0.035        # bass radial breathingWHITEFLASH = 0.05           # W-press / morph flash pop (kept subtle)
 WHITEFLASH = 0.10           # W-press / morph flash pop (kept subtle)
 WHITEFLASH_DECAY = 0.85     # per-frame (matches old W pop behavior)
 
 # --- tonemapping / feedback safety (lessons from kaleidoscope.py) ---
-FB_CAP = 0.80
+FB_CAP = 0.82
 HAZE_FLOOR = 0.02
 SAT_MIX = 1.10
-TONE_SHOULDER = 0.60
+TONE_SHOULDER = 0.55
 FLASH_SCALE = 0.8
 
 OPTS = [
@@ -116,12 +121,17 @@ _GLSL_DEFS = """
 #define LEADING_W      %.2f
 #define BASE_BRI       %.2f
 #define POP_SCALE      %.2f
+#define POP_EXP        %.2f
+#define PULSE_DEPTH    %.2f
+#define PULSE_TREBLE   %.2f
 #define SATURATION     %.2f
 #define GEM_HUE_GAP    %.2f
 #define HUE_BAND_STEP  %.3f
 #define HUE_DRIFT      %.4f
 #define SHIMMER_RATE   %.1f
 #define SHIMMER_POWER  %.1f
+#define SHIMMER_SCALE  %.1f
+#define BEAT_SPARKLE   %.2f
 #define BACKLIGHT      %.2f
 #define BREATH_SCALE   %.3f
 #define FB_CAP         %.2f
@@ -129,10 +139,11 @@ _GLSL_DEFS = """
 #define SAT_MIX        %.2f
 #define TONE_SHOULDER  %.2f
 #define FLASH_SCALE    %.2f
-""" % (LEADING_DARK, LEADING_W, BASE_BRI, POP_SCALE, SATURATION,
-       GEM_HUE_GAP, HUE_BAND_STEP, HUE_DRIFT, SHIMMER_RATE,
-       SHIMMER_POWER, BACKLIGHT, BREATH_SCALE, FB_CAP, HAZE_FLOOR,
-       SAT_MIX, TONE_SHOULDER, FLASH_SCALE)
+""" % (LEADING_DARK, LEADING_W, BASE_BRI, POP_SCALE, POP_EXP,
+       PULSE_DEPTH, PULSE_TREBLE, SATURATION, GEM_HUE_GAP,
+       HUE_BAND_STEP, HUE_DRIFT, SHIMMER_RATE, SHIMMER_POWER,
+       SHIMMER_SCALE, BEAT_SPARKLE, BACKLIGHT, BREATH_SCALE,
+       FB_CAP, HAZE_FLOOR, SAT_MIX, TONE_SHOULDER, FLASH_SCALE)
 
 FRAG_SRC = """
 #version 330
@@ -180,7 +191,10 @@ void main() {
     // bass radial breathing
     fc *= 1.0 + BREATH_SCALE * u_ch[0] * u_amt[0] * u_lightgain;
     lr = length(fc);
-
+    // global beat pulse: whole window swells briefly on beats
+    fc *= 1.0 + 0.018 * u_beat * u_beat * u_lightgain;
+    lr = length(fc);
+    
     // ---- equilateral triangle lattice (basis e0=(1,0) e1=(.5,.866))
     float h = u_scale;
     vec2 sk = vec2(fc.x - 0.57735 * fc.y, 1.15470 * fc.y) / h;
@@ -198,8 +212,6 @@ void main() {
     vec2 tid = cid * 2.0 + vec2(upper);
 
     // distance to the three edges of this triangle (screen units).
-    // edges: f.x = 0, f.y = 0, and the diagonal f.x+f.y = 1.
-    // gradients in skewed space are ~1/h * const; normalize by h.
     float dEdge = min(min(f.x, f.y), abs(ssum - 1.0) * 0.5) * h;
 
     // ---- per-triangle attributes ----
@@ -211,9 +223,15 @@ void main() {
     float bandF = floor(mod(r1 * 5.0
                             + (radial - 0.5) * 3.0 * u_pull + 5.0, 5.0));
     int band = int(bandF);
-    // band level with soft saturation (kaleidoscope lesson)
-    float raw = clamp(u_ch[band] * u_amt[band] * u_lightgain, 0.0, 2.0);
-    float lvl = 2.0 * (1.0 - exp(-raw));
+    // band level with soft saturation + responsiveness curve:
+    // quiet bands stay quiet, loud bands surge (POP_EXP shaping)
+    float rawlvl = clamp(u_ch[band] * u_amt[band] * u_lightgain,
+                         0.0, 2.0);
+    float lvl = 2.0 * (1.0 - exp(-pow(rawlvl, POP_EXP)));
+
+    // ---- beat pulse: global swell, high-band panes kick harder ----
+    float pulse = PULSE_DEPTH * u_beat
+                * (1.0 + PULSE_TREBLE * float(band) / 4.0);
 
     // gem accents push hue out of the band family
     float isGem = step(1.0 - u_gems, r2);
@@ -222,14 +240,16 @@ void main() {
     float hue = fract(HUE_BAND_STEP * bandF + u_seed * 0.618
                       + HUE_DRIFT * u_time + hoff);
 
-    // ---- posterized flat fill with audio pop ----
-    vec3 col = hsv(hue, SATURATION, BASE_BRI + lvl * POP_SCALE);
+    // ---- posterized flat fill with audio pop + beat pulse ----
+    vec3 col = hsv(hue, SATURATION,
+                   BASE_BRI + lvl * POP_SCALE + pulse * POP_SCALE);
 
-    // ---- shimmer: sharp sparkles on loud bands (treble-weighted) ----
+    // ---- shimmer: sharp sparkles on loud bands (treble-weighted) --
     float tw = triHash(tid, floor(u_time * SHIMMER_RATE) + 3.0);
+    float beatSpark = BEAT_SPARKLE * u_beat * u_beat;
     float spark = pow(tw, SHIMMER_POWER)
-                * (0.25 + u_ch[band] * u_amt[band])
-                * u_shimgain * 3.0;
+                * (0.30 + rawlvl + beatSpark)
+                * u_shimgain * SHIMMER_SCALE;
     col += vec3(1.0, 0.97, 0.85) * spark;
 
     // ---- leading (grout) ----
@@ -241,7 +261,8 @@ void main() {
     float rim = smoothstep(LEADING_W, LEADING_W * 2.2, dEdge / h)
               * (1.0 - smoothstep(LEADING_W * 2.2, LEADING_W * 5.0,
                                   dEdge / h));
-    col += vec3(1.0, 0.95, 0.8) * rim * 0.22 * (0.4 + lvl * u_shimgain);
+    col += vec3(1.0, 0.95, 0.8) * rim * 0.24
+         * (0.4 + lvl * u_shimgain + pulse);
 
     // ---- warm backlight glowing through from behind ----
     float back = BACKLIGHT * (1.0 + 0.8 * u_rms) * (1.0 - lr * 0.6);
@@ -274,7 +295,6 @@ void main() {
 }
 """
 
-
 class GlassworksScene(Scene):
     scene_id = "glassworks"
     display_name = "Glassworks"
@@ -295,6 +315,7 @@ class GlassworksScene(Scene):
         self._beat_latch = 0
         self._last_beat = 0.0
         self.cut_idx = 0
+        self._last_e_mode = 1
         self._last_modes = None
 
     # ---- W action -------------------------------------------------
@@ -327,8 +348,7 @@ class GlassworksScene(Scene):
 
     def _do_morph(self):
         # in AUTO folds drift within the legal range
-        ei = int(round(self._last_e_mode
-                       if self._last_e_mode is not None else 1))
+        ei = self._last_e_mode
         if ei == AUTO_FOLD_IDX:
             self.auto_folds = True
             idx = self.fold_idx + random.choice((-2, -1, 1, 2))

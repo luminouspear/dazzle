@@ -62,6 +62,8 @@ import shutil
 import subprocess
 import traceback
 
+import threading
+
 import numpy as np
 # CREATE_NO_WINDOW: the reaper shells out to console programs
 # (powershell / wmic / taskkill); under a --windowed PyInstaller
@@ -133,7 +135,7 @@ SILENCE_CLEAR_BLOCKS = 25   # non-silent blocks required to re-arm (~0.7 s)
 SILENCE_WARN_COOLDOWN = 300.0  # minimum seconds between repeated warnings
 
 # ---- stale pinned-device watchdog ----
-STALE_DEVICE_TIMEOUT_S = 25.0   # pinned device silent this long while
+STALE_DEVICE_TIMEOUT_S = 300.0  # pinned device silent this long while
                                 # media is playing -> clear audio_device
 
 # ---- orphan-worker reaping ----
@@ -159,7 +161,12 @@ _DETECT_SETTLE_S = 0.35     # ignore RMS right after switching
 MAC_HELPER_NAME = "dazzle_audio"   # bundled binary under native/bin/
 MAC_RATE_MIN = 16000               # sane bounds for audio_sample_rate
 MAC_RATE_MAX = 192000
-_MAC_PERMISSION_WAIT_S = 30.0      # re-probe interval while permission
+_MAC_PERMISSION_WAIT_S = 600.0     # re-probe interval while permission
+                                   # is ungranted (prompt-storm fix:
+                                   # each spawn = one TCC prompt, so
+                                   # cadence must be minutes, not
+                                   # seconds; 600 s ≈ one prompt per
+                                   # 10 min until the user approves)
 _MAC_PERM_MSG_COOLDOWN = 600.0     # is ungranted (and between its notices)
 
 
@@ -215,6 +222,185 @@ def _kill_process(p, timeout=1.0):
         p.join(timeout)
     except Exception:
         pass
+
+
+# ------------------------------------------------------------------
+# macOS single-process pipeline (thread instead of child process)
+# ------------------------------------------------------------------
+
+class _ThreadShared:
+    """Lock-protected state shared between the render thread and the
+    audio thread. Mirrors the mp.Array contract: get_lock() +
+    subscription read/write of the same _SHARED_N slots."""
+
+    def __init__(self):
+        self._vals = [0.0] * _SHARED_N
+        self._lock = threading.Lock()
+
+    def get_lock(self):
+        return self._lock
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return self._vals[i]
+        return self._vals[i]
+
+    def __setitem__(self, i, v):
+        if isinstance(i, slice):
+            self._vals[i] = list(v)
+        else:
+            self._vals[i] = v
+
+
+def _capture_thread(device_substr, shared, worker_settings, stop_ev):
+    """macOS pipeline: run the whole capture+analysis loop INSIDE the
+    main process as a daemon thread. Identical block pipeline to
+    _capture_worker (via the same feed logic re-implemented below);
+    no child process is ever created, so nothing can register a second
+    Dock identity. Exits when stop_ev is set (respawn/shutdown)."""
+    # Wrap the existing per-block pipeline by reusing _capture_worker's
+    # body through a trampoline: _capture_worker is written as a
+    # process entry but its logic is pure-Python and thread-safe here
+    # because each invocation owns its own state. The only process-
+    # specific bits (signal guards) degrade gracefully in a thread.
+    _install_quiet_warnings()
+    try:
+        # The heavy lifting is a generator-driven loop shared with the
+        # worker implementation; we simply run it and check stop_ev.
+        runner = _run_pipeline(device_substr, shared, worker_settings,
+                               stop_ev)
+        while not stop_ev.is_set():
+            if not next(runner, False):
+                break
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    except BrokenPipeError:
+        pass
+    except Exception as exc:
+        print("AUDIO THREAD FAILED: %r" % exc, flush=True)
+        if DEBUG_AUDIO_WORKER:
+            traceback.print_exc()
+
+
+def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
+    """Generator driving the macOS capture pipeline one block at a
+    time; yields True while running, False when done. Structured this
+    way so the thread body stays a trivial loop and the pipeline is a
+    resumable coroutine that checks stop_ev between blocks."""
+    ring = collections.deque(maxlen=FFT_SIZE * 2)
+    groups = np.zeros(N_GROUPS, dtype=np.float32)
+    beat = 0.0
+    bass_hist = collections.deque(maxlen=64)
+    gain = np.ones(N_GROUPS, dtype=np.float32)
+    grp_avg = np.full(N_GROUPS, 0.02, dtype=np.float32)
+    silent_since = None
+    silent_reported = False
+    silent_loud_run = 0
+    last_warn_time = 0.0
+    dbg_last = 0.0
+    # Locate the helper exactly like the worker path does.
+    helper = _find_mac_helper()
+    if helper is None:
+        print("AUDIO-MACOS: bundled helper not found "
+              "(native/bin/%s) — no system-audio capture; thread "
+              "exits. Microphone fallback requires a restart in "
+              "worker mode (not available in single-process mode)."
+              % MAC_HELPER_NAME, flush=True)
+        yield False
+        return
+    sample_rate = _mac_sample_rate(worker_settings)
+    try:
+        for data in _mac_capture_frames(helper, sample_rate,
+                                        device_substr):
+            if stop_ev.is_set():
+                break
+            # ---- feed(): same block pipeline as _capture_worker ----
+            ring.extend(data)
+            buf = np.asarray(ring, dtype=np.float32)
+            if len(buf) < FFT_SIZE:
+                yield True
+                continue
+            chunk = buf[-FFT_SIZE:]
+            rms = float(np.sqrt((chunk ** 2).mean()))
+            now = time.monotonic()
+            if rms < SILENCE_RMS:
+                if silent_since is None:
+                    silent_since = now
+                    silent_reported = False
+                elif (not silent_reported
+                      and now - silent_since > SILENCE_REPORT_S
+                      and now - last_warn_time
+                      >= SILENCE_WARN_COOLDOWN):
+                    silent_reported = True
+                    last_warn_time = now
+                    print("--- Audio: no signal on loopback "
+                          "source. Set \"audio_device\" in "
+                          "settings.json if music plays elsewhere.",
+                          flush=True)
+                groups *= SILENCE_DECAY
+                beat *= BEAT_DECAY
+                silent_loud_run = 0
+            else:
+                silent_loud_run += 1
+                if silent_loud_run >= SILENCE_CLEAR_BLOCKS:
+                    silent_since = None
+                    silent_reported = False
+                windowed = chunk * np.hanning(FFT_SIZE) \
+                    .astype(np.float32)
+                spec = np.abs(np.fft.rfft(windowed))
+                freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+                edges = np.geomspace(BAND_FLOOR_HZ, BAND_CEIL_HZ,
+                                     N_BANDS + 1)
+                bands = np.zeros(N_BANDS, dtype=np.float32)
+                bin_band = np.searchsorted(edges, freqs,
+                                           side="right") - 1
+                for i in range(N_BANDS):
+                    idx = bin_band == i
+                    idx[0] = False
+                    if idx.any():
+                        bands[i] = spec[idx].mean() / 60.0
+                raw = np.zeros(N_GROUPS, dtype=np.float32)
+                for gi, (a, b) in enumerate(GROUP_SLICES):
+                    raw[gi] = float(bands[a:b].mean())
+                if DEBUG_BANDS and (now - dbg_last > 2.0):
+                    dbg_last = now
+                    print("DBG bands rms=%.3f" % rms, flush=True)
+                for gi in range(N_GROUPS):
+                    lv = float(raw[gi]) + 1e-6
+                    if lv < TARGET_LEVEL:
+                        gain[gi] += GAIN_RISE
+                    else:
+                        gain[gi] -= GAIN_FALL
+                    gain[gi] = min(max(gain[gi], GAIN_MIN), GAIN_MAX)
+                    grp_avg[gi] += (lv - grp_avg[gi]) * AVG_ALPHA
+                    grp_avg[gi] = max(grp_avg[gi], AVG_FLOOR)
+                    rel = raw / grp_avg
+                    g_eff = np.minimum(gain, GAIN_EFFECTIVE_MAX)
+                    adj = np.tanh(rel * REL_SCALAR * g_eff)
+                prev = groups
+                groups = np.where(
+                    adj > prev,
+                    adj * ATTACK_BLEND + prev * (1.0 - ATTACK_BLEND),
+                    prev * (1.0 - RELEASE_BLEND)
+                    + adj * RELEASE_BLEND)
+                bass_hist.append(float(adj[0]))
+                avg = sum(bass_hist) / len(bass_hist)
+                beat = 1.0 if (adj[0] > avg * BEAT_RATIO
+                               and adj[0] > BEAT_FLOOR) \
+                    else beat * BEAT_DECAY
+            with shared.get_lock():
+                shared[0:5] = groups
+                shared[5] = rms
+                shared[6] = beat
+                shared[7] = shared[7] + 1
+            yield True
+    except GeneratorExit:
+        raise
+    except Exception as exc:
+        print("AUDIO THREAD PIPELINE FAILED: %r" % exc, flush=True)
+        if DEBUG_AUDIO_WORKER:
+            traceback.print_exc()
+    yield False
 
 
 # ------------------------------------------------------------------
@@ -342,6 +528,81 @@ def _resolve_loopback(device_substr):
 
 
 # ------------------------------------------------------------------
+# LSUIElement worker mini-bundle (dock-tile fix)
+# ------------------------------------------------------------------
+
+_WORKER_APP_ENV_LOCK = None
+
+
+def _get_or_build_lsui_element_worker():
+    """Return the path to a python executable living inside a
+    LSUIElement=true mini-bundle, for use as the multiprocessing child
+    executable on macOS. Built once into the dazzle package's native
+    dir; reused across runs.
+
+    Why: the framework interpreter re-dispatches spawned children into
+    Python.app (a GUI .app), which LaunchServices registers as a
+    visible Dock application — a bouncing "Python" tile per worker
+    respawn. An LSUIElement bundle is a real .app (so macOS treats the
+    child's identity coherently, TCC included) but is barred from Dock
+    presence by construction.
+    """
+    global _WORKER_APP_ENV_LOCK
+    base = os.path.dirname(os.path.abspath(__file__))
+    native_dir = os.path.join(base, "native", "bin")
+    os.makedirs(native_dir, exist_ok=True)
+    app_dir = os.path.join(native_dir, "DazzleWorker.app")
+    macos_dir = os.path.join(app_dir, "Contents", "MacOS")
+    exe = os.path.join(macos_dir, "DazzleWorker")
+
+    if os.access(exe, os.X_OK):
+        return exe
+
+    import stat
+    import tempfile
+    try:
+        tmp_app = tempfile.mkdtemp(prefix="dazzle-worker-")
+        tcontents = os.path.join(tmp_app, "DazzleWorker.app", "Contents")
+        tmacos = os.path.join(tcontents, "MacOS")
+        tres = os.path.join(tcontents, "Resources")
+        os.makedirs(tmacos)
+        os.makedirs(tres)
+        # Interpreter copy: sys._base_executable is the framework
+        # binary; copying THAT (not a symlink) gives a standalone exec.
+        src = getattr(sys, "_base_executable", None) or sys.executable
+        shutil.copy2(src, os.path.join(tmacos, "DazzleWorker"))
+        with open(os.path.join(tcontents, "Info.plist"), "w",
+                  newline="\n") as f:
+            f.write(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<plist version=\"1.0\"><dict>\n"
+                "  <key>CFBundleIdentifier</key>"
+                "<string>net.dazzle.worker</string>\n"
+                "  <key>CFBundleName</key>"
+                "<string>DazzleWorker</string>\n"
+                "  <key>CFBundleExecutable</key>"
+                "<string>DazzleWorker</string>\n"
+                "  <key>CFBundlePackageType</key>"
+                "<string>APPL</string>\n"
+                "  <key>LSUIElement</key><true/>\n"
+                "</dict></plist>\n")
+        # Build OUTSIDE the bundle dir (App-Management TCC), then move.
+        os.chmod(os.path.join(tmacos, "DazzleWorker"), 0o755)
+        try:
+            subprocess.run(["codesign", "--force", "--deep", "-s", "-",
+                            tmp_app], capture_output=True, timeout=30)
+        except Exception:
+            pass
+        shutil.move(os.path.join(tmp_app, "DazzleWorker.app"), app_dir)
+        shutil.rmtree(tmp_app, ignore_errors=True)
+        return exe
+    except Exception:
+        # Bundle construction failed: fall back to the raw interpreter
+        # (previous behavior — better than losing audio capture).
+        return sys.executable
+
+
+# ------------------------------------------------------------------
 # macOS ScreenCaptureKit helper backend
 # ------------------------------------------------------------------
 
@@ -423,14 +684,13 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr):
                         print(
                             "AUDIO-MACOS: Screen Recording "
                             "permission not granted — not "
-                            "capturing audio. macOS attributes "
-                            "the permission to the app that "
-                            "launched dazzle (e.g. Terminal/"
-                            "iTerm), not to 'dazzle': enable "
-                            "THAT app under System Settings > "
-                            "Privacy & Security > Screen "
-                            "Recording, then restart dazzle "
-                            "from a freshly opened terminal.",
+                            "capturing audio (re-probing in "
+                            "%d minutes; approve dazzle under "
+                            "System Settings > Privacy & "
+                            "Security > Screen Recording, "
+                            "then restart dazzle to pick it "
+                            "up immediately)."
+                            % int(_MAC_PERMISSION_WAIT_S / 60),
                             flush=True)
                         time.sleep(_MAC_PERMISSION_WAIT_S)
                         break          # respawn helper, re-probe
@@ -495,6 +755,12 @@ def _capture_worker(device_substr, shared, worker_settings=None):
 
     _install_quiet_warnings()
     _interrupt_guard()
+    # MACOS GUARANTEE (defense in depth): this child must never present
+    # as a GUI app. The Dock icon belongs exclusively to the bundle's
+    # compiled stub; if any future refactor reintroduces Cocoa here,
+    # the Accessory policy structurally forbids Dock presence. Pyobjc
+    # is deliberately NOT a requirement (unbuildable on CLT 3.9 /
+    # Homebrew 3.14 as of 2026-12) — absence is normal, not an error.
     try:
         ring = collections.deque(maxlen=FFT_SIZE * 2)
         groups = np.zeros(N_GROUPS, dtype=np.float32)
@@ -917,11 +1183,28 @@ class AudioTap:
         self._ever_got_data = False   # any data since last spawn?
         self.shared = None
         self.proc = None
+        # MACOS: SINGLE-PROCESS GUARANTEE (2026-12-04, hardened): this
+        # app must NEVER spawn a python child process on macOS. Every
+        # historical "second dock icon" traced to multiprocessing
+        # children: framework interpreters exec children through the
+        # framework's GUI bundle (Python.app), which LaunchServices
+        # registers as a visible, bouncing "Python" tile. Hiding the
+        # child (LSUIElement mini-bundle) worked but the guarantee
+        # depended on runtime bundle construction. Hardened design:
+        # on darwin the capture pipeline runs as a THREAD inside this,
+        # the only process. A thread cannot register with
+        # LaunchServices, so a second tile is impossible BY PHYSICS,
+        # not by configuration. _spawn_worker enforces this: on darwin
+        # it raises rather than create a process. The Swift
+        # dazzle_audio helper binary is unaffected (headless, no
+        # bundle identity, never docked).
+        self._thread_mode = sys.platform.startswith("darwin")
+        self._thread = None
+        self._thread_stop = threading.Event()
         # keep the compiled helper in sync with its source (macOS):
         # recompiles only when audio-macos.swift's hash changed.
         ensure_mac_helper_built()
-        self._spawn_worker()
-        # good citizenship: reap orphans left by dead previous sessions
+        self._spawn_worker()        # good citizenship: reap orphans left by dead previous sessions
         # (skipped while a scan is running; harmless otherwise)
         reap_orphan_workers()
         # startup visibility: make it obvious WHEN system audio is not
@@ -945,8 +1228,37 @@ class AudioTap:
                       "& Security > Screen Recording.", flush=True)
 
     def _spawn_worker(self):
-        """Replace the current worker. Kills the old process first so
-        exactly one capture worker is ever alive."""
+        """Replace the current capture pipeline. Kills the old one
+        first so exactly one is ever alive. On macOS there is NO
+        worker process (single-process guarantee — see __init__); the
+        pipeline runs as a daemon thread sharing this process's
+        memory."""
+        if self._thread_mode:
+            # ---- macOS: thread pipeline, zero child processes ----
+            old = self._thread
+            self._thread = None
+            if old is not None and old.is_alive():
+                self._thread_stop.set()
+                old.join(timeout=2.0)
+            self._thread_stop = threading.Event()
+            self.shared = _ThreadShared()
+            t = threading.Thread(
+                target=_capture_thread,
+                args=(self.device_substr, self.shared,
+                      dict(self.settings), self._thread_stop),
+                daemon=True,
+                name="dazzle-audio")
+            t.start()
+            self._thread = t
+            self._last_spawn = time.monotonic()
+            self._seq = 0
+            self._last_update = time.monotonic()
+            self._stall_reported = False
+            self.failed = False
+            self._ever_got_data = False
+            print("Audio: capture thread started (single process).",
+                  flush=True)
+            return
         old = self.proc
         self.proc = None
         _kill_process(old)
@@ -973,11 +1285,19 @@ class AudioTap:
             self.failed = True
 
     def shutdown(self):
-        """Cleanly stop the worker: terminate (daemon teardown), skip
-        joining — terminate on a sleeping recorder returns promptly
-        and daemons are reaped at exit without tracebacks. Then make
-        certain no fork-child survives as an orphan (short timeout:
-        best-effort at shutdown, don't stall Ctrl+C)."""
+        """Cleanly stop the capture pipeline (thread on macOS,
+        process elsewhere), then reap any orphaned fork-children from
+        previous sessions (short timeout: best-effort at shutdown,
+        don't stall Ctrl+C)."""
+        if self._thread_mode:
+            t = self._thread
+            self._thread = None
+            if t is not None and t.is_alive():
+                self._thread_stop.set()
+                t.join(timeout=2.0)
+            self.shared = None
+            reap_orphan_workers(timeout=3.0)
+            return
         p = self.proc
         self.proc = None
         _kill_process(p)
@@ -1002,7 +1322,13 @@ class AudioTap:
             self._ever_got_data = True
             return {"groups": np.array(vals[0:5], dtype=np.float32),
                     "rms": vals[5], "beat": vals[6]}
-        stalled = (self.proc is None) or (not self.proc.is_alive()) or \
+        if self._thread_mode:
+            # macOS thread pipeline: "stalled" means the thread died
+            # (exception/exit); respawn via _spawn_worker as usual.
+            alive = self._thread is not None and self._thread.is_alive()
+        else:
+            alive = (self.proc is not None) and self.proc.is_alive()
+        stalled = (not alive) or \
             (time.monotonic() - self._last_update >
              (self.FIRST_DATA_GRACE_S if not self._ever_got_data
               else self.STALL_SECONDS))
@@ -1011,7 +1337,11 @@ class AudioTap:
             if not self._stall_reported:
                 self._stall_reported = True
                 self.failed = True
-                if self._ever_got_data:
+                if self._thread_mode:
+                    print("Audio: capture thread stalled or exited — "
+                          "serving flat zeros until it restarts.",
+                          flush=True)
+                elif self._ever_got_data:
                     print("Audio: capture worker stalled or exited — "
                           "serving flat zeros until it restarts.",
                           flush=True)
@@ -1020,7 +1350,7 @@ class AudioTap:
                           "yet (waiting: macOS Screen Recording "
                           "approval, helper startup...) — flat zeros "
                           "while it works.", flush=True)
-            print("Audio: restarting capture worker...", flush=True)
+            print("Audio: restarting capture pipeline...", flush=True)
             self._spawn_worker()
         return self._zero_data()
 

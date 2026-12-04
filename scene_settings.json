@@ -1019,6 +1019,48 @@
         ]
       }
     },
+    "builtin03_pipe_dreams.json": {
+      "2": {
+        "clock": {
+          "blink": true,
+          "colon_x": 0,
+          "colon_y": 0,
+          "date": true,
+          "date_kerning": 0,
+          "font": "Rationale",
+          "format": "am/pm small",
+          "hue_b": 70,
+          "hue_g": 76,
+          "hue_r": 78,
+          "kerning": -28,
+          "opacity": 62,
+          "placement": "bottom-right",
+          "scale": 0.46,
+          "size_date": 128,
+          "size_main": 120,
+          "size_sub": 168,
+          "visible": false
+        },
+        "filter": 2,
+        "indices": [
+          2,
+          0,
+          0,
+          3,
+          0,
+          3
+        ],
+        "label": "Packed, -, Draw, Fathom, Dim, Rolling",
+        "overrides": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      }
+    },
     "builtin04_fractal_flight.json": {
       "1": {
         "filter": 2,

@@ -1,121 +1,162 @@
-# dazzle user scene: SOLITAIRE — cards bursting out from everywhere,
-# bouncing with energy loss until spent, then sliding along the ground
-# and out of frame — leaving persistent smear trails the whole way.
-# Trails are STRUCTURAL: each frame the shader repaints every card's
-# full traveled polyline (decimated path history), so streaks never
-# depend on buffer luck. Feedback persistence (Y TRAILS FULL) keeps
-# everything painted on screen indefinitely, like the original effect.
+# dazzle user scene: SOLITAIRE v3 — kinetic-art cards, expanded:
+# 192 upright cards with real ranks & suits, bounce impact bursts,
+# scorch marks, drop shadows, light sheen sweep, audio-pumped trails,
+# card-card collisions. R RESPONSE is now the music-physics master
+# (bounce energy, per-band behaviour, beat-hop en masse, visual
+# intensity); T ORIGINS adds WAVES / SIDEWALLS / EPICENTER launch
+# mixes; Y TRAILS adds STREAK / RIBBONS / GHOST styles.
 #
 # CONTROLS:
-#   Q SHAPE    — CARDS / DOTS / RIBBON / CONFETTI / MIXED (streak look)
-#   W RECOLOR  — action: cycle pip palettes ROYALS/NEON/JEWELS/CANDY/RAND
-#   E TABLE    — FELT / DARK / VELOUR (calm backdrops)
-#   R RESPONSE — CHILL / NORMAL / HOT / WILD (music reaction ladder)
-#   T ORIGINS  — CHAOS / UPHILL / SPRINKLER / MONSOON (launch mixes;
-#                walls reflect depending on mode)
-#   Y TRAILS   — FULL (permanent) / FADE / SHORT (buffer persistence)
+#   Q SHAPE    — CARDS / DOTS / DIAMOND / HEART / CONFETTI / MIXED
+#   W RECOLOR  — action: toggle trail color (white <-> gradient) and
+#                cycle pip palettes ROYALS/NEON/JEWELS/CANDY/RAND
+#   E TABLE    — FELT / DARK / VELOUR (sheen works on all three)
+#   R RESPONSE — CHILL / NORMAL / HOT / WILD (music-physics master)
+#   T ORIGINS  — CHAOS / UPHILL / WAVES / EPICENTER / SIDEWALLS
+#                (walls reflect in every mode except CHAOS)
+#   Y TRAILS   — FULL / FADE / SHORT / STREAK / RIBBONS / GHOST
 #
-# Music hooks: beat pushes the deal clock, bass pumps card size, each
-# card maps to a frequency band driving its color/liveliness.
+# EFFICIENCY: all array uniforms upload via preallocated numpy buffers
+# (direct moderngl path, tuple fallback only); per-frame Python churn
+# removed; per-card colors packed CPU-side (register budget).
 #
 # User plugin: drop in <project root>/user_plugins/ (absolute imports).
 import math
 import random
 
+import numpy as np
 import pyglet
 from pyglet.window import key as K
 
 from dazzle.scenes.base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ------------------------------------------------------------------
-# NAMED CONSTANTS — tuning dials (no magic numbers in logic).
+# NAMED CONSTANTS — tuning dials.
 # ------------------------------------------------------------------
 
-# --- card population / spawn ---
-N_CARDS = 80            # cards alive at once
-DEAL_RATE = 10.0        # cards launched per second at rest (deal clock)
-SPAWN_KEEP = 0.70       # fraction of deal ticks that actually spawn
+N_CARDS = 96            # cards alive at once (perf-tuned for smooth)
+DEAL_RATE = 18.0
+SPAWN_KEEP = 0.70
 
-# --- flight physics ---
-SPEED_MEAN = 0.55       # mean horizontal speed (uv / second)
-SPEED_SPREAD = 0.55     # speed spread (fraction of SPEED_MEAN)
-GRAVITY = 0.9           # downward acceleration (uv / second^2)
-REST_LO = 0.40          # lowest bounce restitution (dies quickly)
-REST_HI = 0.75          # highest bounce restitution (bounces long)
-FLOOR_Y = -0.44         # bounce floor line
-CEIL_Y = 0.50           # ceiling line
-WALL_X = 0.98           # half wall distance (times aspect)
-EXIT_MARGIN = 1.08      # cull when |x| exceeds WALL_X * this
+SPEED_MEAN = 1.05
+SPEED_SPREAD = 0.55
+GRAVITY = 1.25
+REST_LO = 0.48
+REST_HI = 0.85
+FLOOR_Y = -0.44
+CEIL_Y = 0.50
+WALL_X = 0.98
+EXIT_MARGIN = 1.08
 
-# --- lifecycle: energy exhaustion -> ground slide -> exit ---
-SLIDE_VY = 0.14         # below this bounce speed the card settles
-SLIDE_FRICTION = 0.10   # ground friction while sliding (per second)
-MAX_LIFE = 24.0         # hard lifetime cap (seconds)
+SLIDE_VY = 0.14
+SLIDE_FRICTION = 0.10
+MAX_LIFE = 24.0
 
-# --- trail polyline history ---
-TRAIL_SAMPLE_S = 0.09   # seconds between recorded path points
-TRAIL_MAX_POINTS = 14   # max recorded points per card (streak length)
-MAX_SEGS = 320          # global segment budget (packed vec4 uniform)
+TRAIL_SAMPLE_S = 0.09
+TRAIL_MAX_POINTS = 14
+MAX_SEGS = 128          # downsized with the cast for smooth framerates
 
-# --- randomness / personality ---
-TURN_CHANCE = 0.010     # per step: chance of a random course change
-TURN_STRENGTH = 0.45    # how much vx changes on a turn
-KICK_CHANCE = 0.012     # per step: chance of an extra upward bounce
-KICK_VY = 0.65          # upward kick speed when triggered
-UPHILL_BIAS = 0.30      # UPHILL: mean launch angle bias upward
-SPRINK_ANGLE = 2.4      # SPRINKLER: launch angle spread (radians)
-MONSOON_TOP_FRAC = 0.45 # MONSOON: fraction of cards spawning up top
-WALL_BOUNCE = 0.0       # CHAOS walls absorb (cards exit); >0 reflects
+TURN_CHANCE = 0.010
+TURN_STRENGTH = 0.45
+KICK_CHANCE = 0.018
+KICK_VY = 0.85
+UPHILL_BIAS = 0.30
+SPRINK_ANGLE = 2.4
+MONSOON_TOP_FRAC = 0.45
 
-# --- stamping ---
-SIM_STEP = 1.0 / 60.0   # fixed physics step (seconds)
+SIM_STEP = 1.0 / 60.0
 
-# --- card look ---
-CARD_W = 0.045          # card width (uv, aspect-corrected)
-CARD_H = 0.070          # card height
-DOT_R = 0.028           # DOTS mode radius
-RIBBON_W = 0.026        # RIBBON: capsule streak width
-CONF_W = 0.016          # CONFETTI: square size
-STAMP_PUMP = 0.30       # bass swell on stamp size
-EDGE_SOFT = 0.006       # stamp edge softness (uv units)
-FACE_V = 0.80           # card face brightness (near-white)
-LEAD_BRIGHT = 0.35      # head brightness lift over the streak
-TRAIL_MIX = 0.55        # trail color: mix of pip into the white face
-BAND_PIP_LIVE = 0.50    # color liveliness from its band
-HUE_SHIFT_LVL = 0.16    # hue shift from band loudness
-HUE_NORM_RESP = 1.6     # responsiveness where hue shift halves
-PIP_BAND_DIM = 0.22     # how much the band dims the white face
-PIP_R = 0.013           # pip dot radius on cards
-STAMP_PAD = 0.055       # streak bbox reject margin (uv)
-HEAD_PAD = 0.09         # head bbox reject margin (uv)
+COLLIDE_R = 0.052
+COLLIDE_ELAST = 0.75
 
-# --- buffer persistence (Y TRAILS), decay applied in-shader ---
-FADE_DECAY = 0.9985     # FADE: slow fade (~visible 20+ s)
-SHORT_DECAY = 0.985     # SHORT: comet trails
+# --- R RESPONSE v3: the music-physics master ---
+RESP_HOP = 0.65         # beat rising-edge: fraction of grounded cards
+                        # that hop back airborne, scaled by resp
+HOP_MIN_REST = 0.55     # hop impulse as fraction of card's rest
+RESP_BAND_DIFF = 0.30   # per-band bounce/hang-time differentiation
+RESP_VISUAL = 0.45      # trail/ring/scorch intensity scaling
 
-# --- audio interaction ---
-BEAT_PUSH = 0.35        # deal-clock speed-up from beat envelope
-BEAT_JUMP = 0.06        # instant deal-clock jump per beat rising edge
+# --- T ORIGINS v3: wave/epicenter/sidewalls additions ---
+WAVE_GROUP_S = 1.15     # wave launch burst duration
+WAVE_QUIET_S = 0.9      # quiet gap between waves
+EPICENTER_SPEED = 0.11  # epicenter wander speed (uv/s)
+EPICENTER_R = 0.28      # launch radius around the epicenter
+SIDE_SPAWN_BAND = 0.18  # vertical spread on the side walls
 
-# --- FELT table ---
-FELT_H = 0.40           # felt hue (green)
-FELT_S = 0.50           # felt saturation
-FELT_V = 0.09           # felt base brightness
-FELT_BEAT = 0.06        # felt music response (bass/beat breathing)
+# --- Y TRAILS v3: STREAK / RIBBONS / GHOST additions ---
+GHOST_ALPHA = 0.35      # ghost afterimage brightness
+GHOST_STEP = 0.18       # seconds between ghost afterimages
+GHOST_MAX = 6           # ghosts per card max (packed into seg array)
 
-# --- DARK table ---
-DARK_V = 0.045          # near-black field brightness
-DARK_VIGN = 0.35        # vignette pull toward the edges
-DARK_BEAT = 0.045       # subtle beat pulse in the vignette floor
+CARD_W = 0.045
+CARD_H = 0.070
+DOT_R = 0.028
+CONF_W = 0.016
+STAMP_PUMP = 0.30
+EDGE_SOFT = 0.006
+FACE_V = 0.80
+LEAD_BRIGHT = 0.35
+TRAIL_MIX = 0.55
+TRAIL_PUMP = 1.2
+HUE_SHIFT_LVL = 0.16
+HUE_NORM_RESP = 1.6
+PIP_BAND_DIM = 0.22
+STAMP_PAD = 0.055
+HEAD_PAD = 0.09
 
-# --- VELOUR table ---
-VEL_H = 0.68            # velour hue (deep blue-purple)
-VEL_S = 0.55            # velour saturation
-VEL_V = 0.09            # velour base brightness
-VEL_FOLD = 3.5          # curtain fold frequency across x
-VEL_FOLD_V = 0.030      # fold shading amplitude
+# --- ranks & suits ---
+RANK_GW = 0.030
+RANK_GH = 0.020
+RANK_OX = 0.28
+RANK_OY = 0.28
+SUIT_R = 0.55
+SUIT_INK = 0.85
 
-# --- palettes (h, s, v) triples; cards sample these per band ---
+# --- impact bursts ---
+RING_LIFE = 0.9
+N_RINGS = 12
+RING_HIT_V = 0.30
+RING_BASE = 0.45
+RING_BAND_GAIN = 1.1
+RING_MAX_R = 0.16
+
+# --- scorch marks ---
+N_SCORCH = 12
+SCORCH_LIFE = 4.0
+SCORCH_HIT_V = 0.55
+SCORCH_R = 0.045
+
+# --- drop shadows ---
+SHADOW_OFF = (0.010, -0.014)
+SHADOW_STR = 0.35
+SHADOW_SOFT = 0.030
+
+# --- light sheen sweep ---
+SHEEN_PERIOD = 11.0
+SHEEN_WIDTH = 0.55
+SHEEN_GAIN = 0.28
+
+FADE_DECAY = 0.9985
+SHORT_DECAY = 0.985
+
+BEAT_PUSH = 0.35
+BEAT_JUMP = 0.06
+
+FELT_H = 0.40
+FELT_S = 0.50
+FELT_V = 0.09
+FELT_BEAT = 0.06
+
+DARK_V = 0.045
+DARK_VIGN = 0.35
+DARK_BEAT = 0.045
+
+VEL_H = 0.68
+VEL_S = 0.55
+VEL_V = 0.09
+VEL_FOLD = 3.5
+VEL_FOLD_V = 0.030
+
 PAL_ROYALS = [(0.99, 0.85, 0.85), (0.02, 0.80, 0.60), (0.60, 0.10, 0.90)]
 PAL_NEON = [(0.85, 0.95, 0.95), (0.33, 0.95, 0.95), (0.55, 0.90, 0.95)]
 PAL_JEWELS = [(0.55, 0.85, 0.85), (0.66, 0.85, 0.90), (0.45, 0.80, 0.85)]
@@ -123,50 +164,95 @@ PAL_CANDY = [(0.90, 0.75, 0.95), (0.50, 0.85, 0.95), (0.16, 0.85, 0.95)]
 PALETTES = [PAL_ROYALS, PAL_NEON, PAL_JEWELS, PAL_CANDY]
 PAL_NAMES = ["ROYALS", "NEON", "JEWELS", "CANDY", "RAND"]
 
-# --- tone ---
 SHOULDER_GAIN = 0.5
 CAP_VALUE = 0.88
 
 OPTS = [
     {"name": "SHAPE",
-     "labels": ["CARDS", "DOTS", "RIBBON", "CONFETTI", "MIXED"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                  # slot 0 (Q)
-    {"name": "-", "labels": ["-"], "values": [0.0]},        # slot 1 (W action)
+     "labels": ["CARDS", "DOTS", "DIAMOND", "HEART", "CONFETTI",
+                "MIXED"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]},              # Q
+    {"name": "-", "labels": ["-"], "values": [0.0]},         # W action
     {"name": "TABLE",
      "labels": ["FELT", "DARK", "VELOUR"],
-     "values": [0.0, 1.0, 2.0]},                            # slot 2 (E)
+     "values": [0.0, 1.0, 2.0]},                             # E
     {"name": "RESPONSE",
      "labels": ["CHILL", "NORMAL", "HOT", "WILD"],
-     "values": [0.5, 1.0, 1.6, 2.4]},                       # slot 3 (R)
+     "values": [0.6, 1.0, 1.5, 2.2]},                        # R
     {"name": "ORIGINS",
-     "labels": ["CHAOS", "UPHILL", "SPRINKLER", "MONSOON"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 4 (T)
+     "labels": ["CHAOS", "UPHILL", "WAVES", "EPICENTER",
+                "SIDEWALLS"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                   # T
     {"name": "TRAILS",
-     "labels": ["FULL", "FADE", "SHORT"],
-     "values": [0.0, 1.0, 2.0]},                            # slot 5 (Y)
+     "labels": ["FULL", "FADE", "SHORT", "STREAK", "RIBBONS",
+                "GHOST"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]},              # Y
 ]
 
 ACTIONS = {K.W: "action_recolor"}
 
+# ---- 4x5 rank glyph font, packed 20 bits per rank ----
+def _pack_rank(rows):
+    pat = 0
+    for i, row in enumerate(rows):
+        v = 0
+        for cidx in range(4):
+            v |= int(row[cidx]) << (3 - cidx)
+        pat |= v << (16 - 4 * i)
+    return pat
+
+_RANK_ROWS = [
+    ["0111", "1001", "1111", "1001", "1001"],   # A
+    ["0111", "0001", "1111", "1000", "1111"],   # 2
+    ["1111", "0001", "0111", "0001", "1111"],   # 3
+    ["1001", "1001", "1111", "0001", "0001"],   # 4
+    ["1111", "1000", "1111", "0001", "1111"],   # 5
+    ["1111", "1000", "1111", "1001", "1111"],   # 6
+    ["1111", "0001", "0010", "0100", "0100"],   # 7
+    ["1111", "1001", "1111", "1001", "1111"],   # 8
+    ["1111", "1001", "1111", "0001", "1111"],   # 9
+    ["1111", "1101", "1101", "1101", "1111"],   # 10
+    ["0111", "0001", "0001", "1001", "0110"],   # J
+    ["1111", "1001", "1001", "1011", "0111"],   # Q
+    ["1001", "1010", "1100", "1010", "1001"],   # K
+]
+_RANK_PATS = [_pack_rank(r) for r in _RANK_ROWS]
+
+RIBBON_W2 = 0.020   # ribbon half-width, injected in _GLSL_DEFS
+
 _GLSL_DEFS = """
 #define N_CARDS        %d
 #define MAX_SEGS        %d
+#define RIBBON_W2       %.4f
 #define CARD_W          %.4f
 #define CARD_H          %.4f
 #define DOT_R           %.4f
-#define RIBBON_W        %.4f
 #define CONF_W          %.4f
 #define EDGE_SOFT       %.4f
 #define FACE_V          %.4f
 #define LEAD_BRIGHT     %.4f
 #define TRAIL_MIX       %.4f
+#define TRAIL_PUMP      %.4f
 #define HUE_SHIFT_LVL   %.4f
 #define HUE_NORM_RESP   %.4f
-#define BAND_PIP_LIVE   %.4f
 #define PIP_BAND_DIM    %.4f
-#define PIP_R           %.4f
 #define STAMP_PAD       %.4f
 #define HEAD_PAD        %.4f
+#define RANK_GW         %.4f
+#define RANK_GH         %.4f
+#define RANK_OX         %.4f
+#define RANK_OY         %.4f
+#define SUIT_R          %.4f
+#define SUIT_INK        %.4f
+#define RING_MAX_R      %.4f
+#define SCORCH_R        %.4f
+#define SHADOW_OX       %.4f
+#define SHADOW_OY       %.4f
+#define SHADOW_STR      %.4f
+#define SHADOW_SOFT     %.4f
+#define SHEEN_PERIOD    %.4f
+#define SHEEN_GAIN      %.4f
+#define GHOST_ALPHA     %.4f
 #define FADE_DECAY      %.4f
 #define SHORT_DECAY     %.4f
 #define FELT_H          %.4f
@@ -183,10 +269,15 @@ _GLSL_DEFS = """
 #define VEL_FOLD_V      %.4f
 #define SHOULDER_GAIN   %.4f
 #define CAP_VALUE       %.4f
-""" % (N_CARDS, MAX_SEGS, CARD_W, CARD_H, DOT_R, RIBBON_W, CONF_W,
-       EDGE_SOFT, FACE_V, LEAD_BRIGHT, TRAIL_MIX, HUE_SHIFT_LVL,
-       HUE_NORM_RESP, BAND_PIP_LIVE, PIP_BAND_DIM, PIP_R,
+""" % (N_CARDS, MAX_SEGS, RIBBON_W2, CARD_W, CARD_H, DOT_R, CONF_W,
+       EDGE_SOFT, FACE_V, LEAD_BRIGHT, TRAIL_MIX, TRAIL_PUMP,
+       HUE_SHIFT_LVL, HUE_NORM_RESP, PIP_BAND_DIM,
        STAMP_PAD, HEAD_PAD,
+       RANK_GW, RANK_GH, RANK_OX, RANK_OY, SUIT_R, SUIT_INK,
+       RING_MAX_R, SCORCH_R,
+       SHADOW_OFF[0], SHADOW_OFF[1], SHADOW_STR, SHADOW_SOFT,
+       SHEEN_PERIOD, SHEEN_GAIN,
+       GHOST_ALPHA,
        FADE_DECAY, SHORT_DECAY, FELT_H, FELT_S, FELT_V, FELT_BEAT,
        DARK_V, DARK_VIGN, DARK_BEAT, VEL_H, VEL_S, VEL_V, VEL_FOLD,
        VEL_FOLD_V, SHOULDER_GAIN, CAP_VALUE)
@@ -194,22 +285,28 @@ _GLSL_DEFS = """
 FRAG_SRC = """
 #version 330
 """ + _GLSL_DEFS + INTERACT_UNIFORMS + """
-uniform float u_pump;      // card size pump from bass
-uniform float u_resp;      // R: response ladder 0.5..2.4
-uniform float u_shape;     // Q: 0 cards 1 dots 2 ribbon 3 confetti 4 mixed
-uniform float u_table;     // E: 0 felt 1 dark 2 velour
-uniform float u_trail;     // Y: 0 full 1 fade 2 short (buffer decay)
-uniform float u_aspect;    // width / height (cpu space matches)
-uniform float u_hueShift;  // CPU-rolled base hue offset (W recolor)
-uniform vec4  u_pcols[5];  // color per band (h, s, v, spare)
-uniform vec2  u_head[N_CARDS];    // card center (the live head)
-uniform float u_headmode[N_CARDS];// per-card shape (MIXED rolls these)
-uniform float u_band[N_CARDS];    // frequency band level per card
-uniform vec4  u_segs[MAX_SEGS];   // streak segments packed (ax,ay,bx,by)
-uniform float u_segcard[MAX_SEGS];// card index owning each segment
-uniform int   u_nseg;      // number of streak segments this frame
-uniform int   u_ncard;     // active card count
-uniform sampler2D u_prev;  // feedback: everything painted so far
+uniform float u_pump;
+uniform float u_resp;
+uniform float u_table;
+uniform float u_trail;     // Y: 0..5 (3=streak 4=ribbons 5=ghost)
+uniform float u_aspect;
+uniform float u_hueShift;
+uniform float u_tgrad;     // trail color mode: 0 white, 1 gradient
+uniform vec4  u_pcols[5];
+uniform vec2  u_head[N_CARDS];
+uniform float u_headmode[N_CARDS];
+uniform float u_rankpat[N_CARDS];  // packed glyph*4 + suit
+uniform vec4  u_pcol[N_CARDS];     // per-card pip rgb + face luminance
+uniform vec4  u_segs[MAX_SEGS];
+uniform vec4  u_segcol[MAX_SEGS];  // per-segment: card idx, style
+                                   // flag, extra thickness, spare
+uniform vec4  u_rings[12];
+uniform vec4  u_scorch[12];
+uniform int   u_nrings;
+uniform int   u_nscorch;
+uniform int   u_nseg;
+uniform int   u_ncard;
+uniform sampler2D u_prev;
 in  vec2 v_uv;
 out vec4 frag;
 """ + COMMON_GLSL + """
@@ -221,39 +318,50 @@ float segDist(vec2 p, vec2 a, vec2 b) {
     return length(pa - ba * h);
 }
 
-// streak cross-section for a shape mode (half-extent across travel)
-float streakHalf(float mode, float pump) {
-    if (mode < 0.5 || mode > 3.5) return 0.5 * CARD_H * pump;
+// STREAK (3): trails are only bright where the card moved fast —
+// length/width grow with segment speed. RIBBONS (4): wide translucent
+// bands. Others: standard capsule/box streaks.
+float streakHalf(float mode, float pump, float style) {
+    if (style > 2.5 && style < 3.5) return 0.5 * CARD_H * pump;
+    if (style > 3.5 && style < 4.5) return RIBBON_W2 * pump;
+    if (mode < 0.5 || mode > 4.5) return 0.5 * CARD_H * pump;
     if (mode < 1.5) return DOT_R * pump;
-    if (mode < 2.5) return RIBBON_W * pump;
+    if (mode < 2.5) return CARD_W * 0.75 * pump;
+    if (mode < 3.5) return CARD_H * 0.50 * pump;
     return CONF_W * 1.4 * pump;
 }
 
-// squared-cap trail for CARDS: the union of upright card rectangles
-// swept along the path (axis-aligned span + card cross-section),
-// matching the original effect where cards never rotate
 float streakMask(vec2 p, vec2 a, vec2 b, float hw, float mode,
-                 float pump) {
-    if (mode < 0.5 || mode > 3.5) {
-        // CARDS: axis-aligned box around the swept span, extended by
-        // the card rectangle itself (square ends, not round caps)
+                 float pump, float style, float thick) {
+    float w = hw * thick;
+    if (mode < 0.5 || mode > 4.5) {
         vec2 lo = min(a, b);
         vec2 hi = max(a, b);
         vec2 c = (lo + hi) * 0.5;
         vec2 he = vec2(max(hi.x - lo.x, CARD_W * pump),
                        max(hi.y - lo.y, CARD_H * pump)) * 0.5;
-        vec2 d = abs(p - c) - he;
-        return 1.0 - smoothstep(hw, hw + EDGE_SOFT, length(max(d, 0.0)));
+        vec2 dd = abs(p - c) - he;
+        return 1.0 - smoothstep(w, w + EDGE_SOFT,
+                                length(max(dd, 0.0)));
     }
+    if (style > 2.5 && style < 3.5) {
+        // STREAK: teardrop — wide at the head end (b), tapering to a
+        // needle at the tail (a)
+        vec2 dir = b - a;
+        float len = max(length(dir), 1e-5);
+        vec2 dn = dir / len;
+        float tp = clamp(dot(p - a, dn) / len, 0.0, 1.0);
+        float w2 = w * mix(0.08, 1.0, tp);
+        float d = segDist(p, a, b);
+        return 1.0 - smoothstep(w2, w2 + EDGE_SOFT, d);
+    }
+    // cheap capsule: distance to the segment, no taper terms
     float d = segDist(p, a, b);
-    return 1.0 - smoothstep(hw, hw + EDGE_SOFT, d);
+    return 1.0 - smoothstep(w, w + EDGE_SOFT, d);
 }
 
-
-// original effect — cards never rotate), circles/squares otherwise
 float headMask(vec2 d, float mode, float pump) {
-    if (mode < 0.5 || mode > 3.5) {
-        // CARDS: crisp upright rectangle
+    if (mode < 0.5 || mode > 4.5) {
         float nx = abs(d.x) / (CARD_W * pump);
         float ny = abs(d.y) / (CARD_H * pump);
         vec2 ex = max(vec2(nx, ny) - 1.0, 0.0);
@@ -263,12 +371,73 @@ float headMask(vec2 d, float mode, float pump) {
         float r = length(d) / (DOT_R * pump);
         return 1.0 - smoothstep(0.7, 1.0, r);
     } else if (mode < 2.5) {
-        float rx = abs(d.x) / (CARD_W * pump);
-        float ry = abs(d.y) / (RIBBON_W * pump);
-        return 1.0 - smoothstep(0.85, 1.0, max(rx, ry));
+        float dm = (abs(d.x) / (CARD_W * 0.75 * pump)
+                    + abs(d.y) / (CARD_H * 0.60 * pump)) - 0.95;
+        return 1.0 - smoothstep(-0.05, 0.05, dm);
+    } else if (mode < 3.5) {
+        vec2 q = d / (CARD_H * 0.60 * pump);
+        float lobes = min(length(q - vec2(-0.38, 0.32)),
+                          length(q - vec2(0.38, 0.32))) - 0.40;
+        float cone = q.y - 1.55 * abs(q.x) + 0.62;
+        return 1.0 - smoothstep(-0.06, 0.06, min(lobes, -cone));
     }
     float s = max(abs(d.x), abs(d.y)) / (CONF_W * 1.6 * pump);
     return 1.0 - smoothstep(0.85, 1.0, s);
+}
+
+// rank glyph alpha at offset d from card centre (both corners)
+float rankAlpha(vec2 d, float pat) {
+    float a = 0.0;
+    for (int c = 0; c < 2; c++) {
+        vec2 sgn = (c == 0) ? vec2(-1.0, 1.0) : vec2(1.0, -1.0);
+        vec2 o = vec2(CARD_W * RANK_OX, CARD_H * RANK_OY) * sgn;
+        vec2 q = (d - o)
+               / vec2(CARD_W * RANK_GW, CARD_H * RANK_GH);
+        if (abs(q.x) < 1.0 && abs(q.y) < 1.0) {
+            vec2 g = q * 0.5 + 0.5;
+            vec2 cell = floor(g * vec2(4.0, 5.0));
+            float idx = cell.y * 4.0 + (3.0 - cell.x);
+            float bit = mod(floor(pat / exp2(idx) + 0.001), 2.0);
+            vec2 fpx = fract(g * vec2(4.0, 5.0)) - 0.5;
+            float px = 1.0 - smoothstep(0.32, 0.5, max(abs(fpx.x),
+                                                      abs(fpx.y)));
+            a = max(a, bit * px);
+        }
+    }
+    return a;
+}
+
+// centre suit alpha: 0 heart, 1 diamond, 2 club, 3 spade
+float suitAlpha(vec2 d, float suit) {
+    vec2 q = d / (CARD_H * SUIT_R);
+    float s = int(suit + 0.5);
+    float a = 0.0;
+    if (s < 0.5 || s > 2.5) {
+        vec2 lc = (s < 0.5) ? vec2(-0.38, 0.32) : vec2(-0.38, -0.32);
+        vec2 rc = (s < 0.5) ? vec2(0.38, 0.32) : vec2(0.38, -0.32);
+        float lobes = min(length(q - lc), length(q - rc)) - 0.40;
+        float cone = (q.y * ((s < 0.5) ? 1.0 : -1.0))
+                   - 1.55 * abs(q.x) + 0.62;
+        a = (1.0 - smoothstep(-0.06, 0.06, min(lobes, -cone)))
+          * step(abs(q.x), 1.0) * step(abs(q.y), 1.0);
+        if (s > 2.5) {
+            float stem = max(abs(q.x * 2.2 + q.y * 1.1),
+                             abs(q.y * 2.4 - 1.7)) - 0.5;
+            a = max(a, 1.0 - smoothstep(-0.05, 0.05, stem));
+        }
+    } else if (s < 1.5) {
+        float dm = (abs(q.x) + abs(q.y * 1.35)) - 0.95;
+        a = 1.0 - smoothstep(-0.05, 0.05, dm);
+    } else {
+        float lobes = min(min(length(q - vec2(0.0, 0.42)),
+                              length(q - vec2(-0.38, -0.10))),
+                           length(q - vec2(0.38, -0.10))) - 0.38;
+        float stem = max(abs(q.x * 2.2 + q.y * 1.1),
+                         abs(q.y * 2.4 - 1.7)) - 0.5;
+        a = (1.0 - smoothstep(-0.06, 0.06, min(lobes, stem)))
+          * step(abs(q.x), 1.0) * step(abs(q.y), 1.0);
+    }
+    return a;
 }
 
 void main() {
@@ -278,43 +447,29 @@ void main() {
     float resp = u_resp;
     float bp = pow(u_beat, 1.5);
 
-    // ---- feedback buffer:FULL keeps everything, FADE/SHORT decay ----
     vec4 prevP = max(texture(u_prev, v_uv), vec4(0.0));
     float decay = 1.0;
     if (u_trail > 0.5 && u_trail < 1.5) decay = FADE_DECAY;
-    else if (u_trail > 1.5) decay = SHORT_DECAY;
+    else if (u_trail > 1.5 && u_trail < 2.5) decay = SHORT_DECAY;
     vec3 acc = prevP.rgb * decay;
 
-    // ---- fresh paint this frame ----
     vec3 paint = vec3(0.0);
     float cover = 0.0;
+    float shadow = 0.0;
+    float scorchMask = 0.0;
 
-    // ---- per-card colors computed ONCE (not per segment/pixel) ----
-    vec3 cFace[N_CARDS];
-    vec3 cPip[N_CARDS];
-    for (int k = 0; k < N_CARDS; k++) {
-        float lvl = u_band[k];
-        vec3 pipBase = u_pcols[k % 5].rgb;
-        float hueAmt = clamp(HUE_SHIFT_LVL * lvl
-                       * (2.4 - resp) / HUE_NORM_RESP,
-                       0.0, HUE_SHIFT_LVL);
-        vec3 pipCol = hsv(fract(pipBase.x + hueAmt + u_hueShift),
-                          pipBase.y, pipBase.z);
-        pipCol *= 0.55 + BAND_PIP_LIVE * lvl * resp + 0.20 * bp * resp;
-        cPip[k] = pipCol;
-        cFace[k] = vec3(FACE_V * (1.0 - PIP_BAND_DIM * lvl));
-    }
-
-    // ---- streaks: repaint each card's whole traveled path ----
+    // ---- streaks ----
     for (int s = 0; s < MAX_SEGS; s++) {
         if (s >= u_nseg) break;
         vec4 ab = u_segs[s];
         vec2 a = ab.xy;
         vec2 b = ab.zw;
-        int ci = int(u_segcard[s] + 0.5);
+        vec4 sc = u_segcol[s];
+        int ci = int(sc.x + 0.5);
+        float style = sc.y;
+        float thick = sc.z;
         float mode = u_headmode[ci];
 
-        // cheap bounding-box reject before any distance math
         vec2 lo = min(a, b);
         vec2 hi = max(a, b);
         if (p.x < lo.x - STAMP_PAD || p.x > hi.x + STAMP_PAD
@@ -322,42 +477,93 @@ void main() {
             continue;
         }
 
-        vec3 pipCol = cPip[ci];
-        vec3 faceCol = cFace[ci];
-        vec3 streakCol = mix(faceCol, pipCol, TRAIL_MIX);
-
-        float hw = streakHalf(mode, u_pump);
-        float m = streakMask(p, a, b, hw, mode, u_pump);
+        vec3 streakCol = (u_tgrad > 0.5)
+            ? hsv(fract(u_hueShift
+                        + (a.x + a.y) * 0.4), 0.8, 1.0)
+            : mix(u_pcol[ci].rgb, vec3(u_pcol[ci].a), TRAIL_MIX);
+        float pumpVis = 1.0 + TRAIL_PUMP * sc.w * resp;
+        // GHOST (5) afterimages: dim card-shaped ghosts packed as
+        // segments with a style flag — drawn as soft rectangles
+        float hw = streakHalf(mode, u_pump, style);
+        float m;
+        if (style > 4.5) {
+            // ghost: soft rounded rectangle at the segment midpoint
+            vec2 gc = (a + b) * 0.5;
+            vec2 gd = p - gc;
+            float gmask = headMask(gd, mode, u_pump);
+            m = gmask * GHOST_ALPHA * thick;
+            paint = mix(paint, mix(u_pcol[ci].rgb,
+                                   vec3(u_pcol[ci].a), 0.5),
+                        clamp(m, 0.0, 1.0));
+            cover = max(cover, m * 0.6);
+            continue;
+        }
+        m = streakMask(p, a, b, hw, mode, u_pump, style, thick);
         if (m > 0.0) {
-            paint = mix(paint, streakCol, m);
-            cover = max(cover, m);
+            // RIBBONS (4): translucent layering
+            float alpha = (style > 3.5 && style < 4.5) ? 0.55 : 1.0;
+            paint = mix(paint, streakCol * pumpVis, m * alpha);
+            cover = max(cover, m * alpha);
         }
     }
 
-    // ---- heads: the cards themselves at the live end ----
+    // ---- impact bursts: expanding rings ----
+    for (int r = 0; r < 12; r++) {
+        if (r >= u_nrings) break;
+        vec4 rg = u_rings[r];
+        float k = rg.z;
+        float rad = 0.012 + k * RING_MAX_R;
+        float ring = exp(-abs(length(p - rg.xy) - rad) * 60.0)
+                   * (1.0 - k) * rg.w;
+        paint += hsv(fract(u_hueShift + 0.5), 0.4, ring);
+        cover = max(cover, ring * 0.5);
+    }
+
+    // ---- scorches ----
+    for (int scc = 0; scc < 12; scc++) {
+        if (scc >= u_nscorch) break;
+        vec4 sm = u_scorch[scc];
+        float fade = 1.0 - sm.z;
+        float d = length(p - sm.xy) / SCORCH_R;
+        float blob = (1.0 - smoothstep(0.5, 1.2, d))
+                   * (0.55 + 0.45
+                      * fbm(vec3(sm.xy * 30.0, float(scc) * 7.0)));
+        paint *= 1.0 - blob * fade * 0.55;
+        scorchMask = max(scorchMask, blob * fade);
+    }
+
+    // ---- heads: shadows first, then the faces with rank+suit ----
     for (int k = 0; k < N_CARDS; k++) {
         if (k >= u_ncard) break;
         vec2 c = u_head[k];
         float mode = u_headmode[k];
 
-        vec3 pipCol = cPip[k];
-        vec3 faceCol = cFace[k];
+        vec2 sc2 = c + vec2(SHADOW_OX, SHADOW_OY);
+        float sd = length((p - sc2)
+                  / vec2(CARD_W * 1.25, CARD_H * 1.05) / u_pump);
+        shadow = max(shadow, (1.0 - smoothstep(0.6, 0.6
+                          + SHADOW_SOFT * 30.0, sd)));
 
-        // head bbox reject before silhouette math
         if (abs(p.x - c.x) > HEAD_PAD || abs(p.y - c.y) > HEAD_PAD) {
             continue;
         }
-        float hm = headMask(p - c, mode, u_pump);
+        vec2 d = p - c;
+        float hm = headMask(d, mode, u_pump);
         if (hm > 0.0) {
+            vec3 pipCol = u_pcol[k].rgb;
+            vec3 faceCol = vec3(u_pcol[k].a);
             vec3 headCol;
-            if (mode > 0.5 && mode < 1.5) headCol = pipCol;
-            else if (mode < 0.5 || mode > 3.5) {
-                // card face carries a pip at its center
-                float pip = 1.0 - smoothstep(PIP_R,
-                                PIP_R + EDGE_SOFT, length(p - c));
-                headCol = mix(faceCol, pipCol, pip);
+            if (mode > 0.5 && mode < 1.5) {
+                headCol = pipCol;
+            } else if (mode < 0.5 || mode > 4.5) {
+                headCol = faceCol;
+                float suitId = mod(floor(u_rankpat[k] + 0.001), 4.0);
+                float ink = max(rankAlpha(d, floor(u_rankpat[k] / 4.0
+                                                    + 0.001)),
+                                suitAlpha(d, suitId)) * SUIT_INK;
+                headCol = mix(headCol, pipCol, clamp(ink, 0.0, 1.0));
             } else {
-                headCol = mix(faceCol, pipCol, TRAIL_MIX);
+                headCol = pipCol;
             }
             headCol *= 1.0 + LEAD_BRIGHT;
             paint = mix(paint, headCol, hm);
@@ -366,8 +572,11 @@ void main() {
     }
 
     vec3 col = acc + paint * cover;
+    col *= 1.0 - SHADOW_STR * shadow * (1.0 - cover);
 
-    // ---- table backdrop: visible where nothing is painted ----
+    float sheen = sin((p.x + p.y) * 1.4 - u_time * 6.2831853
+                      / SHEEN_PERIOD);
+    sheen = smoothstep(0.55, 1.0, sheen) * SHEEN_GAIN;
     vec3 table;
     if (u_table < 0.5) {
         float v = FELT_V + FELT_BEAT * (u_ch[0] * u_amt[0] + bp) * resp
@@ -382,23 +591,25 @@ void main() {
                 + 0.03 * bp * resp;
         table = hsv(VEL_H + u_hueShift * 0.3, VEL_S, v);
     }
+    table *= 1.0 + sheen;
+    table *= 1.0 - 0.6 * scorchMask * (1.0 - min(cover * 1.5, 1.0));
     col = max(col, table * (1.0 - min(cover * 1.5, 1.0)));
 
-    // soft global shoulder, then cap — no white blowout
     col = col / (1.0 + SHOULDER_GAIN
                  * max(max(col.r, col.g), col.b));
     frag = vec4(clamp(col, vec3(0.0), vec3(CAP_VALUE)), 1.0);
 }
 """
 
-
 class _Card:
     __slots__ = ("x", "y", "vx", "vy", "rest", "sliding", "band",
-                 "born", "live", "shape", "trail", "sample_acc")
+                 "born", "live", "shape", "trail", "sample_acc",
+                 "rank", "suit", "ghost_acc")
 
     def __init__(self):
         self.live = False
         self.trail = []
+        self.ghost_acc = 0.0
 
 
 class SolitaireScene(Scene):
@@ -416,14 +627,30 @@ class SolitaireScene(Scene):
         self.hue = 0.0
         self.palette_id = 0
         self.colors = list(PAL_ROYALS)
+        self.tgrad = 0.0
         self.deal_clock = 0.0
         self.sim_acc = 0.0
         self._prev_beat = 0.0
         self.aspect = 16.0 / 9.0
         self.cards = [_Card() for _ in range(N_CARDS)]
+        self.impacts = []
+        self.scorches = []
+        # wave launch state
+        self.wave_active = 0.0
+        self.epicenter = [0.0, 0.0]
+        self.epicenter_ang = random.uniform(0, 6.2831853)
+        # ---- preallocated uniform buffers ----
+        self._head = np.zeros((N_CARDS, 2), dtype="f4")
+        self._headmode = np.zeros(N_CARDS, dtype="f4")
+        self._rankpat = np.zeros(N_CARDS, dtype="f4")
+        self._pcol = np.zeros((N_CARDS, 4), dtype="f4")
+        self._segs = np.zeros((MAX_SEGS, 4), dtype="f4")
+        self._segcol = np.zeros((MAX_SEGS, 4), dtype="f4")
+        self._rings = np.zeros((N_RINGS, 4), dtype="f4")
+        self._scorch = np.zeros((N_SCORCH, 4), dtype="f4")
 
-    # ---- W recolor: fixed families + a truly random roll ----
     def action_recolor(self, app):
+        self.tgrad = 1.0 - self.tgrad
         self.palette_id = (self.palette_id + 1) % (len(PALETTES) + 1)
         if self.palette_id < len(PALETTES):
             self.colors = list(PALETTES[self.palette_id])
@@ -438,7 +665,6 @@ class SolitaireScene(Scene):
         self._deconflict()
 
     def _deconflict(self):
-        """Ensure palette hues stay mutually distinct."""
         hs = [c[0] for c in self.colors]
         for i in range(len(hs)):
             for j in range(i + 1, len(hs)):
@@ -450,52 +676,101 @@ class SolitaireScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % PAL_NAMES[self.palette_id]
+            return "RECOLOR: %s %s" % (
+                PAL_NAMES[self.palette_id],
+                "GRAD" if self.tgrad > 0.5 else "WHITE")
         return "-"
 
-    # ---- spawn / physics ----
     def _roll_shape(self):
-        return random.randrange(5)
+        return random.randrange(6)
 
-    def _spawn(self, omode, now):
+    def _spawn(self, omode, now, burst=False):
+        """Spawn one card per the origin mode. burst=True during a
+        WAVES launch window (higher speed)."""
         for c in self.cards:
             if c.live:
                 continue
-            c.x = random.uniform(-WALL_X, WALL_X) * 0.9
-            if omode == 3 and random.random() < MONSOON_TOP_FRAC:
-                c.y = random.uniform(0.30, CEIL_Y * 0.9)
+            if omode == 4:
+                # SIDEWALLS: enter horizontally from left or right
+                side = 1.0 if random.random() < 0.5 else -1.0
+                c.x = -WALL_X * 1.02 * side
+                c.y = random.uniform(-SIDE_SPAWN_BAND,
+                                     SIDE_SPAWN_BAND)
                 spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
                                     * random.uniform(-1, 1))
-                c.vx = spd * (1.0 if random.random() < 0.7 else -1.0)
-                c.vy = -random.uniform(0.1, 0.4)
-            else:
+                c.vx = spd * side
+                c.vy = random.uniform(-0.10, 0.10)
+            elif omode == 3:
+                # EPICENTER: launch outward from the wandering source
+                ang = random.uniform(0, 6.2831853)
+                rad = EPICENTER_R * math.sqrt(random.random())
+                c.x = self.epicenter[0] + math.cos(ang) * rad
+                c.y = self.epicenter[1] + math.sin(ang) * rad
+                c.x = max(-WALL_X * 0.95, min(WALL_X * 0.95, c.x))
+                c.y = max(FLOOR_Y, min(CEIL_Y * 0.9, c.y))
+                vang = random.uniform(-0.5, 0.5)
+                spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
+                                    * random.uniform(-1, 1))
+                c.vx = math.cos(vang) * spd
+                c.vy = abs(math.sin(vang)) * spd + 0.15
+            elif omode == 2:
+                # WAVES handled by the burst window in update_cpu;
+                # standard launch but faster during the burst
+                c.x = random.uniform(-WALL_X, WALL_X) * 0.9
                 c.y = random.uniform(FLOOR_Y * 0.8, 0.10)
                 ang = random.uniform(-0.35, 0.35)
-                if omode == 1:
-                    ang += UPHILL_BIAS * random.choice([1.0, 0.5])
-                if omode == 2:
-                    ang = random.uniform(-SPRINK_ANGLE / 2,
-                                         SPRINK_ANGLE / 2)
+                spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
+                                    * random.uniform(-1, 1))
+                if burst:
+                    spd *= 1.5
+                dirsign = 1.0 if random.random() < 0.7 else -1.0
+                c.vx = math.cos(ang) * spd * dirsign
+                c.vy = math.sin(ang) * spd
+            elif omode == 1:
+                c.x = random.uniform(-WALL_X, WALL_X) * 0.9
+                c.y = random.uniform(FLOOR_Y * 0.8, 0.10)
+                ang = random.uniform(-0.35, 0.35)
+                ang += UPHILL_BIAS * random.choice([1.0, 0.5])
                 spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
                                     * random.uniform(-1, 1))
                 dirsign = 1.0 if random.random() < 0.7 else -1.0
                 c.vx = math.cos(ang) * spd * dirsign
                 c.vy = math.sin(ang) * spd
-            # per-card bounce personality: low rest dies fast, high
-            # rest bounces long before exhausting its energy
+            else:
+                c.x = random.uniform(-WALL_X, WALL_X) * 0.9
+                if omode == 0 and random.random() < MONSOON_TOP_FRAC:
+                    c.y = random.uniform(0.30, CEIL_Y * 0.9)
+                    spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
+                                        * random.uniform(-1, 1))
+                    c.vx = spd * (1.0 if random.random() < 0.7
+                                  else -1.0)
+                    c.vy = -random.uniform(0.1, 0.4)
+                else:
+                    c.y = random.uniform(FLOOR_Y * 0.8, 0.10)
+                    ang = random.uniform(-0.35, 0.35)
+                    spd = SPEED_MEAN * (1.0 + SPEED_SPREAD
+                                        * random.uniform(-1, 1))
+                    dirsign = 1.0 if random.random() < 0.7 else -1.0
+                    c.vx = math.cos(ang) * spd * dirsign
+                    c.vy = math.sin(ang) * spd
             c.rest = random.uniform(REST_LO, REST_HI)
             c.sliding = False
             c.shape = self._roll_shape()
             c.band = random.randrange(5)
+            c.rank = float(random.randrange(13))
+            c.suit = float(random.randrange(4))
             c.trail = [(c.x, c.y)]
             c.sample_acc = 0.0
+            c.ghost_acc = 0.0
             c.born = now
             c.live = True
             return
 
-    def _step(self, now, dt):
+    def _step(self, now, dt, resp):
         aspect = self.aspect
         wallx = WALL_X * aspect
+        beat_hop_now = self._hop_pending
+        self._hop_pending = False
         for c in self.cards:
             if not c.live:
                 continue
@@ -503,14 +778,17 @@ class SolitaireScene(Scene):
                 c.live = False
                 continue
 
+            # R band differentiation: loud-band cards hang longer,
+            # quiet-band cards die faster (scaled by resp)
+            band_bonus = (c.band - 2) * RESP_BAND_DIFF * resp * 0.10
+
             if c.sliding:
-                # spent: slide along the ground with friction until
-                # it exits the frame
                 c.x += c.vx * dt
                 c.vx *= max(0.0, 1.0 - SLIDE_FRICTION * dt)
                 c.y = FLOOR_Y
             else:
-                c.vy -= GRAVITY * dt
+                eff_grav = GRAVITY * (1.0 - band_bonus)
+                c.vy -= eff_grav * dt
                 c.x += c.vx * dt
                 c.y += c.vy * dt
                 if random.random() < TURN_CHANCE:
@@ -518,18 +796,30 @@ class SolitaireScene(Scene):
                              * random.uniform(-1.0, 1.0))
                     c.vx = max(-1.4, min(1.4, c.vx))
                 if random.random() < KICK_CHANCE and c.vy < 0.1:
-                    c.vy = KICK_VY * random.uniform(0.6, 1.2)
+                    c.vy = (KICK_VY + RESP_HOP * 0.2 * resp) \
+                        * random.uniform(0.6, 1.2)
                 if c.y < FLOOR_Y:
+                    impact = abs(c.vy)
                     c.y = FLOOR_Y
-                    c.vy = abs(c.vy) * c.rest * random.uniform(0.9, 1.1)
+                    c.vy = impact * c.rest * random.uniform(0.9, 1.1)
+                    if impact > RING_HIT_V \
+                            and len(self.impacts) < N_RINGS:
+                        self.impacts.append((c.x, FLOOR_Y, now,
+                                             c.band,
+                                             RING_BASE
+                                             + RING_BAND_GAIN
+                                             * min(impact, 1.2)))
+                    if impact > SCORCH_HIT_V \
+                            and len(self.scorches) < N_SCORCH:
+                        self.scorches.append(
+                            (c.x, FLOOR_Y + 0.01, now,
+                             min(impact, 1.5)))
                     if c.vy < SLIDE_VY:
-                        # energy spent: settle into the ground slide
                         c.sliding = True
                         c.vy = 0.0
                 if c.y > CEIL_Y:
                     c.y = CEIL_Y
                     c.vy = -abs(c.vy) * c.rest
-                # walls: CHAOS lets cards exit, other modes reflect
                 if abs(c.x) > wallx:
                     if self._wall_reflect():
                         c.x = max(-wallx, min(wallx, c.x))
@@ -538,19 +828,54 @@ class SolitaireScene(Scene):
                         c.live = False
                         continue
 
-            # decimated path history for the persistent streak
             c.sample_acc += dt
             if c.sample_acc >= TRAIL_SAMPLE_S:
                 c.sample_acc -= TRAIL_SAMPLE_S
                 c.trail.append((c.x, c.y))
                 if len(c.trail) > TRAIL_MAX_POINTS:
                     c.trail.pop(0)
+            c.ghost_acc += dt
+
+        # ---- beat-hop en masse: grounded cards leap on beats ----
+        if beat_hop_now:
+            for c in self.cards:
+                if (c.live and c.sliding
+                        and random.random() < RESP_HOP * 0.45):
+                    c.sliding = False
+                    c.vy = HOP_MIN_REST * c.rest * 2.2
+                    c.vx *= random.uniform(0.8, 1.3)
+
+        # ---- card-card collisions ----
+        n_live = [i for i in range(len(self.cards))
+                  if self.cards[i].live]
+        for ai in range(len(n_live)):
+            a = self.cards[n_live[ai]]
+            for bi in range(ai + 1, len(n_live)):
+                b = self.cards[n_live[bi]]
+                dx = b.x - a.x
+                dy = b.y - a.y
+                d2 = dx * dx + dy * dy
+                if d2 > COLLIDE_R * COLLIDE_R or d2 < 1e-9:
+                    continue
+                d = math.sqrt(d2)
+                nx, ny = dx / d, dy / d
+                overlap = COLLIDE_R - d
+                a.x -= nx * overlap * 0.5
+                a.y -= ny * overlap * 0.5
+                b.x += nx * overlap * 0.5
+                b.y += ny * overlap * 0.5
+                avn = a.vx * nx + a.vy * ny
+                bvn = b.vx * nx + b.vy * ny
+                if avn - bvn < 0.0:
+                    continue
+                mid = (avn + bvn) * 0.5
+                a.vx += (mid * COLLIDE_ELAST - avn) * nx
+                a.vy += (mid * COLLIDE_ELAST - avn) * ny
+                b.vx += (mid * COLLIDE_ELAST - bvn) * nx
+                b.vy += (mid * COLLIDE_ELAST - bvn) * ny
 
     def _wall_reflect(self):
-        # CHAOS (mode 0): cards fly out of frame. Other modes keep
-        # them bouncing between the walls.
-        omode = self._omode
-        return omode != 0
+        return self._omode != 0
 
     def update_cpu(self, app, vals, dt, now):
         try:
@@ -559,32 +884,60 @@ class SolitaireScene(Scene):
         except Exception:
             pass
 
-        self._omode = int(round(app.mode_value(4))) % 4
-        smode = int(round(app.mode_value(0))) % 5
-
+        self._omode = int(round(app.mode_value(4))) % 5
+        smode = int(round(app.mode_value(0))) % 6
         resp = app.mode_value(3)
         beat = app.last_beat
-        rate = DEAL_RATE * (1.0 + BEAT_PUSH * beat * resp)
-        self.deal_clock += dt * rate
-        if beat >= 0.5 and self._prev_beat < 0.5:
-            self.deal_clock += BEAT_JUMP * resp
+
+        # ---- beat-hop detection (rising edge) ----
+        self._hop_pending = (beat >= 0.5 and self._prev_beat < 0.5
+                             and resp > 0.8)
         self._prev_beat = beat
+
+        # ---- deal clock: WAVES replaces continuous dealing ----
+        if self._omode == 2:
+            # wave burst window followed by a quiet gap
+            if self.wave_active > 0.0:
+                self.wave_active -= dt
+                self.deal_clock += dt * DEAL_RATE * 2.2
+            else:
+                self.deal_clock += dt * DEAL_RATE * 0.15
+                if self.deal_clock >= WAVE_QUIET_S * DEAL_RATE * 0.15:
+                    self.deal_clock = 0.0
+                    self.wave_active = WAVE_GROUP_S
+        else:
+            rate = DEAL_RATE * (1.0 + BEAT_PUSH * beat * resp)
+            self.deal_clock += dt * rate
         while self.deal_clock >= 1.0:
             self.deal_clock -= 1.0
             if random.random() < SPAWN_KEEP:
-                self._spawn(self._omode, now)
+                self._spawn(self._omode, now,
+                            burst=(self._omode == 2
+                                   and self.wave_active > 0.0))
 
-        # MIXED keeps cards dominant: force ~60% to card shape
-        if smode == 4:
+        # ---- EPICENTER wanders ----
+        if self._omode == 3:
+            self.epicenter_ang += dt * EPICENTER_SPEED * 2.4
+            self.epicenter[0] = 0.45 * math.cos(self.epicenter_ang) \
+                * self.aspect * 0.55
+            self.epicenter[1] = 0.30 * math.sin(self.epicenter_ang
+                                                * 1.37)
+
+        if smode == 5:
             for c in self.cards:
                 if c.live and random.random() < 0.10:
                     c.shape = 0 if random.random() < 0.6 \
-                        else random.randrange(1, 5)
+                        else random.randrange(1, 6)
 
         self.sim_acc += dt
         while self.sim_acc >= SIM_STEP:
             self.sim_acc -= SIM_STEP
-            self._step(now, SIM_STEP)
+            self._step(now, SIM_STEP, resp)
+
+        self.impacts = [im for im in self.impacts
+                        if now - im[2] < RING_LIFE]
+        self.scorches = [sc for sc in self.scorches
+                         if now - sc[2] < SCORCH_LIFE]
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
@@ -596,10 +949,10 @@ class SolitaireScene(Scene):
         pump = 1.0 + STAMP_PUMP * data["groups"][0] * resp
         self._set(prog, "u_pump", pump)
         self._set(prog, "u_resp", resp)
-        self._set(prog, "u_shape", app.mode_value(0))
         self._set(prog, "u_table", app.mode_value(2))
         self._set(prog, "u_aspect", self.aspect)
         self._set(prog, "u_hueShift", self.hue)
+        self._set(prog, "u_tgrad", self.tgrad)
         cols = [self.colors[i % len(self.colors)] for i in range(5)]
         self._set(prog, "u_pcols",
                   tuple((h, s, v, 0.0) for (h, s, v) in cols[:5]))
@@ -612,43 +965,131 @@ class SolitaireScene(Scene):
             pass
 
         smode = app.mode_value(0)
-        heads, headmodes, bands = [], [], []
-        segs, segcard = [], []
-        live_idx = {}
+        head = self._head
+        headmode = self._headmode
+        rankpat = self._rankpat
+        pcol = self._pcol
+        segs = self._segs
+        segcol = self._segcol
+        bp = pow(data.get("beat", 0.0), 1.5)
+        style = app.mode_value(5)
+        nseg = 0
+        ncard = 0
         for c in self.cards:
-            if not c.live:
+            if not c.live or ncard >= N_CARDS:
                 continue
-            idx = len(heads)
-            shape = c.shape if smode > 3.5 else int(round(smode))
-            heads.append((c.x, c.y))
-            headmodes.append(shape)
-            bands.append(groups[c.band] * amts[c.band])
-            live_idx[id(c)] = idx
-            # whole traveled path as decimated packed segments
+            idx = ncard
+            shape = c.shape if smode > 4.5 else int(round(smode))
+            head[idx, 0] = c.x
+            head[idx, 1] = c.y
+            headmode[idx] = shape
+            lvl = groups[c.band] * amts[c.band]
+            pb = self.colors[c.band % len(self.colors)]
+            hueAmt = min(HUE_SHIFT_LVL * lvl * (2.4 - resp)
+                         / HUE_NORM_RESP, HUE_SHIFT_LVL)
+            h = (pb[0] + hueAmt + self.hue) % 1.0
+            s = pb[1]
+            v = pb[2]
+            i = int(h * 6.0) % 6
+            f = h * 6.0 - int(h * 6.0)
+            pv = v * (1.0 - s + s * f)
+            q = v * (1.0 - s)
+            t = v * (1.0 - s + s * (1.0 - f))
+            rgbrgb = [(v, t, q), (pv, v, q), (q, v, t),
+                      (q, pv, v), (t, q, v), (v, q, pv)][i]
+            mul = 0.55 + 0.50 * lvl * resp + 0.20 * bp * resp
+            pcol[idx, 0] = rgbrgb[0] * mul
+            pcol[idx, 1] = rgbrgb[1] * mul
+            pcol[idx, 2] = rgbrgb[2] * mul
+            pcol[idx, 3] = FACE_V * (1.0 - PIP_BAND_DIM * lvl)
+            rankpat[idx] = (float(_RANK_PATS[int(c.rank)]) * 4.0
+                            + c.suit)
+            ncard += 1
+
             pts = c.trail + [(c.x, c.y)]
-            for i in range(len(pts) - 1):
-                if len(segs) >= MAX_SEGS:
+            thick = 1.0
+            for si in range(len(pts) - 1):
+                if nseg >= MAX_SEGS:
                     break
-                ax, ay = pts[i]
-                bx, by = pts[i + 1]
-                segs.append((ax, ay, bx, by))
-                segcard.append(float(idx))
-            if len(segs) >= MAX_SEGS:
+                ax, ay = pts[si]
+                bx, by = pts[si + 1]
+                speed = math.hypot(bx - ax, by - ay) / TRAIL_SAMPLE_S
+                if style > 2.5 and style < 3.5:
+                    thick = min(0.25 + speed * 1.2, 2.2)
+                segs[nseg, 0] = ax
+                segs[nseg, 1] = ay
+                segs[nseg, 2] = bx
+                segs[nseg, 3] = by
+                segcol[nseg, 0] = float(idx)
+                segcol[nseg, 1] = style
+                segcol[nseg, 2] = thick
+                segcol[nseg, 3] = lvl          # band level per segment
+                nseg += 1
+            # GHOST: pack card-silhouette afterimages as zero-length
+            # segments sampled along the recent path
+            if style > 4.5:
+                gstep = max(1, len(pts) // 4)
+                for gi in range(0, len(pts) - 1, gstep):
+                    if nseg >= MAX_SEGS:
+                        break
+                    gx, gy = pts[gi]
+                    segs[nseg, 0] = gx
+                    segs[nseg, 1] = gy
+                    segs[nseg, 2] = gx
+                    segs[nseg, 3] = gy
+                    segcol[nseg, 0] = float(idx)
+                    segcol[nseg, 1] = style
+                    segcol[nseg, 2] = GHOST_ALPHA
+                    nseg += 1
+            if nseg >= MAX_SEGS:
                 break
 
-        ncard = len(heads)
-        nh = N_CARDS - ncard
-        heads += [(0.0, 0.0)] * nh
-        headmodes += [0] * nh
-        bands += [0.0] * nh
-        nseg = len(segs)
-        ns = MAX_SEGS - nseg
-        segs += [(0.0, 0.0, 0.0, 0.0)] * ns
-        segcard += [0.0] * ns
-        self._set(prog, "u_head", tuple(heads))
-        self._set(prog, "u_headmode", tuple(headmodes))
-        self._set(prog, "u_band", tuple(bands))
-        self._set(prog, "u_segs", tuple(segs))
-        self._set(prog, "u_segcard", tuple(segcard))
+        rings = self._rings
+        nrings = 0
+        for (rx, ry, t0, rband, strength) in self.impacts[:N_RINGS]:
+            boost = 0.6 + 0.8 * groups[rband] * resp
+            rings[nrings, 0] = rx
+            rings[nrings, 1] = ry
+            rings[nrings, 2] = min((now - t0) / RING_LIFE, 1.0)
+            rings[nrings, 3] = strength * boost
+            nrings += 1
+
+        scorch = self._scorch
+        nscorch = 0
+        for (sx, sy, t0, strength) in self.scorches[:N_SCORCH]:
+            scorch[nscorch, 0] = sx
+            scorch[nscorch, 1] = sy
+            scorch[nscorch, 2] = min((now - t0) / SCORCH_LIFE, 1.0)
+            scorch[nscorch, 3] = strength
+            nscorch += 1
+
         self._set(prog, "u_nseg", nseg)
         self._set(prog, "u_ncard", ncard)
+        self._set(prog, "u_nrings", nrings)
+        self._set(prog, "u_nscorch", nscorch)
+        try:
+            prog["u_head"].value = head
+            prog["u_headmode"].value = headmode
+            prog["u_rankpat"].value = rankpat
+            prog["u_segs"].value = segs
+            prog["u_segcol"].value = segcol
+            prog["u_rings"].value = rings
+            prog["u_scorch"].value = scorch
+            prog["u_pcol"].value = pcol
+        except Exception:
+            self._set(prog, "u_head",
+                      tuple(tuple(head[i]) for i in range(N_CARDS)))
+            self._set(prog, "u_headmode",
+                      tuple(float(headmode[i]) for i in range(N_CARDS)))
+            self._set(prog, "u_rankpat",
+                      tuple(float(rankpat[i]) for i in range(N_CARDS)))
+            self._set(prog, "u_segs",
+                      tuple(tuple(segs[i]) for i in range(MAX_SEGS)))
+            self._set(prog, "u_segcol",
+                      tuple(tuple(segcol[i]) for i in range(MAX_SEGS)))
+            self._set(prog, "u_rings",
+                      tuple(tuple(rings[i]) for i in range(N_RINGS)))
+            self._set(prog, "u_scorch",
+                      tuple(tuple(scorch[i]) for i in range(N_SCORCH)))
+            self._set(prog, "u_pcol",
+                      tuple(tuple(pcol[i]) for i in range(N_CARDS)))

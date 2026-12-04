@@ -11,6 +11,13 @@
 # W recolors via palette families (vivid/pastel/jewel/neon/chrome/
 # inkwash).
 #
+# SILENCE RESILIENCE / AUDIO-STRUCTURE DECOUPLING: the camera, walkers
+# and glow carry fixed minimum levels — structural speeds are constant
+# regardless of audio, and the glow keeps a floor (GLOW_FLOOR). Music
+# adds brightness/beat/radius-pulse on top; it never changes layout
+# turnover or motion pace, so the scene looks the same scale whether
+# audio is playing or silent.
+#
 # CONTROLS:
 #   Q PIPES     - SPARSE / AIRY / PACKED / MAZE / GARDEN
 #                 (first four = flying densities; GARDEN = camera
@@ -23,6 +30,7 @@
 import math
 import random
 
+import numpy as np
 import pyglet
 from pyglet.window import key as K
 
@@ -35,15 +43,18 @@ from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 MAX_SEGS = 256           # capsule pool uploaded to the shader
 TUBE_BASE = 0.14         # base pipe radius
 TUBE_VAR = 0.30          # per-walker radius variation
-WALK_SPEED = 2.6         # walker speed, cells/sec (x music)
+WALK_SPEED = 2.6         # walker speed, cells/sec (fixed; audio no
+                         # longer scales structural speed)
 TURN_CHANCE = 0.10       # lower = longer straight runs before a turn
 WALKER_COUNTS = [32, 48, 64, 72, 64]  # per PIPES mode (5th = GARDEN)
 WALKER_LIFE = (10.0, 22.0)       # shorter life = faster turnover
-SPAWN_AHEAD = (8.0, 16.0)        # spawn distance ahead of camera
-SPAWN_SPREAD = 3.5               # disc radius base at min distance
-SPREAD_GROWTH = 0.55             # disc radius growth per cell of d
+SPAWN_AHEAD = (8.0, 22.0)        # spawn distance ahead of camera
+SPAWN_SPREAD = 6.0               # disc radius base at min distance
+SPREAD_GROWTH = 0.85             # disc radius growth per cell of d
 CULL_DIST = 44.0         # segments farther than this are culled
 MIN_SEG_LEN = 0.03       # segments shorter than this skip the GPU
+SEG_FLOOR = 120          # governor: spawn extra walkers below this
+GOV_MAX_EXTRA = 24       # governor: max extra concurrent walkers
 
 # GARDEN mode: camera parks; walkers build into a cube around it
 GARDEN_HALF = 9.0        # cube half-size in cells (cube is 18 wide)
@@ -61,9 +72,12 @@ SWELL_AMPL = 0.10
 SWELL_OMEGA = 0.9
 RADIUS_MUSIC = 0.40
 RADIUS_BEAT = 0.32
+RADIUS_PULSE_MAX = 1.35  # hard cap on music/beat radius pulse (x)
 WALK_BASS = 0.6
+GLOW_FLOOR = 0.10        # minimum visible glow level per band (silence)
 
-CAM_SPEED = 0.85         # camera forward speed, cells/sec
+CAM_SPEED = 0.85         # camera forward speed, cells/sec (fixed)
+
 CAM_FOV = 1.35
 
 # near-camera fade
@@ -90,7 +104,13 @@ RESP_PRESETS = [0.4, 1.0, 2.0, 3.4]
 RESP_NAMES = ["DIM", "NORMAL", "ELECTRIC", "OVERDRIVE"]
 
 FEEL_SWAYS = [0.0, 0.4, 1.0, 1.8]
-FEEL_NAMES = ["LOCKED", "STEADY", "FLOATING", "ROLLING", "WAYPOINT"]
+FEEL_NAMES = ["LOCKED", "STEADY", "FLOATING", "ROLLING", "WAYPOINT",
+              "LEFT", "CENTER", "RIGHT"]
+# composition bias (FEEL slots 5/6/7): offset the spawn-cloud centre
+# along the camera's RIGHT vector so the pipe cluster sits left,
+# centred or right ON SCREEN — deliberate composition, not accident.
+BIAS_SIGNS = {5: -1.0, 6: 0.0, 7: +1.0}
+BIAS_OFFSET_CELLS = 7.0   # lateral world offset of the spawn cloud
 WAYPOINT_INTERVAL = 3.5
 WAYPOINT_TURN = 1.3
 WAYPOINT_YAW = 1.2
@@ -133,9 +153,11 @@ _GLSL_DEFS = """
 #define FADE_END      %.4f
 #define MONO_TINT     %.4f
 #define NBANDS        %d
+#define GLOW_FLOOR    %.4f
 """ % (MAX_SEGS, CAM_FOV, FOG_BASE, GLOW_SCALAR, FRESNEL_POWER,
        DIFFUSE_KEY, DIFFUSE_FILL, BEAT_FLASH, FLASH_NEAR,
-       BG_R, BG_G, BG_B, FADE_START, FADE_END, MONO_TINT, NBANDS)
+       BG_R, BG_G, BG_B, FADE_START, FADE_END, MONO_TINT, NBANDS,
+       GLOW_FLOOR)
 
 OPTS = [
     {"name": "PIPES", "labels": PIPES_NAMES,
@@ -148,7 +170,7 @@ OPTS = [
     {"name": "RESPONSE", "labels": RESP_NAMES,
      "values": [0.0, 1.0, 2.0, 3.0]},
     {"name": "FEEL", "labels": FEEL_NAMES,
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]},
 ]
 
 ACTIONS = {K.W: "action_recolor"}
@@ -243,9 +265,13 @@ void main() {
         if (i >= u_sn) break;
         float tc = iCapsule(ro, rd, u_sa[i].xyz, u_sb[i].xyz,
                             u_sa[i].w);
-        // reject hits closer than FADE_END: near pipes are fading
-        // anyway and this keeps the camera visually out of every pipe
-        if (tc > FADE_END && tc < bestT) {
+        // NEAREST HIT ALWAYS: hits closer than FADE_END used to be
+        // rejected outright, which let a close pipe (e.g. one swollen
+        // around the camera) blank the ENTIRE screen to background —
+        // every ray rejected, bestI = -1, black. Now the nearest hit
+        // is always taken; the near-camera fade below handles
+        // closeness gracefully instead.
+        if (tc > 0.0 && tc < bestT) {
             bestT = tc;
             bestI = i;
             bestBand = u_sb[i].w;
@@ -259,7 +285,11 @@ void main() {
         hitDist = bestT;
         float band = bestBand;
         vec3 bcol = bandColor(band / float(NBANDS - 1));
-        float lv = u_ch[int(band)] * u_amt[int(band)];
+        // glow level: the band's audio level but never below
+        // GLOW_FLOOR — in silence the pipes still glow gently and
+        // the fresnel sheen keeps them readable.
+        float lv = max(u_ch[int(band)] * u_amt[int(band)],
+                       GLOW_FLOOR);
 
         vec3 nrm = capsuleNormal(ro, rd, bestT,
                                  u_sa[bestI].xyz, u_sb[bestI].xyz);
@@ -336,6 +366,9 @@ class PipesScene(Scene):
         self.garden = False
         self.park_pos = [0.0, 0.0, 0.0]
         self._primed = False
+        # preallocated GPU capsule pools — no per-frame allocations
+        self._sa = np.zeros((MAX_SEGS, 4), dtype="f4")
+        self._sb = np.zeros((MAX_SEGS, 4), dtype="f4")
 
     # ---------- W action ----------
     def action_recolor(self, app):
@@ -399,12 +432,17 @@ class PipesScene(Scene):
         rad = spread * math.sqrt(random.random())
         ca, sa = math.cos(ang), math.sin(ang)
 
+        # composition bias: shift the spawn cloud along the camera's
+        # RIGHT vector (rx,ry,rz) so the on-screen cluster sits
+        # LEFT/CENTER/RIGHT by choice (FEEL 5/6/7), not by accident.
+        bias = BIAS_SIGNS.get(self._last_feel, 0.0) * BIAS_OFFSET_CELLS
         pos = []
         for i in range(3):
             off = ((rx * ca + ux * sa) if i == 0 else
                    (ry * ca + uy * sa) if i == 1 else
                    (rz * ca + uz * sa))
-            p = self.cam_pos[i] + fwd[i] * d + off * rad
+            p = (self.cam_pos[i] + fwd[i] * d + off * rad
+                 + [rx, ry, rz][i] * bias)
             pos.append(float(round(p)))
         self._make_walker(pos)
 
@@ -495,7 +533,7 @@ class PipesScene(Scene):
         e = int(round(app.mode_value(2))) % 4
         r = int(round(app.mode_value(3))) % 4
         tresp = int(round(app.mode_value(4))) % 4
-        y = int(round(app.mode_value(5))) % 5
+        y = int(round(app.mode_value(5))) % len(FEEL_NAMES)
 
         if self._last_now is None:
             self._last_now = now
@@ -524,7 +562,7 @@ class PipesScene(Scene):
         if self.garden:
             # parked: camera holds position. Y FEEL still applies as a
             # gentle look-around sway around the fixed viewpoint.
-            sw = FEEL_SWAYS[y] if y != 4 else 0.6
+            sw = FEEL_SWAYS[min(y, 3)] if y != 4 else 0.6
             self.yaw = 0.35 * sw * math.sin(now * 0.23)
             self.pitch = 0.35 * sw * math.cos(now * 0.17)
             # waypoint look targets also work while parked
@@ -559,14 +597,21 @@ class PipesScene(Scene):
             self.yaw += max(-step, min(step, dyaw))
             self.pitch += max(-step, min(step, dpit))
         else:
-            sw = FEEL_SWAYS[y]
+            # plain sway only — composition bias is now an explicit
+            # FEEL option (LEFT/CENTER/RIGHT), so no compensating drift
+            sw = FEEL_SWAYS[min(y, 3)]
             self.yaw = 0.35 * sw * math.sin(now * 0.23)
             self.pitch = 0.35 * sw * math.cos(now * 0.17)
         self._last_feel = y
 
         fwd = self._fwd_from_angles()
         if not self.garden:
-            speed = CAM_SPEED * (1.0 + 0.5 * bass)
+            # STRUCTURAL SPEED DECOUPLED FROM AUDIO: camera pace used
+            # to scale with bass (up to 1.5x), which drained the pipe
+            # pool faster into the cull radius whenever music played
+            # and made the scene visibly shrink when audio kicked in.
+            # Audio now only drives glow/beat/pulse, never speed.
+            speed = CAM_SPEED
             self.cam_pos = [p + f * speed * dt
                             for p, f in zip(self.cam_pos, fwd)]
 
@@ -576,7 +621,13 @@ class PipesScene(Scene):
         for seg in self.segs:
             band = seg["band"]
             lv = vals[band] * app.channel_amounts[band]
-            pulse = pulse_base * (1.0 + RADIUS_MUSIC * lv * resp)
+            # radius pulse is CAPPED: on a loud beat with OVERDRIVE the
+            # pulse used to reach ~2.6x, inflating pipes until the
+            # camera sat inside them — every ray then hit a capsule
+            # within the near-camera reject radius and the screen went
+            # fully black. Cap keeps pulse modest; music still swells.
+            pulse = min(pulse_base * (1.0 + RADIUS_MUSIC * lv * resp),
+                        RADIUS_PULSE_MAX)
             seg["r_draw"] = seg["r0"] * breathe * pulse
 
         if e == 1:
@@ -589,6 +640,21 @@ class PipesScene(Scene):
         # ---- walker population matches the mode ---------------------
         target_n = (GARDEN_WALKERS if self.garden
                     else WALKER_COUNTS[q])
+        # ---- POPULATION GOVERNOR ----
+        # Segments retire (retract/cull) faster than walkers replace
+        # them in some flight regimes, so the scene slowly dimmed out
+        # over minutes. When the live segment count drops below the
+        # floor, spawn extra walkers (they lay pipe and replenish the
+        # pool) until it recovers. Flight modes only — GARDEN's cube
+        # is a closed economy.
+        if len(self.segs) < SEG_FLOOR:
+            # floor scales with the mode's walker count so SPARSE
+            # isn't force-fed: 2.5 segments per nominal walker.
+            # GARDEN included: faster walkers used to outrun the
+            # containment cull whenever music played.
+            seg_floor = max(SEG_FLOOR, int(2.5 * target_n))
+            deficit = seg_floor - len(self.segs)
+            target_n += min(GOV_MAX_EXTRA, deficit * 2)
         spawn = (self._spawn_garden_walker if self.garden
                  else self._spawn_flight_walker)
         while len(self.walkers) < target_n:
@@ -603,7 +669,11 @@ class PipesScene(Scene):
                 if w["seg"]["state"] == "grow":
                     w["seg"]["state"] = "hold"
                 continue
-            move = WALK_SPEED * (1.0 + WALK_BASS * bass) * dt
+            # STRUCTURAL SPEED DECOUPLED FROM AUDIO: walker pace used
+            # to scale with bass (up to 1.6x); same drain mechanism as
+            # the camera — audio changes layout turnover, not just
+            # liveliness. Fixed pace; glow/beat still react to music.
+            move = WALK_SPEED * dt
             self._advance_walker(w, move, do_full)
         # respawn retired walkers AFTER the loop (no mutation mid-iter)
         for w in self.walkers:
@@ -679,9 +749,9 @@ class PipesScene(Scene):
             for _, seg in ranked[:over]:
                 seg["state"] = "retract"
 
-        # ---- build GPU arrays ---------------------------------------
-        sa = [(0.0, 0.0, 0.0, 0.0)] * MAX_SEGS
-        sb = [(0.0, 0.0, 0.0, 0.0)] * MAX_SEGS
+        # ---- build GPU arrays (preallocated buffers) -----------------
+        sa = self._sa
+        sb = self._sb
         n = 0
         for seg in self.segs:
             if n >= MAX_SEGS:
@@ -693,8 +763,14 @@ class PipesScene(Scene):
             dz = b[2] - a[2]
             if dx * dx + dy * dy + dz * dz < MIN_SEG_LEN * MIN_SEG_LEN:
                 continue            # degenerate stub: skip, no NaNs
-            sa[n] = (a[0], a[1], a[2], seg.get("r_draw", seg["r0"]))
-            sb[n] = (b[0], b[1], b[2], float(seg["band"]))
+            sa[n, 0] = a[0]
+            sa[n, 1] = a[1]
+            sa[n, 2] = a[2]
+            sa[n, 3] = seg.get("r_draw", seg["r0"])
+            sb[n, 0] = b[0]
+            sb[n, 1] = b[1]
+            sb[n, 2] = b[2]
+            sb[n, 3] = float(seg["band"])
             n += 1
 
         # ---- uniforms -----------------------------------------------
@@ -707,6 +783,13 @@ class PipesScene(Scene):
         self._set(prog, "u_build", float(e))
         self._set(prog, "u_camPos", tuple(self.cam_pos))
         self._set(prog, "u_fwd", tuple(fwd))
-        prog["u_sa"].value = tuple(sa)
-        prog["u_sb"].value = tuple(sb)
-        prog["u_sn"].value = n
+        try:
+            prog["u_sa"].value = sa
+            prog["u_sb"].value = sb
+            prog["u_sn"].value = n
+        except Exception:
+            self._set(prog, "u_sa",
+                      tuple(tuple(row) for row in sa))
+            self._set(prog, "u_sb",
+                      tuple(tuple(row) for row in sb))
+            self._set(prog, "u_sn", n)

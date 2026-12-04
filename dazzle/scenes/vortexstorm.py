@@ -1,31 +1,48 @@
 # dazzle/scenes/vortexstorm.py
-# 11: VORTEX STORM 2 — mode-flip SHOWPIECE. Perpetual outward spiral
-# flow; the remixed contract makes every key a stark transformation:
+# 11: VORTEX STORM 2 — mode-flip SHOWPIECE. Perpetual spiral flow; the
+# remixed contract makes every key a stark transformation:
 #
 # CONTROLS:
-#   Q FLOWFIELD — CLASSIC / HELIX / SUPERNOVA / JETSTREAM / MAELSTROM
-#                 Each variant now carries its OWN flow speed, hue
-#                 offset and sharpness, so flipping Q changes the
-#                 whole personality of the storm, not just geometry.
+#   Q FLOWFIELD — CLASSIC / HELIX / SUPERNOVA / JETSTREAM / MAELSTROM /
+#                 TWIN (two orbiting throats with interchanged arms)
+#                 Each variant carries its OWN flow speed, hue offset,
+#                 sharpness and gain, so flipping Q changes the whole
+#                 personality of the storm, not just geometry. ALL
+#                 variants get a slow lazy ORBIT of the vortex centre
+#                 so the composition drifts instead of a locked
+#                 bullseye.
 #   W RECOLOR   — action: SOLID <-> RADIAL/ANGULAR dressing, fresh hue
 #   E TEMPO     — motion personality: CRAWL / MARCH / STAMPEDE /
 #                 FRENZY. Controls base pace, bass-surge reactivity
-#                 and micro-jitter — the storm's heartbeat.
+#                 and micro-jitter (tamed: slow + gentle, no twitch).
 #   R ARMFORM   — arm SHAPE (count baked in):
 #                 4 SPIRES / 6 BOLTS / 8 ARCS / 5 BRAIDS
 #   T SPARKS    — OFF / FAINT / LIVELY / FIRESTORM (outward racers)
-#   Y SHOCK     — OFF / SOFT / PULSE / STORM. The ring now REFRACTS
-#                 the flow field behind it (pinches the spiral as it
-#                 passes), not just an additive halo.
+#   Y SHOCK     — OFF / SOFT / PULSE / STORM. The ring REFRACTS the
+#                 flow field behind it, not just an additive halo.
+#
+# GALAXY DRESSING (always on):
+#   * complementary hue alternation between neighbouring arms
+#   * dust-lane darkening between arms (like galaxy photos)
+#   * arm glow drives local hue warmth
+#
+# DRAMATIC EVENTS (audio-triggered, CPU envelopes, cheap):
+#   * EYE IGNITION — a big bass+beat hit flares the throat white-hot
+#     (fast attack, ~1.5s decay); also briefly boosts arm brightness.
+#   * SPIN REVERSAL — sustained strong bass flips the rotation
+#     direction. The reversal eases in (the flow stalls then runs
+#     backward), so it reads as the storm inhaling, never a snap.
 #
 # AUDIO COUPLING:
-#   * Bass-breathing pitch: sustained bass slowly tightens the spiral
-#     pitch — the vortex visibly 'breathes' with the track.
+#   * Bass-breathing pitch: sustained bass slowly tightens the spiral.
 #   * Flow refraction: the Y shockwave bends the arm field locally.
+#   * Structural motion (orbit pace, base flow rate) does NOT depend
+#     on audio; music adds glow/pulse/events on top.
 #
 # NOTE: OPTS is index-aligned to the MODE_KEYS letters (Q=0 W=1 E=2
 # R=3 T=4 Y=5). W is claimed by ACTIONS, so slot 1 is a placeholder
 # that is never cycled or shown.
+import math
 import random
 
 import pyglet
@@ -43,6 +60,7 @@ FF_HELIX = 1.0
 FF_SUPERNOVA = 2.0
 FF_JETSTREAM = 3.0
 FF_MAELSTROM = 4.0
+FF_TWIN = 5.0
 
 # Per-variant personality (stark differentiation):
 #   speed multiplier, hue offset, arm sharpness, field gain
@@ -52,16 +70,45 @@ FF_PROFILE = {
     FF_SUPERNOVA: (0.85, 0.45, 4.0, 1.15),   # punchy, hot-shifted
     FF_JETSTREAM: (1.45, 0.62, 1.6, 0.80),   # fastest, cool, silky
     FF_MAELSTROM: (0.75, 0.25, 3.5, 1.25),   # slow churn, dense
+    FF_TWIN:      (0.95, 0.18, 2.8, 1.05),   # dual-vortex dance
 }
+
+# --- wandering centre (all variants): lazy orbit of the vortex ---
+CTR_ORBIT_AX = 0.20      # orbit semi-axis, screen-x fraction
+CTR_ORBIT_AY = 0.14      # orbit semi-axis, screen-y fraction
+CTR_RATE_A = 0.11        # slow orbit angular rates (rad/s)
+CTR_RATE_B = 0.071
+CTR_RATE_C = 0.047       # tertiary wobble rate (keeps it organic)
+
+# --- dramatic events ---
+IGNITE_THRESH = 0.62     # bass level that triggers ignition
+IGNITE_ATK = 6.0         # envelope attack (1/s)
+IGNITE_REL = 0.9         # envelope decay (1/s)
+IGNITE_CORE_R = 0.10     # throat flare radius
+IGNITE_CORE_GAIN = 2.2   # flare brightness
+IGNITE_ARM_GAIN = 0.8    # arm brightness boost during ignition
+IGNITE_LOCKOUT = 1.2     # min seconds between ignition triggers
+REVERSE_THRESH = 0.58    # sustained bass level that flips the spin
+REVERSE_LOCKOUT = 9.0    # min seconds between flips
+REVERSE_EASE = 0.55      # ease rate (1/s) through the stall
+
+# --- galaxy coloring ---
+COMP_HUE_SHIFT = 0.5     # complementary hue offset (odd arms)
+PARITY_SOFT = 2.0        # arm-parity blend softness
+DUST_DEPTH = 0.45        # dust-lane darkening between arms
+DUST_POWER = 2.0
 
 # --- E TEMPO: motion personality ---
 # (base pace multiplier, bass-surge multiplier, jitter amount)
+# jitter amounts are TAMED: slow-rate + reduced amplitude (anti-twitch)
 TEMPO_PRESETS = [
     (0.35, 0.25, 0.00),   # CRAWL     — sluggish, dreamy
-    (0.70, 0.60, 0.00),   # MARCH     — steady, military pulse
-    (1.05, 1.10, 0.08),   # STAMPEDE  — herd energy
-    (1.45, 1.90, 0.28),   # FRENZY    — spasming rush
+    (0.70, 0.60, 0.02),   # MARCH     — steady, military pulse
+    (1.05, 1.10, 0.05),   # STAMPEDE  — herd energy
+    (1.45, 1.90, 0.12),   # FRENZY    — rushing but not spastic
 ]
+JITTER_RATE_A = 3.1      # slow jitter rates (was 7.3/11.1 — twitchy)
+JITTER_RATE_B = 4.7
 
 # --- R ARMFORM: (label, arm count, shape code) ---
 SHAPE_SPIRE = 0            # logarithmic spiral (original)
@@ -144,9 +191,9 @@ SCHEME_ANGULAR = 2.0
 OPTS = [
     {"name": "FLOWFIELD",
      "labels": ["CLASSIC", "HELIX", "SUPERNOVA", "JETSTREAM",
-                "MAELSTROM"],
+                "MAELSTROM", "TWIN"],
      "values": [FF_CLASSIC, FF_HELIX, FF_SUPERNOVA, FF_JETSTREAM,
-                FF_MAELSTROM]},                         # slot 0 (Q)
+                FF_MAELSTROM, FF_TWIN]},                # slot 0 (Q)
     {"name": "-", "labels": ["-"], "values": [0.0]},   # slot 1 (W action)
     {"name": "TEMPO",
      "labels": ["CRAWL", "MARCH", "STAMPEDE", "FRENZY"],
@@ -214,6 +261,15 @@ _GLSL_DEFS = """
 #define HUE_DRIFT       %.4f
 #define HUE_SHELL_OFF   %.3f
 #define HUE_SPARK_STEP  %.3f
+#define COMP_HUE_SHIFT  %.3f
+#define PARITY_SOFT     %.3f
+#define DUST_DEPTH      %.3f
+#define DUST_POWER      %.3f
+#define IGNITE_CORE_R   %.3f
+#define IGNITE_CORE_GAIN %.3f
+#define IGNITE_ARM_GAIN %.3f
+#define JITTER_RATE_A   %.3f
+#define JITTER_RATE_B   %.3f
 """ % (FLOW_PHASE_RATE, FLOW_LOG_GAIN, FLOW_BREATH_DEPTH,
        FLOW_BEAT_SURGE, FLOW_FLOOR, ENERGY_FLOOR, ENERGY_GAIN,
        ENERGY_RMS, ARM_RADIAL, ARM_RADIAL_ENERGY, ARM_RADIAL_DEPTH,
@@ -225,7 +281,10 @@ _GLSL_DEFS = """
        SHOCK_REFRACT, SHOCK_REFRACT_W, THROAT_TIGHT, THROAT_RADIUS,
        THROAT_BASE, THROAT_GAIN, THROAT_BEAT, ARC_DASHES,
        SHOULDER_GAIN, CAP_VALUE, HUE_RADIUS_SWEEP, HUE_ANGULAR_SWEEP,
-       HUE_DRIFT, HUE_SHELL_OFFSET, HUE_SPARK_STEP)
+       HUE_DRIFT, HUE_SHELL_OFFSET, HUE_SPARK_STEP,
+       COMP_HUE_SHIFT, PARITY_SOFT, DUST_DEPTH, DUST_POWER,
+       IGNITE_CORE_R, IGNITE_CORE_GAIN, IGNITE_ARM_GAIN,
+       JITTER_RATE_A, JITTER_RATE_B)
 
 FRAG_SRC = """
 #version 330
@@ -242,6 +301,10 @@ uniform float u_spark;     // T: sparks preset
 uniform float u_shock;     // Y: shockwave preset
 uniform float u_breath;    // slow bass envelope (pitch breathing)
 uniform float u_glowv;
+uniform vec2  u_ctr;       // wandering vortex centre (uv space)
+uniform vec2  u_ctr2;      // TWIN second throat
+uniform float u_ignite;    // eye-ignition envelope 0..1
+uniform float u_rev;       // spin direction -1..+1 (eased reversal)
 in  vec2 v_uv;
 out vec4 frag;
 """ + COMMON_GLSL + _GLSL_DEFS + """
@@ -278,10 +341,10 @@ vec3 vsShade(vec3 base, vec2 uv) {
 
 // arm intensity field; SHAPE (u_shape) decides the profile, arms the
 // multiplicity, breath tightens the pitch, flowSpeed drives motion.
+// rev>0 forward spin; negative values run the field backward (the
+// reversal eases through a stall so it never snaps).
 float vsArmField(float r, float a, float t, float arms,
                  float flowSpeed, float beat, float breath) {
-    // per-sharpness comes from the Q profile via main(); here the
-    // shape profiles:
     if (u_shape < 0.5) {
         // SPIRE: log-spiral, pitch tightened by bass breath
         float pitch = FLOW_LOG_GAIN * (1.0 + BREATH_DEPTH * breath);
@@ -322,8 +385,12 @@ void main() {
     float hueA = u_s[1];
     float arms = u_arms;
 
-    float r = length(uv) + 1e-4;
-    float a = atan(uv.y, uv.x);
+    // wandering centre: everything (arms, shell, sparks) is anchored
+    // to the orbiting throat, so the composition drifts organically
+    vec2 uvv = uv - u_ctr;
+
+    float r = length(uvv) + 1e-4;
+    float a = atan(uvv.y, uvv.x);
 
     // ---- Q variant personality ----
     int ffi = int(round(u_ff));
@@ -333,15 +400,17 @@ void main() {
     else if (ffi == 1) { vSpeed=1.20; vHue=0.07; vPow=2.2; vGain=0.95; }
     else if (ffi == 2) { vSpeed=0.85; vHue=0.45; vPow=4.0; vGain=1.15; }
     else if (ffi == 3) { vSpeed=1.45; vHue=0.62; vPow=1.6; vGain=0.80; }
-    else { vSpeed=0.75; vHue=0.25; vPow=3.5; vGain=1.25; }
+    else if (ffi == 4) { vSpeed=0.75; vHue=0.25; vPow=3.5; vGain=1.25; }
+    else { vSpeed=0.95; vHue=0.18; vPow=2.8; vGain=1.05; }
 
-    // ---- E tempo personality: pace, surge, jitter ----
+    // ---- E tempo personality: pace, surge, tamed jitter ----
     float jitter = u_jitter
-                 * (sin(t * 7.3) + 0.5 * sin(t * 11.1));
+                 * (0.6 * sin(t * JITTER_RATE_A)
+                    + 0.4 * sin(t * JITTER_RATE_B));
     float flowSpeed = u_s[0]
         * ((FLOW_FLOOR + u_surge * c0 + FLOW_BEAT_SURGE * u_beat)
            * u_pace + jitter)
-        * vSpeed;
+        * vSpeed * u_rev;          // eased spin reversal
 
     // ---- shockwave refraction: pinch the sample space behind the
     // ring so the spiral visibly bends as the pulse passes ----
@@ -351,14 +420,25 @@ void main() {
                    * smoothstep(FADE_IN, FADE_OUT, r);
     float push = shockAmp * SHOCK_REFRACT
                * exp(-pow((r - rs) * SHOCK_REFRACT_W, 2.0));
-    vec2 uvw = uv - normalize(uv) * push;      // refracted coords
+    vec2 uvw = uvv - normalize(uvv) * push;      // refracted coords
     float rw = length(uvw) + 1e-4;
     float aw = atan(uvw.y, uvw.x);
 
     float armGlow = vsArmField(rw, aw, t, arms, flowSpeed, u_beat,
                                u_breath);
+    // TWIN variant: second orbiting throat with interchanged arms —
+    // the two fields compete for the same screen, weaving together.
+    if (ffi == 5) {
+        vec2 uv2 = uv - u_ctr2;
+        float r2 = length(uv2) + 1e-4;
+        float a2 = atan(uv2.y, uv2.x);
+        float g2 = vsArmField(r2, a2, t, arms * 0.5 + 2.0,
+                              flowSpeed * 0.8, u_beat, u_breath);
+        armGlow = max(armGlow * 0.85, g2 * 0.75)
+                * smoothstep(0.02, 0.12, r2);
+    }
     armGlow = pow(armGlow, 1.0 / max(vPow * 0.34, 0.5)) // variant sharp.
-            * vGain;
+            * vGain * (1.0 + IGNITE_ARM_GAIN * u_ignite);
     float centerFade = smoothstep(FADE_IN, FADE_OUT, r);
     armGlow *= centerFade;
 
@@ -371,15 +451,27 @@ void main() {
                     * exp(-rw * 1.1))
                  * u_glowv;
 
-    vec3 col = vsShade(hsv(fract(hueA + u_hueShift + vHue
-                                 + r * HUE_R_SWEEP
-                                 + t * HUE_DRIFT + armGlow * 0.12),
-                           0.9, radial * u_s[3] * GLOW_SCALE), uv);
+    // ---- galaxy coloring: complementary hue alternation between
+    // neighbouring arms (odd arms shift complementary) ----
+    float parity = 0.5 + 0.5 * sin(aw * arms * 0.5);
+    parity = smoothstep(0.5 - PARITY_SOFT * 0.5,
+                        0.5 + PARITY_SOFT * 0.5, parity);
+    float hueArm = fract(hueA + u_hueShift + vHue
+                         + COMP_HUE_SHIFT * parity
+                         + armGlow * 0.12
+                         + r * HUE_R_SWEEP
+                         + t * HUE_DRIFT);
+    vec3 col = vsShade(hsv(hueArm, 0.9,
+                           radial * u_s[3] * GLOW_SCALE), uv);
+
+    // ---- dust lanes: darken BETWEEN arms like galaxy photos ----
+    float lane = pow(1.0 - armGlow, DUST_POWER);
+    col *= 1.0 - DUST_DEPTH * lane * centerFade;
 
     // faint counter-swirl shimmer
     float phase2 = a * (arms + 2.0) + FLOW_LOG_GAIN * log(r)
                  + t * flowSpeed * 0.7;
-    col += vsShade(hsv(fract(hueA + u_hueShift + 0.45 + vHue), 0.85,
+    col += vsShade(hsv(fract(hueArm + 0.45), 0.85,
                        pow(max(sin(phase2), 0.0), 4.0)
                        * SHIMMER_GAIN * energy * u_glowv
                        * u_s[3] * GLOW_SCALE * centerFade), uv);
@@ -401,7 +493,7 @@ void main() {
         float sa = sr * 9.0 + ph * 6.2831853 + t * 0.3;
         vec2 sp = vec2(cos(sa), sin(sa))
                 * (SPARK_RAD_IN + sr * SPARK_RAD_SPAN);
-        float d = exp(-length(uv - sp) * SPARK_TIGHT) * (1.0 - sr)
+        float d = exp(-length(uvv - sp) * SPARK_TIGHT) * (1.0 - sr)
                 * (SPARK_BASE + SPARK_GAIN * c3) * u_spark;
         col += vsShade(hsv(fract(hueA + u_hueShift + 0.1 + vHue
                                  + fi * HUE_SPARK_STEP), 0.9,
@@ -418,6 +510,11 @@ void main() {
                        exp(-abs(r - THROAT_RADIUS) * THROAT_TIGHT)
                        * (THROAT_BASE + THROAT_GAIN * c0
                           + THROAT_BEAT * u_beat)), uv);
+
+    // ---- EYE IGNITION: big bass+beat flare the throat white-hot ----
+    col += vec3(1.0, 0.93, 0.80)
+         * u_ignite * IGNITE_CORE_GAIN
+         * exp(-abs(r - THROAT_RADIUS * 0.5) / IGNITE_CORE_R);
 
     // soft global shoulder: no clipping into hard white
     col = col / (1.0 + SHOULDER_GAIN
@@ -440,6 +537,12 @@ class VortexStormScene(Scene):
         self.hue = 0.0               # W hue-shift (0 = canonical tones)
         self.scheme = SCHEME_SOLID   # 0 solid / 1 radial / 2 angular
         self.breath = 0.0            # slow bass envelope (pitch)
+        # events
+        self.ignite = 0.0            # eye-ignition envelope 0..1
+        self.rev = 1.0               # eased spin direction -1..+1
+        self._dir = 1.0              # target spin direction
+        self._last_ignite = -10.0
+        self._last_flip = -10.0
 
     # ---- action: cycle SOLID <-> RADIAL/ANGULAR dressing, fresh hue
     def action_recolor(self, app):
@@ -459,11 +562,40 @@ class VortexStormScene(Scene):
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
-        # bass-breathing envelope: fast attack, slow release
         c0 = vals[0] * app.channel_amounts[0]
+        dt = max(app.last_dt, 1e-4)
+
+        # bass-breathing envelope: fast attack, slow release
         rate = (FLOW_BREATH_ATK if c0 > self.breath
-                else FLOW_BREATH_REL) * app.last_dt
+                else FLOW_BREATH_REL) * dt
         self.breath += (c0 - self.breath) * min(1.0, rate)
+
+        # ---- EYE IGNITION: big bass + beat => white-hot throat flare
+        beat = data.get("beat", 0.0)
+        if (c0 > IGNITE_THRESH and beat > 0.5
+                and now - self._last_ignite > IGNITE_LOCKOUT):
+            self.ignite = 1.0
+            self._last_ignite = now
+        # exponential decay toward 0
+        self.ignite *= max(0.0, 1.0 - IGNITE_REL * dt)
+
+        # ---- SPIN REVERSAL: sustained strong bass flips direction.
+        # The eased envelope (u_rev) passes through 0, so the flow
+        # stalls and runs backward — an inhale, never a snap.
+        if (c0 > REVERSE_THRESH
+                and now - self._last_flip > REVERSE_LOCKOUT):
+            self._dir = -self._dir
+            self._last_flip = now
+        self.rev += (self._dir - self.rev) * min(1.0, REVERSE_EASE * dt)
+
+        # ---- wandering centre: slow lazy orbit (time-based, free) --
+        cx = (CTR_ORBIT_AX * math.sin(now * CTR_RATE_A)
+              + 0.4 * CTR_ORBIT_AX * math.sin(now * CTR_RATE_C + 1.1))
+        cy = (CTR_ORBIT_AY * math.sin(now * CTR_RATE_B + 0.7)
+              + 0.4 * CTR_ORBIT_AY * math.cos(now * CTR_RATE_C * 1.3))
+        # TWIN: second throat orbits opposite, tighter
+        cx2 = -cx * 0.6 + 0.10 * math.sin(now * 0.19 + 2.0)
+        cy2 = -cy * 0.6 + 0.07 * math.cos(now * 0.16 + 0.4)
 
         self._set(prog, "u_hueShift", self.hue)
         self._set(prog, "u_glowv", app.mode_value(2))
@@ -481,3 +613,7 @@ class VortexStormScene(Scene):
         self._set(prog, "u_spark", app.mode_value(4))
         self._set(prog, "u_shock", app.mode_value(5))
         self._set(prog, "u_breath", self.breath)
+        self._set(prog, "u_ctr", (cx, cy))
+        self._set(prog, "u_ctr2", (cx2, cy2))
+        self._set(prog, "u_ignite", self.ignite)
+        self._set(prog, "u_rev", self.rev)

@@ -1,6 +1,11 @@
-# dazzle requirements
+# dazzle requirements (core — required on all platforms)
 numpy>=1.24
 moderngl>=5.10
 pyglet>=2.0
 soundcard>=0.4.5
-winsdk>=1.0 ; sys_platform == "win32"
+# Windows now-playing metadata is OPTIONAL and installed best-effort
+# by install.bat (never a hard dependency): winsdk is abandoned (last
+# release 1.0.0b10, 2023 — fresh installs of it fail on every modern
+# Python), and its maintained successor is the winrt-* family, which
+# dazzle/nowplaying.py already imports as a fallback. Missing it only
+# disables the now-playing feature; the app runs fine without it.

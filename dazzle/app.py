@@ -851,6 +851,21 @@ class App:
                 except Exception:
                     pass
 
+        # ---- visualization snapshot + scene id for the legacy path --
+        # (`vis` had gone missing here: the legacy uniform block below
+        # reads warp/params from the local `vis`, restoring the alias.)
+        # Scene ids: the vis may store a string name (e.g. "starfield")
+        # — map it through the SCENES table; unmapped names fall to 0.
+        # (A previous repair used int-only mapping, which sent every
+        # string-named scene to generic shader 0 — blank/legacy look,
+        # doubled EQ.)
+        vis = self.vis
+        scene = vis.get("scene", 0)
+        if isinstance(scene, str):
+            scene = SCENES.get(scene, 0)
+        elif not isinstance(scene, int):
+            scene = 0
+
         # ---- channel levels: smoothed band signal x user amount ----
         for i in range(N_GROUPS):
             lvl = vals[i] * self.channel_amounts[i]

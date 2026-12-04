@@ -245,18 +245,35 @@ func checkPermissionOrExit() {
 
     let sema = DispatchSemaphore(value: 0)
     var lastError: Error?
-    probeOnce { err in
-        if let err = err {
-            // One retry after a settle delay; a genuine TCC denial
-            // fails both times, a transient glitch usually passes.
-            Thread.sleep(forTimeInterval: 1.0)
-            probeOnce { err2 in
-                lastError = err2
-                sema.signal()
-            }
-        } else {
+    probeOnce { probeError in
+        if probeError == nil {
             sema.signal()
+            return
         }
+        // -3801 = "user declined TCC" also fires when the user clicks
+        // "Open System Preferences" on the prompt (macOS tears down
+        // the dialog and SCK reads that as a decline). The user may be
+        // mid-approval, so wait and re-probe patiently instead of
+        // giving up: up to ~90 s of chances to grant.
+        Thread.sleep(forTimeInterval: 5.0)
+        var attempt = 1
+        func reprobe() {
+            probeOnce { err in
+                if err == nil {
+                    sema.signal()
+                    return
+                }
+                attempt += 1
+                if attempt >= 18 {
+                    lastError = err
+                    sema.signal()
+                    return
+                }
+                Thread.sleep(forTimeInterval: 5.0)
+                reprobe()
+            }
+        }
+        reprobe()
     }
     sema.wait()
     if let err = lastError {
@@ -268,7 +285,7 @@ func checkPermissionOrExit() {
     Thread.sleep(forTimeInterval: 1.5)
 }
 
-func run(sampleRate: Int) -> Int32 {
+func run(sampleRate: Int) -> Never {
     // 1. Permission gate.
     checkPermissionOrExit()
 
@@ -292,29 +309,42 @@ func run(sampleRate: Int) -> Int32 {
             }
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
-            try await stream.addStreamOutput(delegate, type: .screen,
-                                             sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap"))
-            do {
-                try await stream.startCapture()
-            } catch {
-                createError = error
+            // addStreamOutput uses the completion-handler form on this
+            // SDK (the async form no longer exists), so bridge it back
+            // to the surrounding Task via a second semaphore.
+            let addSema = DispatchSemaphore(value: 0)
+            var addError: Error?
+            stream.addStreamOutput(delegate, type: .screen,
+                                   sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap")) { addErr in
+                addError = addErr
+                addSema.signal()
+            }
+            addSema.wait()
+            if let addErr = addError {
+                createError = addErr
+            } else {
+                do {
+                    try await stream.startCapture()
+                } catch {
+                    createError = error
+                }
             }
         } catch {
-            createError = error ?? NSError(domain: "dazzle_audio",
-                                           code: 4,
-                                           userInfo: [NSLocalizedDescriptionKey: "stream setup failed"])
+            createError = NSError(domain: "dazzle_audio",
+                                  code: 4,
+                                  userInfo: [NSLocalizedDescriptionKey:
+                                                "stream setup failed: \(error)"])
         }
         sema.signal()
     }
     sema.wait()
     if let e = createError {
         logStderr("setup failed: \(e)")
-        return 4
+        exit(4)          // run() never returns: dispatchMain parks forever
     }
 
-    // 3. Park until signaled.
+    // 3. Park until signaled (never returns).
     dispatchMain()
-    return 0
 }
 
 // -----------------------------------------------------------------------------

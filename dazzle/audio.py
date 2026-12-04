@@ -423,10 +423,15 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr):
                         print(
                             "AUDIO-MACOS: Screen Recording "
                             "permission not granted — not "
-                            "capturing audio. Approve in System "
-                            "Settings > Privacy & Security > "
-                            "Screen Recording, then restart "
-                            "dazzle.", flush=True)
+                            "capturing audio. macOS attributes "
+                            "the permission to the app that "
+                            "launched dazzle (e.g. Terminal/"
+                            "iTerm), not to 'dazzle': enable "
+                            "THAT app under System Settings > "
+                            "Privacy & Security > Screen "
+                            "Recording, then restart dazzle "
+                            "from a freshly opened terminal.",
+                            flush=True)
                         time.sleep(_MAC_PERMISSION_WAIT_S)
                         break          # respawn helper, re-probe
                     if rc == 3:
@@ -676,8 +681,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                     print("Audio: macOS ScreenCaptureKit capture "
                           "started (worker process).", flush=True)
                     for data in _mac_capture_frames(
-                            helper, sample_rate, device_substr,
-                            shared=shared):
+                            helper, sample_rate, device_substr):
                         feed(data)
                 except KeyboardInterrupt:
                     raise
@@ -925,7 +929,11 @@ class AudioTap:
             else:
                 print("SYSTEM AUDIO: helper found — macOS system-audio "
                       "capture available (needs Screen Recording "
-                      "permission).", flush=True)
+                      "permission). NOTE: the permission is "
+                      "attributed to the app that LAUNCHED dazzle "
+                      "(Terminal/iTerm, etc.) — enable that app, "
+                      "not 'dazzle', under System Settings > Privacy "
+                      "& Security > Screen Recording.", flush=True)
 
     def _spawn_worker(self):
         """Replace the current worker. Kills the old process first so

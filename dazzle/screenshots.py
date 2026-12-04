@@ -75,9 +75,42 @@ def take_screenshot(app):
     pass, inside the GL context thread."""
     directory = _shots_dir()
     path = _next_path(directory)
-    w, h = app.win.get_framebuffer_size()
-    # RGBA, 1-byte alignment so there is no stride padding.
-    data = app.ctx.screen.read(components=4, alignment=1)
+    # Trust the actual framebuffer, not cached window geometry: on
+    # Windows (fractional display scaling) get_framebuffer_size() can
+    # lag the real back-buffer dimensions. The real (w, h) is the pair
+    # nearest the reported geometry whose product equals the number of
+    # pixels actually read back.
+    data = app.ctx.screen.read(components=4, alignment=1)  # RGBA
+    n_px = len(data) // 4
+    fbw, fbh = app.win.get_framebuffer_size()
+    if n_px == fbw * fbh:
+        w, h = fbw, fbh
+    else:
+        candidates = []
+        if fbh and n_px % fbh == 0:
+            candidates.append((n_px // fbh, fbh))
+        if fbw and n_px % fbw == 0:
+            candidates.append((fbw, n_px // fbw))
+        if not candidates:
+            # Last resort: scan divisor pairs for the closest aspect
+            # match to the reported geometry.
+            ratio = fbw / fbh
+            best = None
+            h_c = 1
+            while h_c * h_c <= n_px:
+                if n_px % h_c == 0:
+                    w_c = n_px // h_c
+                    err = abs(w_c / h_c - ratio)
+                    if best is None or err < best[0]:
+                        best = (err, w_c, h_c)
+                h_c += 1
+            if best:
+                candidates.append((best[1], best[2]))
+        if candidates:
+            w, h = min(candidates,
+                       key=lambda wh: abs(wh[0] / wh[1] - fbw / fbh))
+        else:
+            w, h = fbw, fbh  # will fail; preserves the old error path
     arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
     arr = arr[::-1]            # flip vertically for PNG
     write_png(path, w, h, arr.tobytes())

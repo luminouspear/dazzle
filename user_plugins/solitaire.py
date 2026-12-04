@@ -12,7 +12,8 @@
 #                cycle pip palettes ROYALS/NEON/JEWELS/CANDY/RAND
 #   E TABLE    — FELT / DARK / VELOUR (sheen works on all three)
 #   R RESPONSE — CHILL / NORMAL / HOT / WILD (music-physics master)
-#   T ORIGINS  — CHAOS / UPHILL / WAVES / EPICENTER / SIDEWALLS
+#   T ORIGINS  — CHAOS / UPHILL / WAVES / EPICENTER / SIDEWALLS /
+#                GRID (wall of cards that pops apart and regenerates)
 #                (walls reflect in every mode except CHAOS)
 #   Y TRAILS   — FULL / FADE / SHORT / STREAK / RIBBONS / GHOST
 #
@@ -82,6 +83,12 @@ WAVE_QUIET_S = 0.9      # quiet gap between waves
 EPICENTER_SPEED = 0.11  # epicenter wander speed (uv/s)
 EPICENTER_R = 0.28      # launch radius around the epicenter
 SIDE_SPAWN_BAND = 0.18  # vertical spread on the side walls
+
+# --- T ORIGINS mode 5: GRID wall drain/regenerate cycle ---
+GRID_POP_S = 0.26       # seconds between grid pops (wall drains in ~25s)
+GRID_REGEN_HOLD = 2.0   # quiet pause after full drain before rebuild
+GRID_POP_MIN_VY = 1.1   # pop impulse upward (velocity units)
+GRID_POP_VX = 0.45      # sideways velocity range on pop
 
 # --- Y TRAILS v3: STREAK / RIBBONS / GHOST additions ---
 GHOST_ALPHA = 0.35      # ghost afterimage brightness
@@ -181,8 +188,8 @@ OPTS = [
      "values": [0.6, 1.0, 1.5, 2.2]},                        # R
     {"name": "ORIGINS",
      "labels": ["CHAOS", "UPHILL", "WAVES", "EPICENTER",
-                "SIDEWALLS"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                   # T
+                "SIDEWALLS", "GRID"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]},              # T
     {"name": "TRAILS",
      "labels": ["FULL", "FADE", "SHORT", "STREAK", "RIBBONS",
                 "GHOST"],
@@ -639,6 +646,10 @@ class SolitaireScene(Scene):
         self.wave_active = 0.0
         self.epicenter = [0.0, 0.0]
         self.epicenter_ang = random.uniform(0, 6.2831853)
+        # GRID cycle state
+        self.grid_state = "empty"   # empty -> run -> hold -> empty
+        self.grid_pop_acc = 0.0
+        self.grid_hold_acc = 0.0
         # ---- preallocated uniform buffers ----
         self._head = np.zeros((N_CARDS, 2), dtype="f4")
         self._headmode = np.zeros(N_CARDS, dtype="f4")
@@ -683,6 +694,64 @@ class SolitaireScene(Scene):
 
     def _roll_shape(self):
         return random.randrange(6)
+
+    # ---- GRID wall cycle -------------------------------------------
+    def _grid_cols_rows(self, n):
+        """Even rectangular grid layout for n cards."""
+        aspect = self.aspect
+        cols = max(1, int(round(math.sqrt(n * aspect * 0.62))))
+        rows = max(1, (n + cols - 1) // cols)
+        return cols, rows
+
+    def _grid_build(self, now):
+        """Snap all cards into an even wall."""
+        n = N_CARDS
+        cols, rows = self._grid_cols_rows(n)
+        span_x = 1.72 * self.aspect / 2.0
+        span_y = 1.06 / 2.0
+        i = 0
+        for r in range(rows):
+            for cc in range(cols):
+                if i >= n:
+                    break
+                c = self.cards[i]
+                c.x = -span_x + (cc + 0.5) * (2.0 * span_x / cols)
+                c.y = span_y - (r + 0.5) * (2.0 * span_y / rows)
+                c.vx = 0.0
+                c.vy = 0.0
+                c.sliding = False
+                c.rest = random.uniform(REST_LO, REST_HI)
+                c.shape = self._roll_shape()
+                c.band = random.randrange(5)
+                c.rank = float(random.randrange(13))
+                c.suit = float(random.randrange(4))
+                c.trail = [(c.x, c.y)]
+                c.sample_acc = 0.0
+                c.ghost_acc = 0.0
+                c.born = now
+                c.live = True
+                i += 1
+        for k in range(i, n):
+            self.cards[k].live = False
+        self.grid_state = "run"
+        self.grid_pop_acc = 0.0
+        self.grid_hold_acc = 0.0
+
+    def _grid_pop(self, now):
+        """Eject one live card from the wall."""
+        import random as _r
+        live = [c for c in self.cards if c.live and c.vy == 0.0
+                and c.vx == 0.0 and not c.sliding]
+        if not live:
+            # everything is already moving; wall drained enough
+            n_live = sum(1 for c in self.cards if c.live)
+            if n_live == 0:
+                self.grid_state = "hold"
+                self.grid_hold_acc = 0.0
+            return
+        c = _r.choice(live)
+        c.vy = GRID_POP_MIN_VY * _r.uniform(0.9, 1.3)
+        c.vx = GRID_POP_VX * _r.uniform(-1.0, 1.0)
 
     def _spawn(self, omode, now, burst=False):
         """Spawn one card per the origin mode. burst=True during a
@@ -774,8 +843,17 @@ class SolitaireScene(Scene):
         for c in self.cards:
             if not c.live:
                 continue
-            if now - c.born > MAX_LIFE:
+            grid_mode = (self._omode == 5)
+            seated = (grid_mode and c.vx == 0.0 and c.vy == 0.0
+                      and not c.sliding)
+            if not grid_mode and now - c.born > MAX_LIFE:
                 c.live = False
+                continue
+            if seated:
+                # wall card waiting to pop: hold position exactly
+                c.trail = [(c.x, c.y)]
+                c.sample_acc = 0.0
+                c.ghost_acc += dt
                 continue
 
             # R band differentiation: loud-band cards hang longer,
@@ -795,7 +873,8 @@ class SolitaireScene(Scene):
                     c.vx *= (1.0 + TURN_STRENGTH
                              * random.uniform(-1.0, 1.0))
                     c.vx = max(-1.4, min(1.4, c.vx))
-                if random.random() < KICK_CHANCE and c.vy < 0.1:
+                if random.random() < KICK_CHANCE and c.vy < 0.1 \
+                        and not grid_mode:
                     c.vy = (KICK_VY + RESP_HOP * 0.2 * resp) \
                         * random.uniform(0.6, 1.2)
                 if c.y < FLOOR_Y:
@@ -803,6 +882,7 @@ class SolitaireScene(Scene):
                     c.y = FLOOR_Y
                     c.vy = impact * c.rest * random.uniform(0.9, 1.1)
                     if impact > RING_HIT_V \
+                            and not grid_mode \
                             and len(self.impacts) < N_RINGS:
                         self.impacts.append((c.x, FLOOR_Y, now,
                                              c.band,
@@ -811,10 +891,12 @@ class SolitaireScene(Scene):
                                              * min(impact, 1.2)))
                     if impact > SCORCH_HIT_V \
                             and len(self.scorches) < N_SCORCH:
-                        self.scorches.append(
-                            (c.x, FLOOR_Y + 0.01, now,
-                             min(impact, 1.5)))
+                        pass  # scorches retired in v4
                     if c.vy < SLIDE_VY:
+                        if grid_mode:
+                            # landed from its pop: recycle out
+                            c.live = False
+                            continue
                         c.sliding = True
                         c.vy = 0.0
                 if c.y > CEIL_Y:
@@ -894,8 +976,25 @@ class SolitaireScene(Scene):
                              and resp > 0.8)
         self._prev_beat = beat
 
-        # ---- deal clock: WAVES replaces continuous dealing ----
-        if self._omode == 2:
+        # ---- deal clock / GRID drain-regenerate cycle ----
+        if self._omode == 5:
+            # safety: everything gone -> hold (rebuild next)
+            if (self.grid_state == "run"
+                    and not any(c.live for c in self.cards)):
+                self.grid_state = "hold"
+                self.grid_hold_acc = 0.0
+            if self.grid_state == "empty":
+                self._grid_build(now)
+            elif self.grid_state == "run":
+                self.grid_pop_acc += dt
+                if self.grid_pop_acc >= GRID_POP_S:
+                    self.grid_pop_acc = 0.0
+                    self._grid_pop(now)
+            elif self.grid_state == "hold":
+                self.grid_hold_acc += dt
+                if self.grid_hold_acc >= GRID_REGEN_HOLD:
+                    self._grid_build(now)
+        elif self._omode == 2:
             # wave burst window followed by a quiet gap
             if self.wave_active > 0.0:
                 self.wave_active -= dt
@@ -908,12 +1007,13 @@ class SolitaireScene(Scene):
         else:
             rate = DEAL_RATE * (1.0 + BEAT_PUSH * beat * resp)
             self.deal_clock += dt * rate
-        while self.deal_clock >= 1.0:
-            self.deal_clock -= 1.0
-            if random.random() < SPAWN_KEEP:
-                self._spawn(self._omode, now,
-                            burst=(self._omode == 2
-                                   and self.wave_active > 0.0))
+        if self._omode != 5:
+            while self.deal_clock >= 1.0:
+                self.deal_clock -= 1.0
+                if random.random() < SPAWN_KEEP:
+                    self._spawn(self._omode, now,
+                                burst=(self._omode == 2
+                                       and self.wave_active > 0.0))
 
         # ---- EPICENTER wanders ----
         if self._omode == 3:

@@ -957,6 +957,12 @@
       "label": "",
       "overrides": []
     },
+    "user_solitaire2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "user_strings.json": {
       "filter": 0,
       "indices": [

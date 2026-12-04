@@ -275,6 +275,16 @@ class Overlays:
 
         w, h = app.win.get_framebuffer_size()
 
+        # Ensure the master GL context is really current before any
+        # pyglet label work: after a monitor/DPI/fullscreen transition
+        # the context can be in a confused state, and glUseProgram then
+        # fails with GLException 0x1282 (Invalid operation) inside
+        # label.draw(). Cheap no-op when already correct.
+        try:
+            app.win.switch_to()
+        except Exception:
+            pass
+
         # ---- rebuild gate: 20 Hz ----
         now = time.monotonic()
         rebuild = now - getattr(self, "_hud_last_build", 0.0) \
@@ -293,6 +303,15 @@ class Overlays:
             self._hud_built = True
             try:
                 ctx = app.ctx
+                # Drain any pending GL error left by an earlier
+                # moderngl call this frame (or last frame's teardown).
+                # Otherwise pyglet's per-call glGetError check blames
+                # the label's glUseProgram for a stale 0x1282. Hard-
+                # bounded: a wedged context must not hang the render
+                # loop (watchdog caught an unbounded spin here once).
+                for _ in range(16):
+                    if not ctx.error:
+                        break
                 self._build_hud_label(app, vals, scene_obj)
                 # measure the band the text actually occupies
                 lines = (self.hud_label.text or "").count("\n") + 1
@@ -321,7 +340,11 @@ class Overlays:
                 # the ORIGINAL error; it is the actual root cause and
                 # the fallback will likely hit the same failure.
                 import traceback
-                traceback.print_exc()
+                if now - getattr(self, "_hud_fail_logged_at", -60.0) > 30.0:
+                    traceback.print_exc()
+                    print("!! hud rebuild failed — falling back to "
+                          "direct draw (throttled to 30s)", flush=True)
+                    self._hud_fail_logged_at = now
                 try:
                     ctx.screen.use()
                     ctx.viewport = (0, 0, w, h)

@@ -104,9 +104,6 @@ BUILTINS = [
      "params": {"speed": 1.0, "hue": 0.80, "complexity": 0.5, "glow": 1.2}},
     {"name": "Plasma Swirl", "scene": "swirl",
      "params": {"speed": 1.0, "hue": 0.35, "complexity": 0.5, "glow": 1.0}},
-    {"name": "Etch a Sketch", "scene": "etch",
-     "stem": "etch_a_sketch",
-     "params": {"speed": 1.0, "hue": 0.30, "complexity": 0.5, "glow": 1.2}},
     {"name": "Vortex Storm", "scene": "vortexstorm",
      "stem": "vortex_storm_2",        # historical filename for slot 12
      "params": {"speed": 1.0, "hue": 0.75, "complexity": 0.5, "glow": 1.2}},

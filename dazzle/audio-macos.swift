@@ -309,25 +309,12 @@ func run(sampleRate: Int) -> Never {
             }
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
-            // addStreamOutput uses the completion-handler form on this
-            // SDK (the async form no longer exists), so bridge it back
-            // to the surrounding Task via a second semaphore.
-            let addSema = DispatchSemaphore(value: 0)
-            var addError: Error?
-            stream.addStreamOutput(delegate, type: .screen,
-                                   sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap")) { addErr in
-                addError = addErr
-                addSema.signal()
-            }
-            addSema.wait()
-            if let addErr = addError {
-                createError = addErr
-            } else {
-                do {
-                    try await stream.startCapture()
-                } catch {
-                    createError = error
-                }
+            try await stream.addStreamOutput(delegate, type: .screen,
+                                             sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap"))
+            do {
+                try await stream.startCapture()
+            } catch {
+                createError = error
             }
         } catch {
             createError = NSError(domain: "dazzle_audio",
@@ -392,4 +379,4 @@ if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 13 {
     exit(3)
 }
 
-exit(run(sampleRate: gSampleRate))
+run(sampleRate: gSampleRate)   // never returns

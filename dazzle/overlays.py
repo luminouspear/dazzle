@@ -30,8 +30,9 @@ LEGEND_PRESETS = "(-) Prev config    (+) Next config    (`) Random " \
                  "config    (digits) Save/Load slots"
 LEGEND_GLOBAL = "(A/Shift+A) Auto-random: %s      (TAB) Editor    " \
                 "(H) Hide Overlay"
-LEGEND_MODE = ("Q/SHIFT+Q select+cycle   UP/DOWN adjust value   "
-               "LEFT/RIGHT slot   SHIFT+letter backwards")
+LEGEND_MODE = ("(A/SHIFT+A) Auto-random: %s   (`) Random   "
+               "(SHIFT+`) Random scene   "
+               "(SHIFT+Q/W/E/R/T/Y) Cycle backwards")
 LEGEND_CHANNEL = ("Q-W-E-R-T-Y select channel   UP/DOWN amount   "
                   "LEFT/RIGHT cycle")
 
@@ -48,7 +49,10 @@ def set_overlay_bold(on):
 def make_label(text="", font_size=11, x=0, y=0, color=C_TITLE,
                anchor_x="left", anchor_y="center", width=None,
                bold=True, dpi=96):
-    bold = bold or _FORCE_BOLD
+    # All overlay text is bold by design (readability at 11px on a
+    # visualizer); the bold kwarg is kept for compatibility but the
+    # accessibility force-bold always wins anyway.
+    bold = True
     kwargs = dict(font_size=font_size, x=x, y=y, color=color,
                   anchor_x=anchor_x, anchor_y=anchor_y, dpi=dpi,
                   font_name=MONO)
@@ -222,13 +226,12 @@ class Overlays:
                 return "?"
             return (e[2] + "+" if e[2] else "") + e[1]
         return (
-            "(%s) next vis   (%s) prev vis   (%s) filter next   (%s) filter prev   (%s) filter clear   (%s) clock   (%s) move clock"
+            "(%s) next vis   (%s) prev vis   (%s) filter next   (%s) filter prev   (%s) filter clear"
             % (k("vis_next"), k("vis_prev"), k("filter_next"),
-               k("filter_prev"), k("filter_clear"), k("toggle_clock"),
-               k("cycle_clock_pos")),
-            "(%s) list   (%s) overlay   (%s) lyrics   (%s) clear canvas   (%s) fullscreen"
-            % (k("list_open"), k("toggle_hud"), k("lyrics"),
-               k("clear_canvas"), k("fullscreen")),
+               k("filter_prev"), k("filter_clear")),
+            "(%s) list   (%s) hide overlay   (%s) clear canvas   (%s) fullscreen"
+            % (k("list_open"), k("toggle_hud"), k("clear_canvas"),
+               k("fullscreen")),
         )
     # ------------- fire meter -------------
     def _draw_fire_meter(self, app, screen_h):
@@ -245,7 +248,16 @@ class Overlays:
         c = (255, int(255 - 110 * fr), int(255 - 235 * fr), 230)
         self.fire_label.text = ftxt
         self.fire_label.color = c
-        self.fire_label.y = 10 + (getattr(self, "_hud_band_h", 0) or 0) + 6
+        # Draw exactly over the reserved blank line in the HUD label:
+        # line 0 is at y = label.y (bottom-anchored), each line up by
+        # line_height. Guarantees placement in the autoplay area.
+        lh = getattr(self.hud_label, "line_height", None) \
+            or int(self.hud_label.font_size * 1.7)
+        line_idx = getattr(self, "_fire_line_index", None)
+        if line_idx is None:
+            return
+        self.fire_label.x = self.hud_label.x
+        self.fire_label.y = self.hud_label.y + line_idx * lh
         self.fire_label.draw()
 
     # ------------- quit confirmation -------------
@@ -403,9 +415,6 @@ class Overlays:
         if app.filter_index != 0:
             lines[-1] += "   FILTER [%s]" % \
                 app.filters.filter_name(app.filter_index)
-        pf = getattr(app, "perf", None)
-        if pf is not None:
-            lines[-1] += "   PERF [%s]" % pf.hud_summary()
         lines.append("─" * 40)
         return lines
 
@@ -449,22 +458,22 @@ class Overlays:
                             (spk.get("min") or 0.0) * 1000.0))
         return lines
 
-    # ---- auto-randomizer status + fire meter ------------------------
-    def _hud_auto_lines(self, app):
+    # ---- auto-randomizer fire meter ----------------------------------
+    def _compute_fire(self, app):
+        """Compute fire-meter state (self.fire_frac / self.fire_text).
+        Runs on every HUD rebuild whenever auto-random is on, debug
+        block or not, so the white->orange lerp tracks live."""
         from . import autorandom as _ar
         now_m = time.monotonic()
         auto_txt = {"off": "off",
                     "variations": "variations",
                     "scenes": "scenes"}.get(
             getattr(app, "auto_mode", "off"), "off")
-        reactive = app.settings.get("auto_reactive", True)
         gap = app.settings.get("auto_interval", 10.0)
-        lines = ["AUTO-RANDOM  mode=%s react=%s gap=%.1fs"
-                 % (auto_txt, "music" if reactive else "timer", gap)]
         self.fire_frac = None
         self.fire_text = ""
         if auto_txt == "off":
-            return lines
+            return ""
         last = getattr(app, "_auto_last_fire", now_m)
         age = now_m - last
         maxage_at = gap * getattr(_ar, "AUTO_MAXAGE_FACTOR", 3.0)
@@ -483,6 +492,25 @@ class Overlays:
         self.fire_frac = min(frac, 1.0)
         self.fire_text = "  fire %s %.1fs->%s" % (
             bar, remain, "SCENE" if auto_txt == "scenes" else "VAR")
+        return self.fire_text
+
+    # ---- auto-randomizer status + fire meter ------------------------
+    def _hud_auto_lines(self, app):
+        from . import autorandom as _ar
+        now_m = time.monotonic()
+        auto_txt = {"off": "off",
+                    "variations": "variations",
+                    "scenes": "scenes"}.get(
+            getattr(app, "auto_mode", "off"), "off")
+        reactive = app.settings.get("auto_reactive", True)
+        gap = app.settings.get("auto_interval", 10.0)
+        lines = ["AUTO-RANDOM  mode=%s react=%s gap=%.1fs"
+                 % (auto_txt, "music" if reactive else "timer", gap)]
+        fire_line = self._compute_fire(app)
+        if fire_line:
+            lines.append(fire_line)
+        if auto_txt == "off":
+            return lines
         if reactive:
             slow = getattr(app, "_auto_slow", 0.0)
             rms = getattr(app, "last_rms", 0.0)
@@ -491,17 +519,16 @@ class Overlays:
             surging = (rms > slow * ratio and rms > floor)
             bat = getattr(app, "_auto_battery", 0.0)
             hold = getattr(_ar, "AUTO_SURGE_HOLD", 0.5)
-            n = int(min(bat / hold, 1.0) * BAR_WIDTH)
-            bbar = "█" * n + "░" * (BAR_WIDTH - n)
             lines.append("  surge %s rms %.3f/%.3f"
                          % ("YES " if surging else "no ", rms, slow))
-            lines.append("  batt  %s %.2f/%.2fs" % (bbar, bat, hold))
+            lines.append("  batt  %.2f/%.2fs" % (bat, hold))
             sil_s = "%.1fs" % (now_m - sil) if sil else "-"
             lines.append("  silent %-5s age %.1fs" % (sil_s, age))
         return lines
 
     # ---- scene mode rows (Q/W/E/R/T/Y) ------------------------------
-    def _hud_mode_lines(self, app, scene_obj, wrap_chars):
+    def _hud_mode_lines(self, app, scene_obj, wrap_chars,
+                        auto_status=None):
         mode_opts = getattr(scene_obj, "OPTS", None) \
             if scene_obj is not None else None
         if not mode_opts:
@@ -519,7 +546,8 @@ class Overlays:
                                 break_long_words=False,
                                 break_on_hyphens=False)
         lines.extend(wrapped)
-        lines.append(LEGEND_MODE)
+        if auto_status is not None:
+            lines.append(LEGEND_MODE % auto_status)
         return lines
 
     # ---- channel level rows (legacy EQ block) -----------------------
@@ -527,7 +555,6 @@ class Overlays:
         from .constants import N_GROUPS, OPTIONS
         lines = []
         for i in range(N_GROUPS):
-            marker = ">" if i == app.band.sel_band else " "
             frozen = " FROZEN" if app.band.freeze[i] else ""
             opt_line = ""
             if i == app.band.sel_band:
@@ -539,8 +566,8 @@ class Overlays:
                        "HUE": app.band.hue[i]}[o]
                 opt_line = "  <- %s: %s" % (o, cur if o == "FREEZE"
                                             else "%.2f" % cur)
-            lines.append("%2s %-8s %s  %.2f%s%s" %
-                         (marker, CHANNEL_NAMES[i], self._bar(vals[i]),
+            lines.append("%-8s %s  %.2f%s%s" %
+                         (CHANNEL_NAMES[i], self._bar(vals[i]),
                           vals[i], frozen, opt_line))
         lines.append(LEGEND_CHANNEL)
         return lines
@@ -563,7 +590,13 @@ class Overlays:
             lines.extend(dbg)
             lines.append("─" * 40)
 
-        autolines = self._hud_auto_lines(app)
+        if getattr(app, "perf_hud", False):
+            autolines = self._hud_auto_lines(app)
+        else:
+            autolines = []
+            # Fire state must still refresh in normal mode so the
+            # meter lerps white->orange live.
+            self._compute_fire(app)
         if autolines:
             lines.extend(autolines)
             lines.append("─" * 40)
@@ -571,22 +604,17 @@ class Overlays:
         if show_eq:
             lines.append("CHANNEL LEVELS")
             for i in range(N_GROUPS):
-                marker = ">" if i == app.sel_channel else " "
-                lines.append("%2s %-8s %s" %
-                             (marker, CHANNEL_NAMES[i],
+                lines.append("%-8s %s" %
+                             (CHANNEL_NAMES[i],
                               self._bar(app.channel_levels[i])))
             lines.append("─" * 40)
 
-        leg = self._legend_strings(app)
-        lines.append("%s" % app.vis.get("name", "?"))
-        lines.append(leg[0])
-        lines.append(leg[1])
+        cur = {e[0]: e for e in bindings(app)}
 
-        mode_lines = self._hud_mode_lines(app, scene_obj, wrap_chars)
-        if mode_lines:
-            lines.extend(mode_lines)
-        elif show_eq:
-            lines.extend(self._hud_eq_lines(app, vals))
+        def ck(aid):
+            e = cur.get(aid)
+            return "?" if e is None else \
+                (e[2] + "+" if e[2] else "") + e[1]
 
         auto_txt = {"off": "off",
                     "variations": "variations",
@@ -595,8 +623,29 @@ class Overlays:
         interval = app.settings.get("auto_interval", 10.0)
         reactive = "music" if app.settings.get("auto_reactive", True) \
             else "timer"
-        lines.append(LEGEND_GLOBAL % (
-            "%s/%ss/%s" % (auto_txt, interval, reactive)))
+        auto_status = "%s/%.1fs/%s" % (auto_txt, interval, reactive)
+
+        # QWERTY/auto-random line: first line after the EQ block.
+        mode_lines = self._hud_mode_lines(app, scene_obj, wrap_chars,
+                                          auto_status)
+        if mode_lines:
+            lines.extend(mode_lines)
+        elif show_eq:
+            lines.extend(self._hud_eq_lines(app, vals))
+
+        lines.append("(1-0) Load saved scene   (SHIFT+1-0) Save scene   "
+                     "(CTRL+1-0) Save global   (ALT+1-0) Load global")
+
+        # Reserve a BLANK fire-meter line inside the HUD layout so the
+        # tinted label can draw exactly over it (in the autoplay area).
+        # Never put fire_text here — it would render white in the HUD
+        # and duplicate the colored meter.
+        lines.append(" ")
+        self._fire_line_index = len(lines) - 1
+        lines.append("(TAB) Settings      (%s) Hide overlay      "
+                     "(%s) Fullscreen     (%s) Clock       (%s) Clock position"
+                     % (ck("toggle_hud"), ck("fullscreen"),
+                        ck("toggle_clock"), ck("cycle_clock_pos")))
         self.hud_label.text = "\n".join(lines)
 
     @staticmethod

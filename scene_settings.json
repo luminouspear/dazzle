@@ -805,7 +805,25 @@
       "label": "",
       "overrides": []
     },
+    "builtin11_vortex_storm_2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin12_nebula_ribbons.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin12_vortex_storm_2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin13_nebula_bloom.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -823,6 +841,18 @@
       "label": "",
       "overrides": []
     },
+    "builtin14_plasma_warp.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin15_plasma_tide.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin15_plasma_warp.json": {
       "filter": 0,
       "indices": [],
@@ -835,13 +865,37 @@
       "label": "",
       "overrides": []
     },
+    "builtin16_synthwave_drive.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin17_sound_wave.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin17_synthwave_drive.json": {
       "filter": 0,
       "indices": [],
       "label": "",
       "overrides": []
     },
+    "builtin18_kaleidoscope.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin18_sound_wave.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin19_big_brother.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -859,6 +913,18 @@
       "label": "",
       "overrides": []
     },
+    "builtin20_vortex_storm.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin21_black_hole.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin21_vortex_storm.json": {
       "filter": 0,
       "indices": [],
@@ -871,7 +937,19 @@
       "label": "",
       "overrides": []
     },
+    "builtin22_matrix.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin23_matrix.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin23_mystify.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -883,13 +961,37 @@
       "label": "",
       "overrides": []
     },
+    "builtin24_parametric_beats.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin25_parametric_beats.json": {
       "filter": 0,
       "indices": [],
       "label": "",
       "overrides": []
     },
+    "builtin25_storm.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin26_hypertube.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "builtin26_storm.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin27_colorbars.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -902,6 +1004,18 @@
       "overrides": []
     },
     "builtin28_colorbars.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin28_dots.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin29_digital_fire.json": {
       "filter": 0,
       "indices": [],
       "label": "",

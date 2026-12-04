@@ -84,7 +84,6 @@ def lookup(app, sym, mods):
     """Reverse lookup: symbol+mods -> action_id or None.
     Modifiers are masked to SHIFT/CTRL/ALT ONLY — NumLock/CapsLock/
     scroll-lock state bits from the OS must never block a bare key."""
-    print("lookup sym=%r mods=%r" % (sym, mods))   # TEMP — delete after
     sym = _canon_sym(sym)
     
     mods = mods & (_K.MOD_SHIFT | _K.MOD_CTRL | _K.MOD_ALT)

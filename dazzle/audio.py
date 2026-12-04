@@ -895,6 +895,14 @@ class AudioTap:
 
     STALL_SECONDS = 1.5
     RETRY_SECONDS = 5.0
+    # When NO data has ever arrived from a freshly spawned worker, the
+    # cause may be a legitimate wait (macOS: helper patiently probing
+    # for Screen Recording approval, up to ~90 s). Restarting quickly
+    # here would spawn a NEW helper on every cycle — each one firing a
+    # fresh TCC prompt (observed as prompt/restart spam). So the very
+    # first data gets a long grace; after data has flowed once, the
+    # fast STALL_SECONDS watchdog takes over.
+    FIRST_DATA_GRACE_S = 150.0
 
     def __init__(self, settings=None):
         self.settings = settings or {}
@@ -906,6 +914,7 @@ class AudioTap:
         self.failed = False
         self._stall_reported = False
         self._last_spawn = 0.0
+        self._ever_got_data = False   # any data since last spawn?
         self.shared = None
         self.proc = None
         # keep the compiled helper in sync with its source (macOS):
@@ -954,6 +963,7 @@ class AudioTap:
             self._last_update = time.monotonic()
             self._stall_reported = False
             self.failed = False
+            self._ever_got_data = False
             print("Audio: capture worker process started (pid %d)."
                   % self.proc.pid, flush=True)
         except Exception as e:
@@ -989,17 +999,27 @@ class AudioTap:
             self._last_update = time.monotonic()
             self._last_rms = vals[5]
             self._stall_reported = False
+            self._ever_got_data = True
             return {"groups": np.array(vals[0:5], dtype=np.float32),
                     "rms": vals[5], "beat": vals[6]}
         stalled = (self.proc is None) or (not self.proc.is_alive()) or \
-            (time.monotonic() - self._last_update > self.STALL_SECONDS)
+            (time.monotonic() - self._last_update >
+             (self.FIRST_DATA_GRACE_S if not self._ever_got_data
+              else self.STALL_SECONDS))
         if stalled and time.monotonic() - self._last_spawn \
                 > self.RETRY_SECONDS:
             if not self._stall_reported:
                 self._stall_reported = True
                 self.failed = True
-                print("Audio: capture worker stalled or exited — serving "
-                      "flat zeros until it restarts.", flush=True)
+                if self._ever_got_data:
+                    print("Audio: capture worker stalled or exited — "
+                          "serving flat zeros until it restarts.",
+                          flush=True)
+                else:
+                    print("Audio: capture worker has produced no data "
+                          "yet (waiting: macOS Screen Recording "
+                          "approval, helper startup...) — flat zeros "
+                          "while it works.", flush=True)
             print("Audio: restarting capture worker...", flush=True)
             self._spawn_worker()
         return self._zero_data()

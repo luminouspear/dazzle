@@ -25,47 +25,8 @@
 # Run:  python main.py
 
 import multiprocessing
+import os
 import sys
-
-# SUPPORTED-PYTHON GUARD: the dependency set has no wheels for the
-# very newest CPython (3.15); a venv made with it (the Python install
-# manager defaults to the newest release) produces a failed pip
-# install and then a confusing ModuleNotFoundError here. Fail fast
-# with the actual fix instead. Supported: 3.10-3.14.
-_UNSUPPORTED_PY_MSG = """
-================================================================
-dazzle: Python {maj}.{min} is not supported yet.
-
-The dependency set has no wheels for this Python (winsdk, numpy),
-so 'pip install -r requirements.txt' would fail (or already did -
-that is why numpy/moderngl imports are missing now).
-
-Fix: rebuild the venv with Python 3.10-3.14:
-
-    py install 3.14
-    py -3.14 -m venv .venv
-    .venv\\Scripts\\pip install -r requirements.txt
-    .venv\\Scripts\\python main.py
-
-(Or install 3.14 from python.org and use 'py -3.14'.)
-See README.md, Requirements.
-================================================================
-"""
-
-
-def _check_python_supported():
-    v = sys.version_info
-    if v.major != 3 or v.minor > 14:
-        # Frozen release builds bundle their own interpreter, so this
-        # can only ever fire for source runs.
-        if getattr(sys, "frozen", False):
-            return
-        print(_UNSUPPORTED_PY_MSG.format(maj=v.major, min=v.minor),
-              flush=True)
-        sys.exit(1)
-
-
-_check_python_supported()
 
 # FROZEN STDOUT POLICY: under --windowed PyInstaller builds there is
 # no valid stdout/stderr; dazzle prints liberally (audio worker, fps
@@ -80,9 +41,8 @@ _check_python_supported()
 if getattr(sys, "frozen", False) and sys.stdout is None \
         and "--multiprocessing-fork" not in sys.argv:
     try:
-        import os as _os
-        _log_path = _os.path.join(
-            _os.path.dirname(_os.path.abspath(sys.executable)),
+        _log_path = os.path.join(
+            os.path.dirname(os.path.abspath(sys.executable)),
             "dazzle.log")
         _log = open(_log_path, "a", buffering=1, encoding="utf-8")
         sys.stdout = _log
@@ -93,6 +53,36 @@ if getattr(sys, "frozen", False) and sys.stdout is None \
         pass
 
 multiprocessing.freeze_support()    # MUST precede everything else
+
+# ---------------------------------------------------------------------------
+# MACOS DOCK ICON: a bare-python process on macOS bounces the generic
+# Python rocket in the Dock for the entire startup (which for dazzle is
+# long: scene compilation, audio worker spawn). Setting the NSApplication
+# icon HERE — before dazzle.app is imported — replaces it with the dazzle
+# icon in both launch modes:
+#   * .app bundle:  process is the venv python exec'd by the bundle
+#     launcher, so LaunchServices can't always infer the bundle icon.
+#   * terminal dev runs:  there IS no bundle; this is the only mechanism.
+# PyObjC ships with macOS system Python; if missing this is silently
+# skipped and behavior is as before. Runs in the parent only — the
+# multiprocessing capture child skips it (no Dock presence anyway).
+# ---------------------------------------------------------------------------
+if sys.platform == "darwin" and "--multiprocessing-fork" not in sys.argv:
+    def _mac_dock_icon():
+        try:
+            from AppKit import NSApplication, NSImage
+            icon_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "dazzle", "assets", "dazzle_icon.png")
+            if not os.path.isfile(icon_path):
+                return
+            img = NSImage.alloc().initWithContentsOfFile_(icon_path)
+            if img is not None:
+                NSApplication.sharedApplication() \
+                    .setApplicationIconImage_(img)
+        except Exception:
+            pass
+    _mac_dock_icon()
 
 from dazzle.app import run
 

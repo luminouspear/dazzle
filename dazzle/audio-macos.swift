@@ -66,7 +66,11 @@ final class AudioTapDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream,
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard type == .screen else { return }
+        // Audio arrives tagged .audio on modern SDKs; early SCK
+        // delivered everything tagged .screen. Accept both so the
+        // helper works across macOS versions. (Video frames tagged
+        // .screen are simply discarded by the conversion below.)
+        guard type == .audio || type == .screen else { return }
         guard isRunning else { return }
 
         // First buffer: announce the negotiated format so the Python
@@ -208,13 +212,21 @@ enum AudioSamples {
 
 func buildStreamConfiguration(sampleRate: Int) -> SCStreamConfiguration {
     let cfg = SCStreamConfiguration()
-    // Audio-only capture: width/height minimum required by API.
-    cfg.width = 2
-    cfg.height = 2
+    // Audio-only capture, but SCK still requires a coherent capture
+    // surface: a 2x2 pixel filter gets the stream connection torn
+    // down ("application connection being interrupted") on newer
+    // macOS. width/height must be a valid rect; the (tiny) video
+    // payload is simply discarded by our delegate — we consume only
+    // the audio tap.
+    cfg.width = 160
+    cfg.height = 120
+    cfg.showsCursor = false
     cfg.capturesAudio = true
     cfg.excludesCurrentProcessAudio = excludeSelfAudio
     cfg.sampleRate = sampleRate
     cfg.channelCount = CHANNELS
+    // Deliver audio promptly instead of batching sparse buffers.
+    cfg.queueDepth = 8
     return cfg
 }
 
@@ -224,113 +236,92 @@ func logStderr(_ msg: String) {
     }
 }
 
-func checkPermissionOrExit() {
+func checkPermissionOrExit(completion: @escaping (Error?) -> Void) {
     // The shareable-content query is the canary: without Screen
     // Recording permission it throws; with it, the content list is
     // populated. (Newer SDKs expose only the async/throws form.)
-    // The query can also fail TRANSIENTLY (launchd registration lag,
-    // system under load) even when permission is granted — so on
-    // failure we retry once before concluding exit code 2.
-    func probeOnce(completion: @escaping (Error?) -> Void) {
-        Task {
+    //
+    // Robustness notes:
+    //  - The query can fail TRANSIENTLY (launchd registration lag,
+    //    system under load) even when permission is granted.
+    //  - Error -3801 ("user declined TCC") ALSO fires when the user
+    //    clicks "Open System Preferences" on the prompt — macOS tears
+    //    down the dialog and SCK reports a decline even though the
+    //    user is mid-approval. So on failure we re-probe patiently
+    //    for up to ~90 s before concluding the grant is absent.
+    //
+    // CRITICAL: this never blocks the main thread. SCK/TCC deliver
+    // their async results via the main queue/run loop; blocking the
+    // main thread on a semaphore starves that queue and the probe
+    // never completes (observed as a silent hang). The result is
+    // delivered via `completion` instead.
+    Task {
+        var lastError: Error? = nil
+        var attempt = 0
+        while attempt < 18 {
             do {
                 _ = try await SCShareableContent.excludingDesktopWindows(
                     true, onScreenWindowsOnly: false)
-                completion(nil)
+                lastError = nil
+                break
             } catch {
-                completion(error)
-            }
-        }
-    }
-
-    let sema = DispatchSemaphore(value: 0)
-    var lastError: Error?
-    probeOnce { probeError in
-        if probeError == nil {
-            sema.signal()
-            return
-        }
-        // -3801 = "user declined TCC" also fires when the user clicks
-        // "Open System Preferences" on the prompt (macOS tears down
-        // the dialog and SCK reads that as a decline). The user may be
-        // mid-approval, so wait and re-probe patiently instead of
-        // giving up: up to ~90 s of chances to grant.
-        Thread.sleep(forTimeInterval: 5.0)
-        var attempt = 1
-        func reprobe() {
-            probeOnce { err in
-                if err == nil {
-                    sema.signal()
-                    return
-                }
+                lastError = error
                 attempt += 1
-                if attempt >= 18 {
-                    lastError = err
-                    sema.signal()
-                    return
-                }
-                Thread.sleep(forTimeInterval: 5.0)
-                reprobe()
+                // Sleep between attempts. Using Task.sleep keeps the
+                // cooperative pool unblocked; the main thread is never
+                // held, so the main queue keeps servicing callbacks.
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
-        reprobe()
+        completion(lastError)
     }
-    sema.wait()
-    if let err = lastError {
-        logStderr("permission probe failed: \(err)")
-        exit(2)
-    }
-    // TCC prompts can appear asynchronously; give the grant a moment
-    // to land before proceeding (matches the old 1.5 s settle).
-    Thread.sleep(forTimeInterval: 1.5)
 }
 
 func run(sampleRate: Int) -> Never {
-    // 1. Permission gate.
-    checkPermissionOrExit()
+    // Everything (permission probe, stream setup) runs inside one
+    // async chain; the main thread goes straight to dispatchMain()
+    // so the main run loop can deliver SCK/TCC callbacks.
 
-    // 2. Build and start the stream. SCK requires a display filter
-    //    even for audio-only streams, so we take the first shareable
-    //    display from the content query.
-    let cfg = buildStreamConfiguration(sampleRate: sampleRate)
-    let delegate = AudioTapDelegate()
-    let sema = DispatchSemaphore(value: 0)
-    var createError: Error?
-
-    Task {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(
-                true, onScreenWindowsOnly: false)
-            guard let display = content.displays.first else {
-                createError = NSError(domain: "dazzle_audio", code: 4,
-                                      userInfo: [NSLocalizedDescriptionKey: "no shareable display"])
-                sema.signal()
-                return
-            }
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let stream = SCStream(filter: filter, configuration: cfg, delegate: delegate)
-            try await stream.addStreamOutput(delegate, type: .screen,
-                                             sampleHandlerQueue: DispatchQueue(label: "dazzle.audio.tap"))
-            do {
-                try await stream.startCapture()
-            } catch {
-                createError = error
-            }
-        } catch {
-            createError = NSError(domain: "dazzle_audio",
-                                  code: 4,
-                                  userInfo: [NSLocalizedDescriptionKey:
-                                                "stream setup failed: \(error)"])
+    // 1. Permission gate (async; exits 2 on standing denial).
+    checkPermissionOrExit { probeError in
+        if let err = probeError {
+            logStderr("permission probe failed: \(err)")
+            exit(2)
         }
-        sema.signal()
-    }
-    sema.wait()
-    if let e = createError {
-        logStderr("setup failed: \(e)")
-        exit(4)          // run() never returns: dispatchMain parks forever
+        logStderr("permission OK")
+
+        // 2. Build and start the stream. SCK requires a display
+        //    filter even for audio-only streams, so we take the first
+        //    shareable display from the content query.
+        let cfg = buildStreamConfiguration(sampleRate: sampleRate)
+        let delegate = AudioTapDelegate()
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    true, onScreenWindowsOnly: false)
+                guard let display = content.displays.first else {
+                    logStderr("no shareable display")
+                    exit(4)
+                }
+                let filter = SCContentFilter(display: display,
+                                             excludingWindows: [])
+                let stream = SCStream(filter: filter,
+                                      configuration: cfg,
+                                      delegate: delegate)
+                try await stream.addStreamOutput(
+                    delegate, type: .screen,
+                    sampleHandlerQueue: DispatchQueue(
+                        label: "dazzle.audio.tap"))
+                try await stream.startCapture()
+                logStderr("capture started")
+            } catch {
+                logStderr("setup failed: \(error)")
+                exit(4)
+            }
+        }
     }
 
-    // 3. Park until signaled (never returns).
+    // 3. Park; the main run loop services SCK/TCC callbacks.
     dispatchMain()
 }
 

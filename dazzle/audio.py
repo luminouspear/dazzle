@@ -407,7 +407,7 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr):
             proc = subprocess.Popen(
                 argv,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=None,      # inherit: helper diagnostics reach console
                 bufsize=0)
             print("AUDIO-MACOS: helper started (pid %d, %d Hz)."
                   % (proc.pid, sample_rate), flush=True)

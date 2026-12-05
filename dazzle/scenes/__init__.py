@@ -42,13 +42,18 @@ if getattr(_sys, "frozen", False):
 # outright. Bundled example plugins ship inside the app; user-added
 # plugins go in the platform-standard per-user location. macOS only:
 # Windows plugins sit beside the exe (freely writable, per-user
-# install dir), Linux AppImages extract before editing.
+# install dir), Linux AppImages extract before editing. Anchored on
+# DATA_DIR from constants.py so all user data shares one root.
 _USER_APP_SUPPORT_DIR = None
 if _sys.platform == "darwin":
-    _base = os.environ.get("HOME") or os.path.expanduser("~")
-    _USER_APP_SUPPORT_DIR = os.path.join(
-        _base, "Library", "Application Support", "dazzle",
-        "user_plugins")
+    try:
+        from .constants import DATA_DIR as _dd
+        _USER_APP_SUPPORT_DIR = os.path.join(_dd, "user_plugins")
+    except Exception:
+        _base = os.environ.get("HOME") or os.path.expanduser("~")
+        _USER_APP_SUPPORT_DIR = os.path.join(
+            _base, "Library", "Application Support", "dazzle",
+            "user_plugins")
 
 SCENE_REGISTRY = {}
 _PROBLEMS = []      # (scene_id, [problems]) collected during the scan

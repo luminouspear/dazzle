@@ -18,9 +18,7 @@
 import os
 import json
 
-from .constants import ROOT_DIR, VIS_DIR
-
-SCENE_SETTINGS_PATH = os.path.join(ROOT_DIR, "scene_settings.json")
+from .constants import SCENE_SETTINGS_PATH, VIS_DIR
 
 
 def load_scene_settings():

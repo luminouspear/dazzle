@@ -57,17 +57,43 @@ COLLIDE_ELAST = 0.80
 CARD_W = 0.060
 CARD_H = 0.084
 
-# principle 3: ghosts (feedback persistence) — long ladder
+# principle 3: ghosts (feedback persistence) — fixed mid decay;
+# trail length is now the recorded-ghost ladder on Y
 DECAYS = [0.9960, 0.9985, 0.99955, 0.99985, 1.0]
-TRAIL_NAMES = ["FADE2S", "FADE4S", "LONG", "VERYLONG", "INFINITE"]
+
+# Y trail ladder: seconds for a flying trail to fade; huge = forever
+TRAIL_FADES = [0.8, 2.0, 4.0, 8.0, 1.0e9]
+TRAIL_NAMES = ["SHORT", "MID", "LONG", "VERYLONG", "FOREVER"]
+
+# recorded trails: points painted as solid dimmed ghost cards,
+# independent of the feedback buffer. Fade while flying; freeze
+# bright when the card dies, held until it regenerates.
+TRAIL_SAMPLE_STEPS = 2      # sim steps between trail points (SHORT)
+TRAIL_FADE_S = 2.5          # seconds for a flying trail to fade
+TRAIL_HELD_FADE = 0.85      # frozen brightness once card is dead
+TRAIL_MAX = 320             # global cap on recorded points
+TRAIL_DIM = 0.80            # ghost-card brightness vs live card
+WALL_V_BIAS = 0.65          # vertical fraction of launch speed
 
 # WALL mode — overscanned cells; wall cards stretch to cell size
-WALL_COLS = 14
-WALL_ROWS = 9
+# 12 x 8 = 96 = N_CARDS exactly: full-span wall, no dead row
+WALL_COLS = 12
+WALL_ROWS = 8
 WALL_REGEN_S = 3.0
 ENERGY_MULT = [0.55, 1.0, 1.55, 2.2]
 MUSIC_SPAWN = 1.1
 MUSIC_REST = 0.045
+
+# E pattern set (WALL): shader cell-coordinate patterns
+PAT_NAMES = ["ROWS", "COLUMNS", "CHECKER", "DIAGONAL",
+             "RINGS", "SCATTER", "NOISE"]
+PAT_IDS = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+
+# E layout set (GAME)
+GAME_LAYOUTS = ["KLONDIKE", "FREECELL", "PYRAMID", "FLOWER"]
+
+# E collision set (DRIFT)
+DRIFT_MODES = ["NO COLLISION", "CARDS", "WALL", "BOTH"]
 
 # klondike layout (GAME) — deck top-left, foundations top-right,
 # 7 EQ columns centered vertically, cards stacking upward
@@ -91,8 +117,11 @@ TOP_ROW_Y = 0.36
 WALL_PALETTES = [
     ("PASTEL",  [0.08, 0.14, 0.45, 0.55, 0.62, 0.92], 0.35, 0.92),
     ("VIVID",   [0.00, 0.13, 0.32, 0.52, 0.70, 0.86], 0.95, 0.95),
+    ("NEON",    [0.83, 0.58, 0.33, 0.13, 0.47, 0.70], 1.00, 1.00),
+    ("DEEP",    [0.61, 0.00, 0.45, 0.99, 0.13, 0.28], 0.85, 0.55),
     ("JEWELS",  [0.55, 0.63, 0.75, 0.83, 0.92, 0.45], 0.70, 0.80),
     ("GREYS",   [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],       0.05, 0.90),
+    ("RANDOM",  None,                                  0.90, 0.95),
     ("RAINBOW", None,                                  0.80, 0.95),
 ]
 FELT_RGB = (0.22, 0.62, 0.14)     # bright classic-solitaire green
@@ -101,31 +130,38 @@ OPTS = [
     {"name": "MODE",                       # Q
      "labels": ["GAME", "DRIFT", "WALL"],
      "values": [0.0, 1.0, 2.0]},
-    {"name": "PALETTE",                    # W action cycles
-     "labels": ["-", "PASTEL", "VIVID", "JEWELS", "GREYS"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
-    {"name": "TRAILS",                     # E
-     "labels": TRAIL_NAMES,
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
-    {"name": "RATE",                       # R
+    {"name": "PALETTE",                    # W (colors only)
+     "labels": ["PASTEL", "VIVID", "NEON", "DEEP", "JEWELS",
+                "GREYS", "RANDOM", "RAINBOW"],
+     "values": [float(i) for i in range(8)]},
+    {"name": "PATTERN",                    # E: layout/collision/pattern
+     "labels": ["KLONDIKE | NO-COLL", "FREECELL | CARDS",
+                "PYRAMID | WALL", "FLOWER | BOTH",
+                "ROWS", "COLUMNS", "CHECKER", "DIAGONAL",
+                "RINGS", "SCATTER", "NOISE"],
+     "values": [float(i) for i in range(11)]},
+    {"name": "RATE",                       # R launch interval
      "labels": ["SLOW", "STEADY", "RAPID", "MAXIMUM", "VOLLEY"],
      "values": [1.2, 0.55, 0.30, 0.12, 0.0]},
     {"name": "ENERGY",                     # T
      "labels": ["SOFT", "NORMAL", "HARD", "VIOLENT"],
      "values": [0.0, 1.0, 2.0, 3.0]},
-    {"name": "MUSIC",                      # Y
-     "labels": ["OFF", "SPAWN", "BOUNCE", "BOTH"],
-     "values": [0.0, 1.0, 2.0, 3.0]},
+    {"name": "TRAIL",                      # Y: ghost trail ladder
+     "labels": TRAIL_NAMES,
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
 ]
 
-ACTIONS = {K.W: "action_palette"}
+ACTIONS = {}
 
 _GLSL_DEFS = """
 #define N_CARDS        %d
 #define CARD_W          %.4f
 #define CARD_H          %.4f
 #define IMPACT_SPLASH   %.4f
-""" % (N_CARDS, CARD_W, CARD_H, IMPACT_SPLASH)
+#define TRAIL_MAX       %d
+#define TRAIL_DIM       %.4f
+#define TRAIL_ALPHA     %.4f
+""" % (N_CARDS, CARD_W, CARD_H, IMPACT_SPLASH, TRAIL_MAX, TRAIL_DIM, 0.60)
 
 FRAG_SRC = """
 #version 330
@@ -137,9 +173,17 @@ uniform vec4  u_card[N_CARDS];   // xy pos, z = width scale, w unused
 uniform vec4  u_col[N_CARDS];    // current card color
 uniform vec4  u_splash[16];      // xy, age, size
 uniform vec4  u_scol[16];
+uniform vec4  u_trail[TRAIL_MAX];  // xy pos, wscale, fade 0..1
+uniform vec4  u_tcol[TRAIL_MAX];
 uniform vec3  u_felt;
+uniform float u_pat;       // wall pattern 0 stripes 1 checker 2 diag 3 scatter
+uniform float u_wcw;       // wall cell width
+uniform float u_wch;       // wall cell height
+uniform float u_wsx;       // wall span x
+uniform float u_wsy;       // wall span y
 uniform int   u_ncard;
 uniform int   u_nsplash;
+uniform int   u_ntrail;
 uniform sampler2D u_prev;
 in  vec2 v_uv;
 out vec4 frag;
@@ -192,8 +236,65 @@ void main() {
                                 max(abs(d.x / cfx),
                                     abs(d.y / CARD_H)));
         vec3 face = u_col[i].rgb * m * (1.0 - 0.30 * edge);
+        // wall cards (cell-stretched) get the pattern modulation;
+        // flying cards (wscale 1) keep their plain color
+        if (u_card[i].z > 1.5 && u_pat > 0.5) {
+            vec2 cell = vec2(
+                floor((c.x + u_wsx * 0.5) / u_wcw),
+                floor((u_wsy * 0.5 - c.y) / u_wch));
+            float k = 1.0;
+            if (u_pat < 1.5) {
+                // COLUMNS: vertical bands via per-column tint
+                k = mod(cell.x, 3.0) * 0.18 + 0.65;
+            } else if (u_pat < 2.5) {
+                // CHECKER: alternate cells lighter/darker
+                k = mod(cell.x + cell.y, 2.0) * 0.45 + 0.55;
+            } else if (u_pat < 3.5) {
+                // DIAGONAL stripes over cell coords
+                k = mod(cell.x + cell.y, 3.0) * 0.20 + 0.60;
+            } else if (u_pat < 4.5) {
+                // RINGS: brightness bands by distance from center
+                vec2 fc = cell - vec2(6.0, 4.0);
+                k = mod(floor(length(fc) * 0.9), 3.0) * 0.20 + 0.60;
+            } else if (u_pat < 5.5) {
+                // SCATTER: hash-based per-cell brightness tiers
+                float h = fract(sin(dot(cell,
+                           vec2(127.1, 311.7))) * 43758.5453);
+                k = floor(h * 4.0) * 0.20 + 0.55;
+            } else {
+                // NOISE: finer hash, smoother tier gradient
+                float h = fract(sin(dot(cell + 7.0,
+                           vec2(269.5, 183.3))) * 43758.5453);
+                k = h * 0.5 + 0.5;
+            }
+            face *= k;
+        }
         paint = max(paint, face);
     }
+
+    // ---------- recorded trails: solid dimmed ghost cards ----------
+    // composited OVER the card layer: a popped card floats in
+    // front of the wall, so its ghost trail occludes the cards
+    vec3 tpaint = vec3(0.0);
+    float tm = 0.0;
+    for (int t = 0; t < TRAIL_MAX; t++) {
+        if (t >= u_ntrail) break;
+        vec2 c = u_trail[t].xy;
+        float cfx = CARD_W * u_trail[t].z;
+        if (abs(p.x - c.x) > cfx * 2.2
+                || abs(p.y - c.y) > CARD_H * 2.2) continue;
+        vec2 d = p - c;
+        float m = rectMask(d, cfx, CARD_H);
+        if (m <= 0.0) continue;
+        vec3 face = u_tcol[t].rgb * u_trail[t].w;
+        if (m > tm) {                 // nearest/newest ghost wins
+            tpaint = face;
+            tm = m;
+        }
+    }
+    // trails sit at 60% opacity over whatever is behind
+    tm *= TRAIL_ALPHA;
+    paint = mix(paint, tpaint, tm);
 
     // trails = the cards painted into the feedback buffer
     vec3 col = acc + paint + splash;
@@ -206,7 +307,8 @@ void main() {
 class _Card:
     __slots__ = ("x", "y", "vx", "vy", "live", "seated", "home_x",
                  "home_y", "flying", "bounces", "color", "hop_y",
-                 "hop_v", "hue", "level", "regen", "wscale", "sidx")
+                 "hop_v", "hue", "level", "regen", "wscale", "sidx",
+                 "trail", "tsample")
 
     def __init__(self):
         self.live = False
@@ -227,6 +329,9 @@ class _Card:
         self.regen = 0.0
         self.wscale = 1.0
         self.sidx = 0
+        # trail: list of [x, y, wscale, fade, (r,g,b)]
+        self.trail = []
+        self.tsample = 0
 
 
 def _hsv_rgb(h, s, v):
@@ -258,6 +363,7 @@ class Solitaire2Scene(Scene):
     def __init__(self):
         super().__init__()
         self.pal_id = 0                     # start on PASTEL-ish
+        self.pat_id = 0                     # E: pattern / layout
         self.aspect = 16.0 / 9.0
         self.sim_acc = 0.0
         self.cards = [_Card() for _ in range(N_CARDS)]
@@ -271,10 +377,40 @@ class Solitaire2Scene(Scene):
         self._colb = np.zeros((N_CARDS, 4), dtype="f4")
         self._spb = np.zeros((16, 4), dtype="f4")
         self._scolb = np.zeros((16, 4), dtype="f4")
+        self._trb = np.zeros((TRAIL_MAX, 4), dtype="f4")
+        self._tcolb = np.zeros((TRAIL_MAX, 4), dtype="f4")
+        self._last_pat = 0
+        self._trail_fade = TRAIL_FADES[1]
+        self._last_eraw = 0
 
-    def action_palette(self, app):
-        self.pal_id = (self.pal_id + 1) % len(WALL_PALETTES)
-        self._recolor_all()
+    @staticmethod
+    def _e_index(raw, mode):
+        """Effective E index for the current mode: GAME uses the
+        layout labels (0-3), WALL the pattern labels (4-10), DRIFT
+        the collision labels (0-3). Raw slot value wraps per mode."""
+        if mode == 0:
+            return int(raw) % 4
+        if mode == 2:
+            return 4 + int(raw) % 7
+        return int(raw) % 4
+
+    def _e_label(self, mode):
+        raw = getattr(self, "_last_eraw", 0)
+        i = self._e_index(raw, mode)
+        if mode == 0:
+            return GAME_LAYOUTS[i]
+        if mode == 2:
+            return PAT_NAMES[i - 4]
+        return DRIFT_MODES[i]
+
+    # ---------------- slot / option handling ----------------
+    def _apply_pattern(self, pat, mode, now):
+        """E slot changed: relayout (GAME) or recolor (WALL)."""
+        self._last_pat = pat
+        if mode == 0:
+            self._mode_reset(0, now)
+        elif mode == 2:
+            self._recolor_all()
 
     def action_slot_label(self, slot):
         if slot == 1:
@@ -284,21 +420,43 @@ class Solitaire2Scene(Scene):
     # ---------------- colors ----------------
     def _level_color(self, level, energy=0.0):
         name, hues, sat, val = WALL_PALETTES[self.pal_id]
-        if hues is None:                      # RAINBOW: hue by level
-            h = (level / 8.0) % 1.0
+        if hues is None:
+            if name == "RANDOM":
+                h = random.random()   # random hue per card
+            else:                     # RAINBOW: hue by level
+                h = (level / 8.0) % 1.0
         else:
             h = hues[level % len(hues)]
         v = min(val + 0.1 * energy, 1.0)
         return _hsv_rgb(h % 1.0, sat, v)
 
     def _recolor_all(self):
+        pat = self._last_pat
         for c in self.cards:
-            if not c.flying:
-                c.color = self._level_color(
-                    c.level, self._last_groups[0])
+            # every card shifts, flying or not
+            if pat == 5 and c.seated:       # COLUMNS by cell x
+                cw = 1.94 * self.aspect / WALL_COLS
+                c.level = int((c.x + 0.97 * self.aspect)
+                              // cw) % 6
+            elif pat in (9, 10) and c.seated:
+                c.level = random.randrange(6)
+            c.color = self._level_color(
+                c.level, self._last_groups[0])
 
     # ---------------- klondike layout (GAME) ----------------
     def _game_layout(self, c, i):
+        pat = self._last_pat
+        if pat == 1:
+            self._freecell_layout(c, i)
+        elif pat == 2:
+            self._pyramid_layout(c, i)
+        elif pat == 3:
+            self._flower_layout(c, i)
+        else:
+            self._klondike_layout(c, i)
+        c.sidx = 0
+
+    def _klondike_layout(self, c, i):
         sx, sy = STOCK_POS
         if i < 28:
             k = i % 4
@@ -306,8 +464,8 @@ class Solitaire2Scene(Scene):
             c.home_y = sy - k * 0.002
         elif i < 32:
             fi = i - 28
-            c.home_x = FOUND_X0 + fi * FOUND_DX
-            c.home_y = TOP_ROW_Y
+            c.home_x = FOUND_X0 - 0.12 + fi * FOUND_DX
+            c.home_y = TOP_ROW_Y - 0.06
         else:
             k = i - 32
             pile = k % 7
@@ -315,7 +473,82 @@ class Solitaire2Scene(Scene):
             c.sidx = depth
             c.home_x = TAB_X0 + pile * TAB_DX
             # stack upward from the baseline (EQ bars grow up)
-            c.home_y = TAB_BASE + depth * TAB_DY
+            c.home_y = TAB_BASE - 0.06 + depth * TAB_DY
+        c.x = c.home_x
+        c.y = c.home_y
+        c.seated = True
+        c.flying = False
+        c.wscale = 1.0
+
+    def _freecell_layout(self, c, i):
+        # 8 cascades of 6, each column tied to a music band;
+        # centered vertically so the whole scene doesn't ride high
+        pile = i % 8
+        depth = i // 8
+        c.sidx = depth
+        c.level = EQ_BANDS[pile % 7]
+        c.home_x = TAB_X0 + pile * (TAB_DX * 7.0 / 8.0)
+        c.home_y = -0.36 + depth * TAB_DY
+        c.x = c.home_x
+        c.y = c.home_y
+        c.seated = True
+        c.flying = False
+        c.wscale = 1.0
+
+    def _pyramid_layout(self, c, i):
+        # two mirrored triangles (39 cards each: 12*13/2 = 78 total
+        # split as left/right), remaining 18 form a reserve row
+        rows = 12                        # cards per half pyramid
+        half = rows * (rows + 1) // 2    # 78 -> but 96 cards, so
+        per_pyramid = 39                 # smaller triangles of 8
+        if i < 78:
+            pid = 0 if i < 39 else 1     # left / right pyramid
+            j = i - pid * 39
+            r = 0
+            n = 1
+            while j >= r + n:
+                r += n
+                n += 1
+            k = j - r
+            pitch = CARD_W * 2.1
+            axis = (-0.525 * self.aspect if pid == 0
+                    else 0.525 * self.aspect)
+            c.home_x = axis + (k - (n - 1) * 0.5) * pitch
+            c.home_y = CEIL_Y - 0.10 - r * (CARD_H * 1.45)
+            c.level = (r + pid * 3) % 6
+        else:
+            k = i - 78
+            c.home_x = -0.9 * self.aspect + k * (CARD_W * 2.1)
+            c.home_y = FLOOR_Y + CARD_H * 0.9
+            c.level = 0
+        c.x = c.home_x
+        c.y = c.home_y
+        c.seated = True
+        c.flying = False
+        c.wscale = 1.0
+
+    def _flower_layout(self, c, i):
+        # concentric rings of cards around center; center stack
+        rings = [(8, 0.14), (16, 0.30), (24, 0.50), (48, 0.74)]
+        cum = 0
+        placed = False
+        for cnt, rad in rings:
+            if i < cum + cnt:
+                k = i - cum
+                ang = 6.2831853 * k / cnt
+                c.home_x = math.cos(ang) * rad * self.aspect * 0.55
+                c.home_y = math.sin(ang) * rad
+                c.hue = (ang / 6.2831853 + 0.0) % 1.0
+                c.color = _hsv_rgb(c.hue, 0.75, 0.95)
+                c.level = (cum + k) % 6
+                placed = True
+                break
+            cum += cnt
+        if not placed:
+            k = i - 96 + 12              # center cluster of 12
+            c.home_x = (k % 3 - 1) * CARD_W * 2.2
+            c.home_y = -(k // 3 - 1.5) * CARD_H * 1.6
+            c.level = 2
         c.x = c.home_x
         c.y = c.home_y
         c.seated = True
@@ -326,7 +559,13 @@ class Solitaire2Scene(Scene):
     def _wall_layout(self, c, i):
         col = i % WALL_COLS
         row = i // WALL_COLS
-        c.level = row % 6
+        pat = self._last_pat
+        if pat == 5:                    # COLUMNS: hue by column
+            c.level = col % 6
+        elif pat in (9, 10):            # SCATTER / NOISE: random hue
+            c.level = random.randrange(6)
+        else:
+            c.level = row % 6
         span_x = 1.94 * self.aspect
         span_y = 1.12
         cw = span_x / WALL_COLS
@@ -355,6 +594,9 @@ class Solitaire2Scene(Scene):
             c.wscale = 1.0
             c.live = True
         self.splashes = []
+        for c in self.cards:
+            c.trail = []
+            c.tsample = 0
         if mode == 0:
             for i, c in enumerate(self.cards):
                 self._game_layout(c, i)
@@ -377,12 +619,17 @@ class Solitaire2Scene(Scene):
         c.seated = False
         c.bounces = 0
         if custom is None:
-            c.vy = random.uniform(*POP_VY) * energy
-            c.vx = random.choice([-1.0, 1.0]) \
-                * random.uniform(*POP_VX) * energy
+            # full random angle so arcs leave in any direction;
+            # vertical component tempered so sweeps stay Gif-ish
+            ang = random.uniform(0.0, 6.2831853)
+            spd = random.uniform(0.5, 1.25) * energy
+            c.vy = math.sin(ang) * spd * WALL_V_BIAS
+            c.vx = math.cos(ang) * spd
         else:
             c.vy, c.vx = custom
         c.wscale = 1.0        # flight restores exact card ratio
+        c.trail = [[c.x, c.y, c.wscale, 1.0, tuple(c.color)]]
+        c.tsample = 0
         # color stays: its filter-level color, frozen
 
     def _pop_card(self, energy):
@@ -399,22 +646,21 @@ class Solitaire2Scene(Scene):
             c.vy = random.uniform(0.55, 1.05) * energy
             c.vx = random.uniform(0.65, 1.15) * energy
         else:
-            c.vy = random.uniform(*POP_VY) * energy
-            c.vx = random.choice([-1.0, 1.0]) \
-                * random.uniform(*POP_VX) * energy
-        self._launch(c, energy, custom=(c.vy, c.vx))
+            # wall: fully random direction (handled in _launch)
+            c.vy = c.vx = 0.0
+        self._launch(c, energy, custom=None if mode != 0
+                     else (c.vy, c.vx))
 
-    def _splash(self, c):
+    def _splash(self, c, y=None):
         if len(self.splashes) < 16:
-            self.splashes.append([c.x, FLOOR_Y + 0.01, 0.0,
+            self.splashes.append([c.x, (FLOOR_Y + 0.01) if y is None
+                                  else y, 0.0,
                                   min(0.5 + abs(c.vy) * 0.5, 1.5),
                                   c.color])
 
     def _step(self, now, dt, mode, bass):
         aspect = WALL_X * self.aspect
-        rest = BOUNCE_REST
-        if self._yen in (2, 3):
-            rest = min(BOUNCE_REST + MUSIC_REST * bass * 3.0, 0.995)
+        rest = min(BOUNCE_REST + MUSIC_REST * bass * 3.0, 0.995)
         wall_ws = _wall_wscale(self)
         for c in self.cards:
             if not c.live:
@@ -427,6 +673,9 @@ class Solitaire2Scene(Scene):
                         c.y = c.home_y
                         c.seated = True
                         c.wscale = wall_ws
+                        c.trail = []          # wipe held trail
+                        c.tsample = 0
+                # trail fades stay frozen until regeneration
                 continue
             if c.flying:
                 # principle 1: true ballistics
@@ -440,19 +689,69 @@ class Solitaire2Scene(Scene):
                     self._splash(c)
                 if c.y > CEIL_Y:
                     c.y = CEIL_Y
-                    c.vy = -abs(c.vy)
+                    c.vy = -abs(c.vy) * rest
+                    c.bounces += 1
+                    self._splash(c, CEIL_Y - 0.01)
+                c.tsample += 1
+                if c.tsample >= self._trail_step:
+                    c.tsample = 0
+                    if len(c.trail) < TRAIL_MAX:
+                        c.trail.append([c.x, c.y, c.wscale,
+                                        1.0, tuple(c.color)])
+                    else:
+                        c.trail.pop(0)
+                        c.trail.append([c.x, c.y, c.wscale,
+                                        1.0, tuple(c.color)])
+                # fade trail points while the card is airborne
+                k = dt / max(self._trail_fade, 1e-4)
+                for pt in c.trail:
+                    pt[3] = max(pt[3] - k, 0.0)
+                if c.trail and c.trail[0][3] <= 0.0:
+                    c.trail = [pt for pt in c.trail
+                               if pt[3] > 0.0]
                 if abs(c.x) > aspect * EXIT_MARGIN:
                     if mode == 2:
                         c.live = False
                         c.flying = False
                         c.regen = WALL_REGEN_S
+                        # freeze the trail: rescale so the newest
+                        # point holds at TRAIL_HELD_FADE
+                        if c.trail:
+                            top = c.trail[-1][3]
+                            s = TRAIL_HELD_FADE / max(top, 1e-4)
+                            for pt in c.trail:
+                                pt[3] = min(pt[3] * s, 1.0)
+                    elif c.bounces < 2:
+                        # GAME: bounce off the side wall for the
+                        # first couple of impacts, then let it go
+                        c.x = math.copysign(aspect * EXIT_MARGIN, c.x)
+                        c.vx = -abs(c.vx) * BOUNCE_REST \
+                            if c.x > 0 else abs(c.vx) * BOUNCE_REST
+                        c.bounces += 1
+                        self._splash(c)
                     else:
                         c.x = c.home_x
                         c.y = c.home_y
                         c.flying = False
                         c.seated = True
+                        c.trail = []
+                        c.tsample = 0
                 continue
-            if mode == 0 and c.seated:
+            if mode == 2 and c.seated:
+                # random micro-hops so the wall stays alive even at
+                # silence; amplitude grows slightly with bass
+                amp = 0.010 + 0.020 * bass
+                if (c.hop_v == 0.0 and c.hop_y == 0.0
+                        and random.random() < 0.8 * dt):
+                    c.hop_v = amp * random.uniform(4.0, 7.0)
+                if c.hop_v != 0.0 or c.hop_y > 0.0:
+                    c.hop_v -= SEATED_GRAV * dt
+                    c.hop_y += c.hop_v * dt
+                    if c.hop_y < 0.0:
+                        c.hop_y = 0.0
+                        c.hop_v = 0.0
+                c.y = c.home_y + c.hop_y
+            elif mode == 0 and c.seated:
                 if c.home_x in _eq_cols():
                     # EQ column: target height from band level
                     col = int(round((c.home_x - TAB_X0) / TAB_DX))
@@ -489,21 +788,42 @@ class Solitaire2Scene(Scene):
                     c.color = _hsv_rgb(c.hue, 0.55,
                                        0.75 + 0.25 * energy)
             elif mode == 1:
-                # DRIFT: smooth glide + wall wrap
+                # DRIFT: smooth glide; wall behavior per E mode
+                # 0 = wrap through edges, 1 = cards only (wrap),
+                # 2 = wall bounce, 3 = both
+                drift_col = self._last_pat - 4
                 c.x += c.vx * dt
                 c.y += c.vy * dt
-                if c.x > aspect:
-                    c.x = -aspect
-                elif c.x < -aspect:
-                    c.x = aspect
-                if c.y > CEIL_Y:
-                    c.y = CEIL_Y
-                    c.vy = -abs(c.vy)
-                elif c.y < FLOOR_Y:
-                    c.y = FLOOR_Y
-                    c.vy = abs(c.vy)
+                if drift_col in (0, 1):
+                    if c.x > aspect:
+                        c.x = -aspect
+                    elif c.x < -aspect:
+                        c.x = aspect
+                    if c.y > CEIL_Y:
+                        c.y = FLOOR_Y
+                    elif c.y < FLOOR_Y:
+                        c.y = CEIL_Y
+                else:
+                    if c.x > aspect:
+                        c.x = aspect
+                        c.vx = -abs(c.vx)
+                        self._splash(c)
+                    elif c.x < -aspect:
+                        c.x = -aspect
+                        c.vx = abs(c.vx)
+                        self._splash(c)
+                    if c.y > CEIL_Y:
+                        c.y = CEIL_Y
+                        c.vy = -abs(c.vy)
+                        self._splash(c, CEIL_Y - 0.01)
+                    elif c.y < FLOOR_Y:
+                        c.y = FLOOR_Y
+                        c.vy = abs(c.vy)
+                        self._splash(c)
 
-        # gentle collisions (drift & flying only)
+        # gentle collisions (drift & flying only); in DRIFT, card
+        # collisions only fire when E mode enables them (1 or 3)
+        allow_card_hits = (mode != 1) or self._last_pat in (5, 7)
         live_ids = [i for i in range(len(self.cards))
                     if self.cards[i].live
                     and (self.cards[i].flying or mode == 1)]
@@ -515,6 +835,8 @@ class Solitaire2Scene(Scene):
                 dy = b.y - a.y
                 d2 = dx * dx + dy * dy
                 if d2 > COLLIDE_R * COLLIDE_R or d2 < 1e-9:
+                    continue
+                if not allow_card_hits:
                     continue
                 d = math.sqrt(d2)
                 nx, ny = dx / d, dy / d
@@ -531,6 +853,11 @@ class Solitaire2Scene(Scene):
                 a.vy += ny * rel * k
                 b.vx -= nx * rel * k
                 b.vy -= ny * rel * k
+                if mode == 1 and len(self.splashes) < 16:
+                    mx = (a.x + b.x) * 0.5
+                    my = (a.y + b.y) * 0.5
+                    self.splashes.append([mx, my, 0.0, 0.9,
+                                          b.color])
 
     # ---------------- main update ----------------
     def update_cpu(self, app, vals, dt, now):
@@ -553,17 +880,35 @@ class Solitaire2Scene(Scene):
         except Exception:
             self._last_beat = 0.0
         bass = groups[0]
+        # PALETTE option (slot 1) drives the color set
+        self.pal_id = int(round(app.mode_value(1))) % len(WALL_PALETTES)
+        if self.pal_id != getattr(self, "_last_pal_id", -1):
+            self._last_pal_id = self.pal_id
+            self._recolor_all()
         self._ten = int(round(app.mode_value(4))) % 4
-        self._yen = int(round(app.mode_value(5))) % 4
+        self._yen = int(round(app.mode_value(5))) % 5   # TRAIL slot
+        self._trail_fade = TRAIL_FADES[self._yen]
+        # longer ladders sample more sparsely so the recorded
+        # trail still spans the whole flight within TRAIL_MAX
+        self._trail_step = TRAIL_SAMPLE_STEPS << self._yen
         rate = app.mode_value(3)              # R launch interval
         energy = ENERGY_MULT[self._ten]
+
+        # E slot changed -> relayout / recolor / collision mode;
+        # index interpreted per current mode (see _e_index)
+        eraw = int(round(app.mode_value(2)))
+        self._last_eraw = eraw
+        pat = self._e_index(eraw, mode)
+        if pat != self._last_pat:
+            self._apply_pattern(pat, mode, now)
 
         if mode in (0, 2):
             self.pop_clock += dt
             eff_rate = rate
             if mode == 2:
                 eff_rate *= 0.5               # wall pops faster
-            if rate > 0.001 and self._yen in (1, 3):
+            # MUSIC reactions always on: louder bass = faster pops
+            if rate > 0.001:
                 eff_rate = rate / (1.0 + MUSIC_SPAWN * bass)
             if mode == 0 and not any(c.flying for c in self.cards):
                 self._pop_card(energy)        # blank-guard
@@ -616,12 +961,21 @@ class Solitaire2Scene(Scene):
         app.ping.color_attachments[0].use(0)
         self._set(prog, "u_prev", 0)
 
-        tsel = int(round(app.mode_value(2))) % 5      # E trails
+        self._set(prog, "u_decay", DECAYS[1])   # fixed mid feedback
         self._set(prog, "u_aspect", self.aspect)
         self._set(prog, "u_mode",
-                  int(round(app.mode_value(0))) % 3)
-        self._set(prog, "u_decay", DECAYS[tsel])
+                  mode := int(round(app.mode_value(0))) % 3)
         self._set(prog, "u_felt", FELT_RGB)
+        # shader pattern only applies in WALL (effective E index);
+        # other modes send 0 = plain colors
+        epat = self._e_index(int(round(app.mode_value(2))), mode) \
+            if mode == 2 else 0
+        self._set(prog, "u_pat", float(PAT_IDS[min(epat, 6)]))
+        span_x = 1.94 * self.aspect
+        self._set(prog, "u_wcw", span_x / WALL_COLS)
+        self._set(prog, "u_wch", 1.12 / WALL_ROWS)
+        self._set(prog, "u_wsx", span_x)
+        self._set(prog, "u_wsy", 1.12)
 
         card = self._cardb
         col = self._colb
@@ -656,11 +1010,31 @@ class Solitaire2Scene(Scene):
 
         self._set(prog, "u_ncard", ncard)
         self._set(prog, "u_nsplash", nsplash)
+
+        # pack recorded trails (oldest first so newer draw on top)
+        nt = 0
+        for c in self.cards:
+            for pt in c.trail:
+                if nt >= TRAIL_MAX:
+                    break
+                self._trb[nt, 0] = pt[0]
+                self._trb[nt, 1] = pt[1]
+                self._trb[nt, 2] = pt[2]
+                self._trb[nt, 3] = pt[3]
+                tc = pt[4]
+                self._tcolb[nt, 0] = tc[0]
+                self._tcolb[nt, 1] = tc[1]
+                self._tcolb[nt, 2] = tc[2]
+                self._tcolb[nt, 3] = 1.0
+                nt += 1
+        self._set(prog, "u_ntrail", nt)
         try:
             prog["u_card"].value = card
             prog["u_col"].value = col
             prog["u_splash"].value = sp
             prog["u_scol"].value = scol
+            prog["u_trail"].value = self._trb
+            prog["u_tcol"].value = self._tcolb
         except Exception:
             self._set(prog, "u_card",
                       tuple(tuple(card[i]) for i in range(N_CARDS)))
@@ -670,3 +1044,9 @@ class Solitaire2Scene(Scene):
                       tuple(tuple(sp[i]) for i in range(16)))
             self._set(prog, "u_scol",
                       tuple(tuple(scol[i]) for i in range(16)))
+            self._set(prog, "u_trail",
+                      tuple(tuple(self._trb[i])
+                            for i in range(TRAIL_MAX)))
+            self._set(prog, "u_tcol",
+                      tuple(tuple(self._tcolb[i])
+                            for i in range(TRAIL_MAX)))

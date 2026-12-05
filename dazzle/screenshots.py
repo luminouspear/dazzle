@@ -20,20 +20,20 @@ import datetime
 
 import numpy as np
 
-# Freeze-aware root: in a PyInstaller build ROOT_DIR is the exe's
-# folder (beside settings.json), matching the FROZEN PATH POLICY in
-# constants.py. Deriving from __file__ instead would put exports in
-# _internal/ inside the bundle, which is wiped on upgrade.
-from .constants import ROOT_DIR
+# Data root: DATA_DIR is the platform user-data root from constants.py
+# (exe folder on Windows frozen, ~/Library/Application Support/dazzle
+# on macOS, ~/.local/share/dazzle on Linux). Screenshots must NOT go
+# inside the .app bundle — it is a sealed codesigned unit, and writes
+# break the seal / are wiped on update.
+from .constants import DATA_DIR
 
 DIR_NAME = "screenshots"
 PREFIX = "dazzle_screenshot_"
 
 def _shots_dir():
-    """<project root>/screenshots, created on demand. The project root
-    is ROOT_DIR from constants.py (exe folder when frozen, repo root in
-    development) — the same place settings.json lives."""
-    path = os.path.join(ROOT_DIR, DIR_NAME)
+    """DATA_DIR/screenshots, created on demand — beside settings.json
+    on every platform."""
+    path = os.path.join(DATA_DIR, DIR_NAME)
     os.makedirs(path, exist_ok=True)
     return path
 

@@ -21,12 +21,37 @@ except ImportError:
     APP_VERSION = "1.0.0-alpha"         # dev default: untagged source checkouts
 
 # FROZEN PATH POLICY: in a PyInstaller build __file__ points inside the
-ROOT_DIR = (os.path.dirname(os.path.abspath(sys.executable))
-            if getattr(sys, "frozen", False)
-            else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-VIS_DIR = os.path.join(ROOT_DIR, "visualizations")
-SETTINGS_PATH = os.path.join(ROOT_DIR, "settings.json")
-SCENE_SETTINGS_PATH = os.path.join(ROOT_DIR, "scene_settings.json")
+# bundle, so ROOT_DIR is derived from sys.executable there.
+#
+# DATA_DIR: where ALL user-writable files live (settings.json,
+# scene_settings.json, visualizations/, screenshots/,
+# exported_settings/, user plugins). Per-platform:
+#   Windows (frozen): beside the exe — portable idiom, per-user
+#     install dir is writable, users know where their files are.
+#   macOS (.app bundle): ~/Library/Application Support/dazzle — the
+#     bundle is a sealed, codesigned unit; writing inside it breaks
+#     the seal (Gatekeeper "damaged") and the contents are wiped on
+#     every app update. This is the platform-standard per-user data
+#     location.
+#   Linux + source checkouts: ~/.local/share/dazzle (XDG_DATA_HOME
+#     honored) — an AppImage's extraction dir is a tmpfs that vanishes
+#     on reboot, and dev checkouts must not scatter runtime state into
+#     the repo.
+_home = os.path.expanduser("~")
+if sys.platform == "darwin":
+    DATA_DIR = os.path.join(_home, "Library", "Application Support",
+                            "dazzle")
+elif sys.platform == "win32" and getattr(sys, "frozen", False):
+    DATA_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    _xdg = os.environ.get("XDG_DATA_HOME")
+    if not _xdg or not os.path.isabs(_xdg):
+        _xdg = os.path.join(_home, ".local", "share")
+    DATA_DIR = os.path.join(_xdg, "dazzle")
+
+VIS_DIR = os.path.join(DATA_DIR, "visualizations")
+SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
+SCENE_SETTINGS_PATH = os.path.join(DATA_DIR, "scene_settings.json")
 
 # How long a plain digit must be held before the tap becomes a SAVE
 # instead of a LOAD. Raised from 1.5s to 0.5s when load moved to

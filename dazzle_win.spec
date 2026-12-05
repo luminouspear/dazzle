@@ -29,8 +29,13 @@ hiddenimports = [
 datas = [
     # (source_dir, destination) - shipped data the app reads at runtime
     ("dazzle/assets", "dazzle/assets"),
-    ("visualizations", "visualizations"),
     ("user_plugins", "user_plugins"),
+    # NOTE: visualizations/ deliberately NOT shipped. VisLibrary.refresh()
+    # seeds every BUILTINS entry into VIS_DIR at startup — the runtime is
+    # the generator. Shipping the JSONs duplicated that output and let the
+    # bundle's copies drift from the code table (stale-preset class of bug,
+    # plus _orphaned/ churn). User JSONs live beside the exe (DATA_DIR on
+    # Windows frozen); a fresh install self-populates on first launch.
 ]
 
 a = Analysis(

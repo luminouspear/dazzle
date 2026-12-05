@@ -34,6 +34,16 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Cache pip (built wheels)
+        # winsdk 1.0.0b10 has no cp313 wheel: pip compiles it from
+        # source (~19 min) on every cold run. The built wheel lands in
+        # pip's wheel cache, so persisting it makes every subsequent
+        # build skip the compile entirely.
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: pip-win-${{ hashFiles('requirements-build.txt') }}
+
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip

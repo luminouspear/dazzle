@@ -150,7 +150,20 @@ SILENCE_DECAY = 0.95
 # ---- shared-memory layout ----
 # [0..4] groups, [5] rms, [6] beat, [7] seq, [8] macOS permission flag
 # (2 = helper reports Screen Recording denied, 0 = OK/unknown).
-_SHARED_N = 9
+_SHARED_N = 16
+# shared-array layout (append-only contract):
+#   0:5  band groups (existing)
+#   5    rms (existing)
+#   6    beat (existing)
+#   7    sequence counter (existing)
+#   8    left-channel RMS            (new)
+#   9    right-channel RMS           (new)
+#   10   stereo balance -1..+1       (new; smoothed, 0 = mono)
+#   11   inter-channel correlation   (new; 1 = mono, -1 = inverted)
+#   12   side-energy RMS (L-R)/2     (new; stereo width signal)
+#   13   spectral centroid 0..1      (new; normalized brightness)
+#   14   spectral flux 0..1          (new; normalized onset energy)
+#   15   reserved (future multichannel)
 
 # ------------- auto-detect active playback source -------------
 _DETECT_SAMPLE_S = 1.2      # seconds to sample each candidate
@@ -298,7 +311,11 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     silent_loud_run = 0
     last_warn_time = 0.0
     dbg_last = 0.0
-    # Locate the helper exactly like the worker path does.
+    # ---- appended stereo/spectral state (parallel to mono) ----
+    bal_smooth = 0.0          # smoothed balance, slot 10
+    prev_mag = None           # previous frame magnitude, flux
+    l_rms = r_rms = corr = side_rms = 0.0
+    centroid = flux = 0.0
     helper = _find_mac_helper()
     if helper is None:
         print("AUDIO-MACOS: bundled helper not found "
@@ -314,6 +331,13 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                                         device_substr):
             if stop_ev.is_set():
                 break
+            # appended payload: (mono, stereo_frames) tuple
+            mono, st_frames = data if isinstance(data, tuple) \
+                else (data, None)
+            # ---- append-only stereo/spectral metrics ----
+            l_rms, r_rms, bal_raw, corr, side_rms = \
+                _stereo_metrics(st_frames)
+            bal_smooth += (bal_raw - bal_smooth) * 0.12
             # ---- feed(): same block pipeline as _capture_worker ----
             ring.extend(data)
             buf = np.asarray(ring, dtype=np.float32)
@@ -348,6 +372,9 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                 windowed = chunk * np.hanning(FFT_SIZE) \
                     .astype(np.float32)
                 spec = np.abs(np.fft.rfft(windowed))
+                # append-only spectral metrics (parallel to mono)
+                centroid, flux, prev_mag = _spectral_metrics(
+                    spec, freqs, prev_mag)
                 freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
                 edges = np.geomspace(BAND_FLOOR_HZ, BAND_CEIL_HZ,
                                      N_BANDS + 1)
@@ -632,6 +659,46 @@ def _find_mac_helper():
     return None
 
 
+def _stereo_metrics(frames):
+    """Append-only stereo descriptors from an (N, ch) float frame
+    block. Returns (l_rms, r_rms, balance_raw, corr, side_rms).
+    Pure function: never touches mono pipeline state."""
+    if frames is None or frames.ndim != 2 or frames.shape[1] < 2:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    l = frames[:, 0]
+    r = frames[:, 1]
+    lrms = float(np.sqrt((l.astype(np.float64) ** 2).mean()))
+    rrms = float(np.sqrt((r.astype(np.float64) ** 2).mean()))
+    tot = lrms + rrms
+    bal = 0.0 if tot < 1e-6 else (rrms - lrms) / tot
+    dot = float(np.mean(l.astype(np.float64) * r.astype(np.float64)))
+    denom = max(lrms * rrms, 1e-9)
+    c = max(-1.0, min(1.0, dot / denom))
+    s = float(np.sqrt(((l - r).astype(np.float64) ** 2).mean())
+              / (2.0 * 32768.0 / 32768.0))
+    return lrms, rrms, bal, c, s
+
+
+def _spectral_metrics(spec, freqs, prev_mag):
+    """Append-only spectral descriptors off the FFT the pipeline
+    already computes. Returns (centroid_0_1, flux_0_1, prev_mag).
+    Pure with respect to the mono pipeline."""
+    mag = spec.astype(np.float64)
+    total = float(mag.sum())
+    if total < 1e-9 or freqs is None or len(freqs) != len(mag):
+        return 0.0, 0.0, mag
+    cent = float((mag * freqs).sum() / total)
+    fmax = float(freqs[-1]) if len(freqs) else 1.0
+    cent_n = max(0.0, min(1.0, cent / (fmax * 0.25)))
+    if prev_mag is None or len(prev_mag) != len(mag):
+        flux = 0.0
+    else:
+        d = mag - prev_mag
+        flux = float(np.maximum(d, 0.0).sum() / (total + 1e-9))
+        flux = max(0.0, min(1.0, flux * 2.0))
+    return cent_n, flux, mag
+
+
 def _mac_sample_rate(settings):
     """Hardened audio_sample_rate read: must be an int within
     MAC_RATE_MIN..MAC_RATE_MAX, else fall back to SAMPLE_RATE. Also
@@ -719,7 +786,9 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr):
                         .astype(np.float32) / 32768.0
                     mono = np.sqrt((frames ** 2).mean(axis=1)) \
                         .astype(np.float32)
-                    yield mono
+                    # append-only: ship stereo frames alongside the
+                    # mono block (same contract + extra payload)
+                    yield mono, frames
         except GeneratorExit:
             if proc is not None:
                 try:

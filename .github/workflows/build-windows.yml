@@ -107,14 +107,22 @@ jobs:
         # Same policy as the bundle smoke test: fail on packaging
         # errors only; a no-GPU early exit is a pass.
         run: |
-          # -Wait is REQUIRED: without it Start-Process returns
-          # instantly and the exe-existence check races the install
-          # (observed: test failed 0.7s after launch while the
-          # installer was still decompressing - and the orphan-process
-          # cleanup then killed a RUNNING dazzle, proving install
-          # worked). /LOG captures installer errors for diagnosis.
-          .\dist\dazzle-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=install.log
-          Get-Content install.log -Tail 10
+          # Inno's setup.exe is a GUI-subsystem executable: PowerShell
+          # does NOT wait for it on direct invocation (two failed runs
+          # proved it - the log check fired milliseconds after launch
+          # while the real install proceeded in the background). Only
+          # Start-Process -Wait reliably blocks on GUI exes. -PassThru
+          # exposes the installer's exit code; /LOG gets an ABSOLUTE
+          # path because the installer's cwd is not necessarily $PWD.
+          $p = Start-Process -FilePath ".\dist\dazzle-setup.exe" `
+            -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=$pwd\install.log" `
+            -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-Content "$pwd\install.log" -Tail 20 -ErrorAction SilentlyContinue
+            Write-Error "installer exited with code $($p.ExitCode)"
+            exit 1
+          }
+          Get-Content "$pwd\install.log" -Tail 10
           $exe = "$env:LOCALAPPDATA\Programs\dazzle\dazzle.exe"
           if (-not (Test-Path $exe)) {
             Write-Error "installer did not produce $exe"

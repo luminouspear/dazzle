@@ -293,9 +293,21 @@ jobs:
           cat > AppDir/AppRun <<'EOF'
           #!/bin/sh
           HERE=$(dirname "$(readlink -f "$0")")
+          # Deps (numpy, moderngl, pyglet...) were pip-installed into
+          # usr/share/dazzle/lib; python only adds the SCRIPT'S dir to
+          # sys.path, so without this export the modules are shipped
+          # but unimportable (ModuleNotFoundError: numpy).
+          export PYTHONPATH="$HERE/usr/share/dazzle/lib${PYTHONPATH:+:$PYTHONPATH}"
           exec "$HERE/usr/bin/python3" "$HERE/usr/share/dazzle/main.py" "$@"
           EOF
           chmod +x AppDir/AppRun
+          # Fail EARLY if the dep bundle is missing/empty rather than
+          # shipping an image that dies on first import (round-9 lesson:
+          # the '--target lib' install silently producing nothing showed
+          # up only as a user-facing ModuleNotFoundError in the smoke
+          # test, after a full linuxdeploy pass).
+          test -d AppDir/usr/share/dazzle/lib/numpy \
+            || { echo "::error::deps missing from AppDir/usr/share/dazzle/lib (numpy absent)"; exit 1; }
           # NOTE: do NOT pre-create AppDir/usr/bin/python3 here.
           # linuxdeploy deploys the -e executable itself; a pre-made
           # symlink (tried earlier) becomes a dangling relative link

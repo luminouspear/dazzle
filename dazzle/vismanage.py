@@ -34,6 +34,15 @@ def load_index(app, index, reseed=True):
             app.perf_reset()   # blank perf stats: screenshots show only this scene
         print("Loaded [%d] %s" % (index, vis["name"]))
         persist_state(app)
+        # Scene switches generate a wave of garbage from the old
+        # scene's GPU resources. Letting GC fire later — possibly
+        # mid-repaint while new labels/buffers are being built — is
+        # what wedged the driver during rapid scene exploration
+        # (finalizer __del__ -> glDeleteBuffers blocking forever).
+        # Collecting here settles all pending teardowns at a quiescent
+        # point, outside any construction.
+        import gc as _gc
+        _gc.collect()
     # note: scenes with persistent CPU state (etch pens, comet
     # agents) detect the clear via the blanked FBO / empty levels
     # and self-populate in their next update_cpu call.

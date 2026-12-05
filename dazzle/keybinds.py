@@ -22,6 +22,7 @@ _DEFAULTS = [
 
     ("clear_canvas",  "clear canvas",           "SPACE", ""),
     ("fullscreen",    "fullscreen (current monitor)", "F11", ""),
+    ("fullscreen_cmd", "fullscreen (current monitor)", "F", "COMMAND"),
     ("random_config", "random config",          "GRAVE", ""),
     ("random_scene",  "random NEW scene",       "GRAVE", "SHIFT"),
     ("random_scene_nf", "random NEW scene (no filter)", "GRAVE", "CTRL"),
@@ -48,7 +49,7 @@ _SYM_BY_NAME = {
 }
 _NAME_BY_SYM = {v: k for k, v in _SYM_BY_NAME.items()}
 
-_MODS_BY_NAME = {"": 0, "SHIFT": 1, "CTRL": 2, "ALT": 4}
+_MODS_BY_NAME = {"": 0, "SHIFT": 1, "CTRL": 2, "ALT": 4, "COMMAND": 64}
 
 def _canon_sym(sym):
     """Lowercase letter codes (delivered by some pyglet builds /
@@ -61,12 +62,18 @@ def mod_flags(name):
 
 def key_name(sym, mods):
     base = _NAME_BY_SYM.get(sym)
-    if base is None:
-        return None
-    for nm, fl in (("CTRL", 2), ("ALT", 4), ("SHIFT", 1)):
+    if base is not None:
+        # A real (bindable) key: report it regardless of modifiers —
+        # the caller captures the modifier set separately. This is
+        # what makes Cmd+F capturable as ("F", "COMMAND").
+        return base
+    # Not a bindable symbol: report a lone modifier name (the capture
+    # path rejects those as bindings).
+    for nm, fl in (("CTRL", 2), ("ALT", 4), ("SHIFT", 1),
+                   ("COMMAND", 64)):
         if mods & fl:
             return nm
-    return base if not mods else None
+    return None
 
 
 def bindings(app):
@@ -82,11 +89,13 @@ def bindings(app):
 
 def lookup(app, sym, mods):
     """Reverse lookup: symbol+mods -> action_id or None.
-    Modifiers are masked to SHIFT/CTRL/ALT ONLY — NumLock/CapsLock/
-    scroll-lock state bits from the OS must never block a bare key."""
+    Modifiers are masked to SHIFT/CTRL/ALT/COMMAND — NumLock/CapsLock/
+    scroll-lock state bits from the OS must never block a bare key.
+    COMMAND is significant on macOS (Cmd+F fullscreen vs bare F filter)."""
     sym = _canon_sym(sym)
     
-    mods = mods & (_K.MOD_SHIFT | _K.MOD_CTRL | _K.MOD_ALT)
+    mods = mods & (_K.MOD_SHIFT | _K.MOD_CTRL | _K.MOD_ALT
+                   | _K.MOD_COMMAND)
     for aid, sym_name, mods_name in bindings(app):
         if sym_name not in _SYM_BY_NAME:
             continue
@@ -119,7 +128,7 @@ def capture_from_symbol(sym, mods):
         return None            # bare modifier: not a bindable key
     mods_name = ""
     for nm, fl in (("SHIFT", K.MOD_SHIFT), ("CTRL", K.MOD_CTRL),
-                   ("ALT", K.MOD_ALT)):
+                   ("ALT", K.MOD_ALT), ("COMMAND", K.MOD_COMMAND)):
         if mods & fl:
             mods_name = (mods_name + "+" + nm) if mods_name else nm
     # store single mod only (registry uses one); prefer highest

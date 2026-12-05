@@ -38,6 +38,7 @@
 #
 # GLOBAL KEYS: F / D cycle filters; F11 and double-click fullscreen
 # (both fullscreen the monitor the window is ON).
+import gc
 import time
 
 import pyglet
@@ -121,6 +122,11 @@ def handle_escape(app):
         app.editor_open = False
         app._clock_preview_active = False       # kill stale preview
         app.write_current(force=True)
+        # Run any pending GC now, outside the render frame: pyglet
+        # vertex-buffer finalizers make GL calls (glDeleteBuffers), and
+        # one firing mid-repaint inside a wedged driver froze the app
+        # (overnight freeze, watchdog stack: __del__ -> delete_buffer).
+        gc.collect()
         return
     if windowing.is_fullscreen(app):
         print("[esc-diag] -> exiting fullscreen via toggle")
@@ -246,7 +252,7 @@ def on_key(app, symbol, modifiers):
             app.overlays.clock.cycle_placement(app)
         elif action == "clear_canvas":
             app.clear_canvas()
-        elif action == "fullscreen":
+        elif action == "fullscreen" or action == "fullscreen_cmd":
             windowing.fullscreen_on_current(app)
         elif action == "random_config":
             app.randomize_config()

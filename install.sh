@@ -14,12 +14,13 @@
 #
 # After this:  ./run.sh   (or .venv/bin/python main.py)
 #
-# NOTE (macOS): every REBUILD of the audio helper (i.e. every re-run
-# of this script or refresh-mac-audio.sh) invalidates macOS's Screen
-# Recording permission grant for the helper binary — the OS binds the
-# grant to the exact binary. After rebuilding, re-approve dazzle_audio
-# under System Settings > Privacy & Security > Screen Recording and
-# restart dazzle.
+# NOTE (macOS permissions): the Screen Recording grant is anchored to
+# the app's cryptographic identity. Ad-hoc code changes identity every
+# build, so step 4 below provisions a SELF-SIGNED CODESIGNING
+# CERTIFICATE into the login keychain (openssl, no Apple account).
+# With that identity, build_mac_bundle.py signs the bundle stably and
+# ONE approval covers every future rebuild. If cert creation fails,
+# everything still works — you just re-approve after each rebuild.
 #
 # Failure policy: every step degrades with a clear message. dazzle
 # always runs; worst case it captures no audio (mic fallback on mac,
@@ -327,6 +328,116 @@ if [ "$OS" = "Linux" ]; then
     say "Linux: loopback uses parec/pw-record automatically \
 (no extra setup). If neither exists: sudo apt install \
 pipewire-utils (or pulseaudio-utils)."
+fi
+
+# ---- 4. macOS: stable code-signing identity ---------------------------
+#
+# WHY THIS EXISTS (the 90-second prompt loop / per-rebuild re-asks):
+# macOS TCC (privacy permissions) does not track permissions by app
+# NAME or path — it tracks them by the app's cryptographic identity.
+# For ad-hoc signed code (codesign -s -, i.e. no certificate) that
+# identity is the binary's cdhash, which CHANGES EVERY BUILD. Practical
+# consequence before this step existed: install/rebuild -> launch ->
+# approve Screen Recording -> rebuild for any reason -> macOS sees a
+# DIFFERENT identity -> prompts again, and Settings never accumulates
+# a persistent "dazzle" entry to manage.
+#
+# The fix is a self-signed code-signing CERTIFICATE in the user's
+# login keychain. Certificates don't change when we rebuild: the OS
+# derives the permission anchor from the certificate, so one approval
+# covers every future build. No Apple Developer account is needed —
+# openssl generates a suitable cert locally.
+#
+# This step is idempotent: if a usable identity already exists
+# (including Apple Development certificates), it does nothing.
+ensure_codesign_identity() {
+    CERT_CN="dazzle-codesign"
+
+    # Any valid identity is fine. Apple Development/Distribution
+    # identities are stable too — just not always present (paid
+    # program). Self-signed is what we create when none exists.
+    FOUND=$(security find-identity -v 2>/dev/null | grep '"')
+
+    if [ -n "$FOUND" ]; then
+        say "code-signing identity found — permission grants will \
+survive rebuilds."
+        return 0
+    fi
+
+    say "no stable code-signing identity — creating self-signed \
+certificate '$CERT_CN'..."
+    say "(needed so macOS remembers dazzle's screen-recording \
+permission across rebuilds)"
+
+    WORK=$(mktemp -d)
+    KEY="$WORK/key.pem"
+    CERT="$WORK/cert.pem"
+    P12="$WORK/cert.p12"
+
+    # -addext codeSigning is REQUIRED: `security find-identity -p
+    # codesigning` only lists certs carrying the Code Signing EKU;
+    # a plain openssl x509 without it is invisible to codesign -s.
+    if ! openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "$KEY" -out "$CERT" \
+            -days 3650 -subj "/CN=$CERT_CN" \
+            -addext "extendedKeyUsage=codeSigning" \
+            -addext "keyUsage=digitalSignature,keyCertSign,cRLSign" \
+            2>"$WORK/openssl.log"; then
+        say "WARNING: openssl cert creation failed (see $WORK — \
+removed on next reboot). Falling back to ad-hoc signing: dazzle \
+will re-ask for Screen Recording after each rebuild."
+        rm -rf "$WORK"
+        return 0
+    fi
+
+    # Wrap into a PKCS#12 for keychain import. Two quirks discovered
+    # empirically on this machine (OpenSSL 3.x + macOS security):
+    #   - `security` cannot parse OpenSSL 3's default AES-based PKCS#12
+    #     (MAC verification failed) -> need -legacy (3DES/RC2).
+    #   - EMPTY passwords also fail import -> use a throwaway password.
+    if ! openssl pkcs12 -export -out "$P12" \
+            -inkey "$KEY" -in "$CERT" -passout pass:dazzle-import \
+            -legacy 2>>"$WORK/openssl.log"; then
+        say "WARNING: PKCS#12 packaging failed — falling back to \
+ad-hoc signing (re-asks per rebuild)."
+        rm -rf "$WORK"
+        return 0
+    fi
+
+    # Import key+cert into the login keychain (-T authorizes the
+    # codesign tool to use the private key without prompting).
+    if ! security import "$P12" \
+            -k "$HOME/Library/Keychains/login.keychain-db" \
+            -P dazzle-import -T /usr/bin/codesign >/dev/null 2>&1; then
+        say "WARNING: keychain import failed — falling back to \
+ad-hoc signing (re-asks per rebuild)."
+        rm -rf "$WORK"
+        return 0
+    fi
+
+    # Trust the cert. Order matters: find-certificate exports it back
+    # as PEM (-p), then add-trusted-cert marks it a trusted root for
+    # ALL purposes (-d = admin domain, avoids the per-use "Always
+    # Allow" dialogs). First-time only; may raise one authorization
+    # prompt — accepting is expected, declining falls back to ad-hoc.
+    if security find-certificate -c "$CERT_CN" -p \
+        "$HOME/Library/Keychains/login.keychain-db" > "$CERT" \
+       && security add-trusted-cert -d -r trustRoot "$CERT" \
+            >/dev/null 2>&1; then
+        say "OK: code-signing identity '$CERT_CN' created and trusted."
+        say "From now on, approving the Screen Recording prompt ONCE \
+covers all future rebuilds."
+    else
+        say "certificate created but auto-trust failed (dialog \
+declined or unavailable)."
+        say "To finish manually: open Keychain Access, find \
+'$CERT_CN', expand Trust, set Code Signing to Always Trust."
+    fi
+    rm -rf "$WORK"
+}
+
+if [ "$OS" = "Darwin" ]; then
+    ensure_codesign_identity
 fi
 
 say "done. start dazzle with:  ./run.sh"

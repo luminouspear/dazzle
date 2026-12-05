@@ -49,6 +49,7 @@ Desktop.ini
 
 # --- jank :)
 _legacy_menu/
+tools/
 
 # --- Build / packaging artifacts ---
 *.spec
@@ -58,8 +59,6 @@ build/
 # --- Documentation hygiene: keep README + ARCHITECTURE, ignore other .md ---
 *.md
 !README.md
-!MACAUDIO.md
-!MACPYTHONAPP.md
 
 # --- Logs / dumps ---
 *.log

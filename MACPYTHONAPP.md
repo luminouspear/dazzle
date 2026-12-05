@@ -125,6 +125,130 @@ then the process name. Our chain historically failed because:
 * **Writing into `*.app` bundles from a terminal during build** —
   blocked by App Management TCC; stage-and-rename is the pattern.
 
+## OPEN PROBLEM: Dock right-click Quit does not work (paused 2026-12-05)
+
+State at pause: **menu-bar Quit works end-to-end** (verified via
+System Events click: process exits, "Settings saved." in log). Audio,
+signing, TCC stickiness, permissions — all good. Only the Dock-quit /
+external Apple Event quit path fails.
+
+### Symptom
+
+`osascript -e 'tell application id "net.dazzle.visualizer" to quit'`
+hangs (-1712 timeout, 10-60 s), app keeps running. Dock right-click →
+Quit does nothing. Same from `open`-launched and direct-executed
+runs. SIGTERM kills the process in ~1 s with NO shutdown output
+(even pyglet's own `term_received` handler, which should call
+`NSApp.terminate_()`, produces nothing) — effective disposition at
+signal time is DEFAULT, meaning our handler AND pyglet's are both
+gone/reset by signal delivery.
+
+### Verified-good components (proven, not suspect)
+
+* Common-modes CFRunLoop poll IS running (`[pump] CFRunLoop
+  common-modes poll active (first rc=1)` in the app log every run).
+* Menu-item quit (selector `quitDazzle:` on retained
+  `_DazzleMenuTarget`) → `_quit_requested` → pump exits → clean
+  shutdown. Works.
+* Selector naming: cocoapy `@method` converts trailing underscore →
+  colon; items must use colon-full names. Fixed and verified.
+* Stock pyglet app (`pyglet.app.run()`) ACCEPTS the same osascript
+  quit AE instantly — AE delivery to pyglet apps works generally.
+
+### Bisect results (each tested against the real AE quit path)
+
+| Variant | Result |
+|---|---|
+| pgpump: manual pump + `CocoaPlatformEventLoop.step(0.0)` + NSRunLoop default-mode poll | **FAILS** — default-mode poll does not service quit AEs |
+| pgpump2: same but `CFRunLoopRunInMode(kCFRunLoopCommonModes, 0.005, True)` | **EXITS on AE quit** — common-modes pumping is the correct technique |
+| pgpump3: pgpump2 + continuous GL window | **EXITS** — GL rendering not the blocker |
+| pgbisect: pgpump2 + dazzle's custom NSAppleEventManager `'quit'` handler | **FAILS** — custom AE handler registration CONSUMES the quit AE under manual pumping; handler body never dispatched; no reply; default terminate path also skipped |
+| pgbisect2: pgpump2 + `applicationShouldTerminate:` hook only (menu-click quit) | EXITED via menu click; NOT re-tested via raw AE (gap — see below) |
+| dazzle with custom AE handler removed + common-modes pump | **STILL FAILS** (-1712) |
+| dazzle with custom AE handler removed + term-hook disabled | **STILL FAILS** |
+| dazzle with custom menubar disabled entirely | **STILL FAILS** |
+
+### The unsolved gap
+
+pgpump2/3 (minimal harness) quits fine via AE; dazzle (same pump
+technique, no custom AE handler) does not. Remaining structural
+deltas between them, untested individually via the raw AE path:
+
+1. **`applicationShouldTerminate:` runtime patch on `_AppDelegate`**
+   — tested only via menu-click quit, never via raw `osascript quit`.
+   RE-TEST FIRST: pgpump4 attempted this but had an API bug
+   (`runtime.get_selector` doesn't exist — use
+   `pyglet.libs.darwin.cocoapy.get_selector`); the variant crashed at
+   import, result void. Note the hook uses CFUNCTYPE returning
+   c_uint; NSTerminateReply is NSUInteger ('L' encoding — already
+   fixed from 'I').
+2. **pgpump2/3 ran with pyglet's own `app.run()`-absent but ALSO
+   without `dazzle.app`'s LS identity** (targeted as
+   `org.python.python`). Verify AE quit against a bundle-identitied
+   minimal app (e.g. build a minimal .app with build_mac_bundle
+   machinery minus payload, or re-register pgpump2 under
+   net.dazzle.visualizer).
+3. **dazzle's pump position**: CFRunLoop poll runs AFTER
+   `win.dispatch_events() + clock.tick() + _cocoa_loop.step(0.0)`
+   inside a pacer-controlled 60 fps loop; pgpump2 ran it in a tight
+   `time.sleep(0.001)` loop. If pacer pacing delays the pump
+   >10 s cumulative... unlikely but measurable via the `[pump]` diag
+   line timestamps.
+4. **`dazzle-bin` launcher exec chain**: pgpump ran as the framework
+   python directly; dazzle runs `dazzle-bin` (relocated interpreter
+   copy) exec'd from `dazzle`. `finishLaunching`/AE port registration
+   might differ in this context (ApplePersistenceIgnoreState line
+   appears — AppKit IS initialized).
+
+### Diagnostic assets ready to reuse
+
+* `tools/diagnostics/quit-diag.sh` — end-to-end verdict: launches
+  app, SIGTERMs it, greps for `SIGTERM received` / `Settings saved` /
+  `quit Apple Event received`. Clean-shutdown = both counts > 0.
+* `tools/diagnostics/sigtrace.sh` — in-app sampler (needs
+  `DAZZLE_DIAG_SIG=1` env) printing `signal.getsignal(SIGTERM)`
+  identity at t+2/4/6/8 s. Proved pyglet's `term_received` OWNS
+  SIGTERM by t+2 s (our earlier handler is overwritten — expected);
+  note pyglet's handler exists but still dies silently, which is the
+  weird part pointing back at terminate-chain misfunction.
+* Env toggles still in `macos_menu.py`: `DAZZLE_DISABLE_AE_HANDLER`
+  (currently moot — handler block deleted), `DAZZLE_DISABLE_TERM_HOOK`,
+  `DAZZLE_DISABLE_CUSTOM_MENU`.
+* Handler block for the custom AE handler is preserved verbatim in
+  git history (2026-12-05, `macos_menu.py` "quit Apple Event
+  interception") if a hybrid approach is ever warranted.
+
+### Recommended resume sequence
+
+1. Fix pgpump4's import bug; rerun. If hook breaks AE quit in the
+   minimal harness → replace hook approach (e.g. override
+   `applicationWillTerminate_` in pyglet's delegate subclass in
+   `pyglet/app/cocoa.py` upstream, or swizzle).
+2. If hook is innocent in isolation → binary-search dazzle-specific
+   subsystems (audio thread? now-playing GSMTC? GL pacer?) by
+   disabling each via env var, one per build, testing `osascript
+   quit` each time. `quit-diag.sh` gives the verdict per run.
+3. Consider the pragmatic fallback if the AppKit path proves
+   unfixable: keep the AE timeout but make the Dock experience work
+   by shipping a tiny embedded `lsappinfo`/AppleScript helper — NOT
+   tried yet, last resort.
+4. SIGTERM silent-death mystery (both handlers bypassed) deserves a
+   look with `dtruss`/`sample` on a SIGTERMed process — maybe the
+   stub's execve leaves signals unmasked-but-unhandled in a state
+   CPython can't service.
+
+### Related fixes that DID land during this hunt (keep)
+
+* `app.py`: common-modes `CFRunLoopRunInMode` poll each frame (rc
+  logged once as `[pump]` line) — correct technique, verified active.
+* `app.py`: SIGTERM → `_quit_requested` handler (overwritten by
+  pyglet's, harmless; revisit if pyglet's ever fires).
+* `macos_menu.py`: `'L@:@'` encoding for the terminate hook (was
+  `'I@:@'` — wrong ABI size).
+* `macos_menu.py`: selector naming colon-convention enforced
+  everywhere (was the greyed-Quit menu bug — separate, fixed).
+* `tools/diagnostics/quit-diag.sh`, `sigtrace.sh` committed.
+
 ## Verification checklist (run after any launch-chain change)
 
 1. `python3 build_mac_bundle.py` (uses staging + rename + ad-hoc sign).

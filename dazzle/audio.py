@@ -1133,6 +1133,19 @@ def ensure_mac_helper_built():
         return
     os.makedirs(out_dir, exist_ok=True)
     out_bin = os.path.join(out_dir, MAC_HELPER_NAME)
+    # SIGNED-BUNDLE GUARD (2026-12-05): compiling inside a signed .app
+    # breaks its code seal ("a sealed resource is missing or invalid"),
+    # which makes `open` distrust the bundle (endless Dock bounce,
+    # spurious TCC prompts). If the payload is inside a bundle's
+    # Contents/Resources, refuse to compile and let the (pre-built at
+    # build time) binary stand.
+    parts = os.path.normpath(src).split(os.sep)
+    if "Contents" in parts and "Resources" in parts:
+        print("AUDIO-MACOS: helper stamp mismatch inside a signed "
+              "bundle — NOT recompiling (would break the code seal). "
+              "Rebuild the app bundle to update the helper.",
+              flush=True)
+        return
     print("AUDIO-MACOS: source changed — recompiling helper...",
           flush=True)
     try:

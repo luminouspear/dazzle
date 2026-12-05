@@ -1187,6 +1187,19 @@ def _sync_pyglet_size(win, w, h):
 
 
 
+def _menubar_hide(app, hidden):
+    """Auto-hide the macOS menu bar while fullscreen. Called from
+    fullscreen_on_current (entry and both exit paths) so the state
+    can't desync with fullscreen itself. No-op off macOS."""
+    if not sys.platform.startswith("darwin"):
+        return
+    try:
+        from . import macos_menu
+        macos_menu.set_menubar_hidden(hidden)
+    except Exception:
+        pass
+
+
 def is_fullscreen(app):
     """Single source of truth for 'are we fullscreen right now'.
     Manual fullscreen (WS_POPUP style flip) sets the custom attribute
@@ -1235,6 +1248,9 @@ def fullscreen_on_current(app):
                 win._fullscreen = True
             except Exception:
                 pass
+            # macOS: auto-hide the menu bar so visuals own the screen
+            # (restored on exit below; no-op off macOS).
+            _menubar_hide(app, True)
             # Neutralize pyglet's child-view re-centering (option C):
             # with win._fullscreen set, pyglet's _update_view_location()
             # centers the child GL view in `win.screen`, which on win32
@@ -1295,6 +1311,8 @@ def fullscreen_on_current(app):
             pyglet.clock.schedule_once(_unfullscreen, 0.1)
         else:
             win.set_fullscreen(False)
+        # Leaving fullscreen (either path): restore the menu bar.
+        _menubar_hide(app, False)
         app.win_geom["monitor"] = current_monitor_name(app)
 
     persist_state(app)

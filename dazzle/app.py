@@ -1074,6 +1074,40 @@ def run():
     except (ValueError, OSError) as e:
         print("SIGINT handler not installed (%s); Ctrl+C raises." % e)
 
+    # SIGTERM: graceful shutdown. Delivers when launchd/the system asks
+    # the app to quit (logout, `kill`, some Dock-quit flows) — without
+    # a handler the process dies instantly and SKIPS the settings
+    # flush + audio teardown. Signal handlers run on the main thread
+    # between bytecodes; setting the quit flag here integrates with
+    # the pump loop's normal shutdown path (no deadlock risk).
+    import signal as _sig
+    def _on_sigterm(signum, frame):
+        try:
+            open("/tmp/sigterm_seen", "w").write("fired\n")
+        except Exception:
+            pass
+        print("SIGTERM received — requesting clean shutdown.",
+              flush=True)
+        app._quit_requested = True
+    try:
+        _sig.signal(_sig.SIGTERM, _on_sigterm)
+        print("[sig] SIGTERM handler installed.", flush=True)
+    except (ValueError, OSError) as e:
+        print("SIGTERM handler not installed (%s)." % e)
+
+    if os.environ.get("DAZZLE_DIAG_SIG"):
+        # Diagnostic sampler: report WHO owns SIGTERM at t=+2,4,6,8 s.
+        # Runs in a daemon thread; purely observational.
+        import threading as _thr
+        def _sig_sampler():
+            import time as _t
+            for delay in (2, 4, 6, 8):
+                _t.sleep(2)
+                h = _sig.getsignal(_sig.SIGTERM)
+                print("[sigdiag] t+%ds handler=%r" % (delay, h),
+                      flush=True)
+        _thr.Thread(target=_sig_sampler, daemon=True).start()
+
     np_provider.start()
     print("Now-playing backend: started (GSMTC)")
     # Focus: activation must happen INSIDE the running event loop.
@@ -1144,15 +1178,53 @@ def run():
         # nothing fired, process survived). step(0.0) drains pending
         # events without blocking. Instantiated once, outside the loop.
         _cocoa_loop = None
+        _RL_DIAG = {}   # first-run diagnostic for the NSRunLoop poll
+        _sigterm_fired = False
         if sys.platform == "darwin":
             try:
                 from pyglet.app.cocoa import CocoaPlatformEventLoop
                 _cocoa_loop = CocoaPlatformEventLoop()
+                # OUR menu bar must be built BEFORE start(): start()
+                # only installs pyglet's stock menu when mainMenu is
+                # empty, so pre-building ours preempts the "Hide! /
+                # Quit!" placeholders. All item construction happens on
+                # the main thread (we ARE it, inside run()).
+                try:
+                    from . import macos_menu
+                    macos_menu.install(app)
+                except Exception as e:
+                    print("[menu] menubar build failed (%s)." % e,
+                          flush=True)
                 _cocoa_loop.start()   # finishLaunching + activate —
                                       # without this NSApplication is
                                       # not "running": menu clicks and
                                       # Dock terminate are queued but
                                       # never dispatched.
+                # AFTER start(): swap in our delegate (subclasses
+                # pyglet's, so activation/termination behavior is
+                # preserved) so Dock-quit/SIGTERM run dazzle's own
+                # shutdown instead of a bare process exit.
+                try:
+                    from . import macos_menu
+                    def _sync_shutdown():
+                        # Runs synchronously from
+                        # applicationShouldTerminate_ (Dock quit /
+                        # SIGTERM): tear down audio + flush settings
+                        # NOW, because NSTerminateNow exits the
+                        # process immediately after.
+                        try:
+                            app.tap.shutdown()
+                        except Exception:
+                            pass
+                        try:
+                            persist_state(app, final=True)
+                        except Exception:
+                            pass
+                        print("Settings saved (dock quit).", flush=True)
+                    macos_menu.activate(_cocoa_loop, _sync_shutdown)
+                except Exception as e:
+                    print("[menu] delegate swap failed (%s)." % e,
+                          flush=True)
                 print("[menu] Cocoa event loop attached to pump.",
                       flush=True)
             except Exception as e:
@@ -1165,8 +1237,45 @@ def run():
             if _cocoa_loop is not None:
                 try:
                     _cocoa_loop.step(0.0)
-                except Exception:
-                    pass
+                    # NSRunLoop service: Apple Events (Dock quit,
+                    # osascript) are delivered through NSRunLoop
+                    # sources which pyglet's step() never runs (it
+                    # only polls nextEventMatchingMask). Bisect-proven
+                    # 2026-12-05: pumping DEFAULT mode does NOT service
+                    # quit Apple Events (-1712 timeouts); pumping
+                    # COMMON MODES does. CFRunLoopRunInMode with
+                    # kCFRunLoopCommonModes, non-blocking-ish 5 ms
+                    # poll, returnAfterSourceHandled=False.
+                    import ctypes as _ct
+                    _cf = getattr(app, "_cf_lib", None)
+                    if _cf is None:
+                        _cf = _ct.cdll.LoadLibrary(
+                            "/System/Library/Frameworks/"
+                            "CoreFoundation.framework/CoreFoundation")
+                        app._cf_lib = _cf
+                        _cf.CFRunLoopGetMain.restype = _ct.c_void_p
+                        _cf.CFRunLoopRunInMode.restype = _ct.c_int
+                        _cf.CFRunLoopRunInMode.argtypes = [
+                            _ct.c_void_p, _ct.c_double, _ct.c_bool]
+                        _cf.CFStringCreateWithCString.restype = (
+                            _ct.c_void_p)
+                        _cf.CFStringCreateWithCString.argtypes = [
+                            _ct.c_void_p, _ct.c_char_p, _ct.c_uint]
+                        app._cf_common_modes = (
+                            _cf.CFStringCreateWithCString(
+                                None, b"kCFRunLoopCommonModes",
+                                0x08000100))   # kCFStringEncodingUTF8
+                    _rc = _cf.CFRunLoopRunInMode(
+                        app._cf_common_modes, 0.005, True)
+                    if not getattr(app, "_cf_diag_done", False):
+                        app._cf_diag_done = True
+                        print("[pump] CFRunLoop common-modes poll active "
+                              "(first rc=%r)" % (_rc,), flush=True)
+                except Exception as e:
+                    if not getattr(app, "_cf_diag_done", False):
+                        app._cf_diag_done = True
+                        print("[pump] CFRunLoop poll FAILED: %r"
+                              % (e,), flush=True)
             now = time.perf_counter()
             dt = now - prev
             prev = now

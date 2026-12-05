@@ -591,10 +591,28 @@ class Menu:
         if lab is None:
             lab = make_label(text, fs, x, y, color, bold=bold)
             if len(self._label_cache) > 2048:
-                self._label_cache.clear()   # safety valve
+                # Safety valve: evict everything explicitly instead of
+                # just dropping references. GC finalizers on pyglet
+                # buffers call glDeleteBuffers at uncontrolled times;
+                # one firing mid-repaint inside a wedged driver froze
+                # the app (overnight freeze, watchdog stack:
+                # __del__ -> delete_buffer). Deleting here performs the
+                # GL teardown at this deterministic point; remaining
+                # __del__ calls become no-ops on already-deleted lists.
+                self._flush_label_cache()
             self._label_cache[key] = lab
         lab.position = (x, y, 0)
         return lab
+
+    def _flush_label_cache(self):
+        """Delete every pooled label's GL resources NOW, at a chosen
+        moment, rather than letting GC finalize them mid-frame."""
+        for lab in self._label_cache.values():
+            try:
+                lab.delete()
+            except Exception:
+                pass
+        self._label_cache.clear()
 
     def _choice_cycle(self, label, delta):
 
@@ -952,11 +970,20 @@ class Menu:
         if self._cw is not None:
             return
         def probe(n, fs):
-            lab = make_label("M" * n, fs, -4000, -4000, (0, 0, 0, 0))
-            lab.draw()
-            w = lab.width or 0
-            lab.delete()
-            return float(w)
+            lab = None
+            try:
+                lab = make_label("M" * n, fs, -4000, -4000,
+                                 (0, 0, 0, 0))
+                lab.draw()
+                return float(lab.width or 0)
+            except Exception:
+                return 0.0
+            finally:
+                if lab is not None:
+                    try:
+                        lab.delete()
+                    except Exception:
+                        pass
 
         w1, w2 = probe(100, self._font_size), \
             probe(200, self._font_size)
@@ -1744,6 +1771,25 @@ class Menu:
             pass
 
     def _paint_menu(self):
+        """Hardened entry point: a GL/resource fault during the menu
+        repaint must never take down the render loop (observed as a
+        full freeze when glDeleteBuffers was called from GC while the
+        driver was wedged). Log and skip the repaint instead."""
+        try:
+            self._paint_menu_impl()
+        except Exception as e:
+            try:
+                import traceback
+                print("[menu] repaint failed (%s)" % e, flush=True)
+                traceback.print_exc()
+            except Exception:
+                pass
+            # Force the repaint cycle to retry from scratch next frame.
+            self._menu_dirty = True
+            self._key = None
+            self._cw = None
+
+    def _paint_menu_impl(self):
         left, bottom, pw, ph = self._geom()
         wall = self._wall_px(ph)
         self._measure_font()

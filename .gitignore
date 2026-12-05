@@ -26,6 +26,7 @@ user_scenes.md
 venv/
 env/
 ENV/
+.build-venv/
 
 # --- dazzle runtime state ---
 settings.json
@@ -62,12 +63,19 @@ tools/
 
 # --- Build / packaging artifacts ---
 *.spec
+# ...except the Windows build spec, which is part of the release
+# pipeline (.github/workflows/build-windows.yml consumes it).
+!dazzle_win.spec
 *.manifest
 build/
 
-# --- Documentation hygiene: keep README + ARCHITECTURE, ignore other .md ---
+# --- Documentation hygiene: keep README + strategy docs, ignore other .md ---
 *.md
 !README.md
+!MACAUDIO.md
+!MACPYTHONAPP.md
+!EXPORTINGAPPSTRATEGY.md
+# user_scenes.md stays ignored (distributed with release zips, not the tree)
 
 # --- Logs / dumps ---
 *.log

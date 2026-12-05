@@ -6,21 +6,31 @@
 
 import os
 
+from PyInstaller.utils.hooks import collect_submodules
+
 block_cipher = None
 ROOT = os.path.abspath(".")
+
+# Scene modules are discovered at RUNTIME via pkgutil.iter_modules +
+# importlib.import_module("." + name) in dazzle/scenes/__init__.py.
+# PyInstaller's static graph cannot follow dynamic imports, so without
+# this the bundle silently omits every scene module that nothing else
+# references statically (observed: 15 scenes missing from the frozen
+# registry, their JSONs quarantined as "unknown scene" on first run).
+# collect_submodules walks the real package tree and also catches the
+# mode_scenes subpackage.
+hiddenimports = [
+    # soundcard ships a PyInstaller hook but enumerate against the
+    # packaged winsdk sometimes misses these:
+    "winsdk.windows.media.capture",
+    "soundcard.mediafoundation",
+] + collect_submodules("dazzle.scenes")
 
 datas = [
     # (source_dir, destination) - shipped data the app reads at runtime
     ("dazzle/assets", "dazzle/assets"),
     ("visualizations", "visualizations"),
     ("user_plugins", "user_plugins"),
-]
-
-hiddenimports = [
-    # soundcard ships a PyInstaller hook but enumerate against the
-    # packaged winsdk sometimes misses these:
-    "winsdk.windows.media.capture",
-    "soundcard.mediafoundation",
 ]
 
 a = Analysis(

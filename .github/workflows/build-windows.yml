@@ -275,14 +275,18 @@ jobs:
           Categories=AudioVideo;Audio;
           EOF
           cp dazzle.desktop AppDir/usr/share/applications/dazzle.desktop
-          python3 -c "
+          # Run the icon conversion with build-venv python: pillow was
+          # installed there (system python has no PIL - round-5 bug
+          # where the conversion silently failed via '|| echo' and
+          # linuxdeploy then hard-failed on the missing -i PNG).
+          ./build-venv/bin/python3 -c "
           from PIL import Image
           img = Image.open('dazzle/assets/dazzle_icon.png').convert('RGBA')
           img.thumbnail((512,512), Image.LANCZOS)
           canvas = Image.new('RGBA',(512,512),(0,0,0,0))
           canvas.paste(img, ((512-img.width)//2,(512-img.height)//2), img)
           canvas.save('AppDir/usr/share/icons/hicolor/512x512/apps/dazzle.png')
-          " || echo "icon conversion failed - building iconless"
+          "
 
       - name: Assemble AppImage with linuxdeploy
         run: |

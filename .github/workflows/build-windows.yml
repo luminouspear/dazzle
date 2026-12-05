@@ -107,7 +107,14 @@ jobs:
         # Same policy as the bundle smoke test: fail on packaging
         # errors only; a no-GPU early exit is a pass.
         run: |
-          .\dist\dazzle-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          # -Wait is REQUIRED: without it Start-Process returns
+          # instantly and the exe-existence check races the install
+          # (observed: test failed 0.7s after launch while the
+          # installer was still decompressing - and the orphan-process
+          # cleanup then killed a RUNNING dazzle, proving install
+          # worked). /LOG captures installer errors for diagnosis.
+          .\dist\dazzle-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=install.log
+          Get-Content install.log -Tail 10
           $exe = "$env:LOCALAPPDATA\Programs\dazzle\dazzle.exe"
           if (-not (Test-Path $exe)) {
             Write-Error "installer did not produce $exe"

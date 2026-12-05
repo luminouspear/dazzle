@@ -1033,6 +1033,24 @@
       "label": "",
       "overrides": []
     },
+    "builtin30_etch2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin31_glassworks.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
+    "builtin32_solitaire2.json": {
+      "filter": 0,
+      "indices": [],
+      "label": "",
+      "overrides": []
+    },
     "user_blocks.json": {
       "filter": 0,
       "indices": [

@@ -73,21 +73,33 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 // bundled builtins with user saves (VisLibrary.refresh seeds any
 // missing builtin), so Inno's default copy semantics could keep stale
 // builtins or clobber user files. Policy: back up ALL user *.json
-// files before copy, restore after, delete the backup. Runs in the
-// ssInstall phase (before files are copied); restore in
-// DeinitializeSetup (after the copy phase has finished).
+// files before copy, restore after, delete the backup. Uses only real
+// ISPP/Inno builtins (FindFirst/FileCopy/DelTree) - DirCopy is NOT an
+// Inno function. Backup runs at ssInstall (before file copy); restore
+// runs in DeinitializeSetup (after the copy phase has finished).
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  Src, Backup: String;
+  Src, Backup, F: String;
+  FindRec: TFindRec;
 begin
   if CurStep <> ssInstall then
     Exit;
   Src := ExpandConstant('{app}\visualizations');
   Backup := ExpandConstant('{app}\visualizations_backup');
-  if DirExists(Src) and not DirExists(Backup) then
-  begin
-    ForceDirectories(Backup);
-    DirCopy(Src, Backup, False);   // False = copy files only
+  if not DirExists(Src) or DirExists(Backup) then
+    Exit;
+  ForceDirectories(Backup);
+  if FindFirst(Src + '\*.json', FindRec) then
+  try
+    repeat
+      if FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY = 0 then
+      begin
+        F := Backup + '\' + FindRec.Name;
+        FileCopy(Src + '\' + FindRec.Name, F, False);
+      end;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
   end;
 end;
 

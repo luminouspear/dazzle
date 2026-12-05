@@ -13,16 +13,15 @@
 ;   iscc /DAppVersion=v1.2.3 dazzle_setup.iss
 ; (Inno Setup 6 from https://jrsoftware.org/isdl.php)
 
-; Version: CI passes /DAppVersion=<tag>; local builds default to this.
+; Version: CI passes /DAppVersion=<version> with any leading "v"
+; already stripped (done in PowerShell - ISPP's string toolkit is
+; minimal; do tag surgery in the shell, not here). Local builds
+; default to this:
 #ifndef AppVersion
 #define AppVersion "1.0.0-alpha"
 #endif
 
-; Strip a leading "v" from git tags so AppVersion shows 1.2.3, not v1.2.3.
-#define MyAppVersion RemoveQuotes(AppVersion)
-#if StrCopy(MyAppVersion, 1, 1) == "v"
-#define MyAppVersion StrCopy(MyAppVersion, 2)
-#endif
+#define MyAppVersion AppVersion
 
 #define MyAppName "dazzle"
 #define MyAppPublisher "dazzle"

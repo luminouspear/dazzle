@@ -99,8 +99,9 @@ jobs:
 
       - name: Build setup.exe
         run: |
-          $env:APP_VERSION = "${{ github.ref_name }}"
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DAppVersion=$env:APP_VERSION dazzle_setup.iss
+          $tag = "${{ github.ref_name }}"
+          $version = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" dazzle_setup.iss
 
       - name: Smoke-test the installer (silent install + launch)
         # Same policy as the bundle smoke test: fail on packaging

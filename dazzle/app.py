@@ -1025,6 +1025,7 @@ def run():
     app = App()
     app.win.set_visible(True)
 
+
     # warm-up: compile every scene program up front, one at a time,
     # with markers — a driver stall points at a named scene instead
     # of freezing the first frame silently.
@@ -1134,9 +1135,38 @@ def run():
         _next_deadline = None
 
 
+        # ---- mac: service NSApplication's event queue ----
+        # Menu clicks and delegate callbacks (Dock quit, Cmd+Q) are
+        # dispatched by NSApplication's own event machinery, NOT by
+        # win.dispatch_events() (window-level only). Without stepping
+        # the Cocoa event loop, the actions are wired correctly but
+        # never run — verified empirically (click reached the menu,
+        # nothing fired, process survived). step(0.0) drains pending
+        # events without blocking. Instantiated once, outside the loop.
+        _cocoa_loop = None
+        if sys.platform == "darwin":
+            try:
+                from pyglet.app.cocoa import CocoaPlatformEventLoop
+                _cocoa_loop = CocoaPlatformEventLoop()
+                _cocoa_loop.start()   # finishLaunching + activate —
+                                      # without this NSApplication is
+                                      # not "running": menu clicks and
+                                      # Dock terminate are queued but
+                                      # never dispatched.
+                print("[menu] Cocoa event loop attached to pump.",
+                      flush=True)
+            except Exception as e:
+                print("[menu] Cocoa loop attach failed (%s)." % e,
+                      flush=True)
+
         while not _shutdown_requested and not getattr(app, "_quit_requested", False):
             win.dispatch_events()
             pyglet.clock.tick()
+            if _cocoa_loop is not None:
+                try:
+                    _cocoa_loop.step(0.0)
+                except Exception:
+                    pass
             now = time.perf_counter()
             dt = now - prev
             prev = now

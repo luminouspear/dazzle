@@ -28,6 +28,18 @@ import multiprocessing
 import os
 import sys
 
+# NOTE (2026-12-04, reverted): an earlier attempt set the Dock icon from
+# Python via pyobjc. Removed for two verified reasons: (1) pyobjc-core
+# cannot build on the toolchains users actually have (CLT Python 3.9.6:
+# C compile errors; Homebrew Python 3.14: no compatible wheels), so it
+# broke first-run bootstrap entirely; (2) Cocoa-touching in this module
+# was also the root cause of the duplicate bouncing-Python Dock icon —
+# the audio worker (a multiprocessing spawn child) re-imported this
+# file, and the argv-based child guard is Windows-only, so children
+# initialized Cocoa and registered themselves with the Dock. Dock
+# identity is now owned exclusively by the .app bundle (Info.plist +
+# compiled Swift stub as CFBundleExecutable); see build_mac_bundle.py.
+
 # FROZEN STDOUT POLICY: under --windowed PyInstaller builds there is
 # no valid stdout/stderr; dazzle prints liberally (audio worker, fps
 # meter, warmup), and a broken stdout can crash a worker. When frozen
@@ -53,36 +65,6 @@ if getattr(sys, "frozen", False) and sys.stdout is None \
         pass
 
 multiprocessing.freeze_support()    # MUST precede everything else
-
-# ---------------------------------------------------------------------------
-# MACOS DOCK ICON: a bare-python process on macOS bounces the generic
-# Python rocket in the Dock for the entire startup (which for dazzle is
-# long: scene compilation, audio worker spawn). Setting the NSApplication
-# icon HERE — before dazzle.app is imported — replaces it with the dazzle
-# icon in both launch modes:
-#   * .app bundle:  process is the venv python exec'd by the bundle
-#     launcher, so LaunchServices can't always infer the bundle icon.
-#   * terminal dev runs:  there IS no bundle; this is the only mechanism.
-# PyObjC ships with macOS system Python; if missing this is silently
-# skipped and behavior is as before. Runs in the parent only — the
-# multiprocessing capture child skips it (no Dock presence anyway).
-# ---------------------------------------------------------------------------
-if sys.platform == "darwin" and "--multiprocessing-fork" not in sys.argv:
-    def _mac_dock_icon():
-        try:
-            from AppKit import NSApplication, NSImage
-            icon_path = os.path.join(
-                os.path.dirname(os.path.abspath(__file__)),
-                "dazzle", "assets", "dazzle_icon.png")
-            if not os.path.isfile(icon_path):
-                return
-            img = NSImage.alloc().initWithContentsOfFile_(icon_path)
-            if img is not None:
-                NSApplication.sharedApplication() \
-                    .setApplicationIconImage_(img)
-        except Exception:
-            pass
-    _mac_dock_icon()
 
 from dazzle.app import run
 

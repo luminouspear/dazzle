@@ -27,6 +27,11 @@ func say(_ s: String) {
 
 var audioBufferCount = 0
 var screenBufferCount = 0
+var audioBuffersTotal = 0
+var lastTrialName = ""
+var lastTrialWidth = 0
+var lastTrialHeight = 0
+var lastTrialExclude = false
 
 final class DiagDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream,
@@ -91,15 +96,21 @@ struct Trial {
     let width: Int
     let height: Int
     let excludeSelf: Bool
+    let setRate: Bool // false => let SCK negotiate audio format itself
 }
 let trials: [Trial] = [
     Trial(name: "B1: 160x120 (accept-all, no exclusion)",
-          width: 160, height: 120, excludeSelf: false),
+          width: 160, height: 120, excludeSelf: false, setRate: true),
     Trial(name: "B2: 160x120 (exclude self audio)",
-          width: 160, height: 120, excludeSelf: true),
+          width: 160, height: 120, excludeSelf: true, setRate: true),
     Trial(name: "C: full display (accept-all)",
           width: Int(display.width), height: Int(display.height),
-          excludeSelf: false),
+          excludeSelf: false, setRate: true),
+    // NEW: same display-wide stream, but don't force a sample rate /
+    // channel count — some macOS builds fail audio delivery when the
+    // requested format can't be honored on the tapped device.
+    Trial(name: "D3: 160x120 (negotiated format)",
+          width: 160, height: 120, excludeSelf: false, setRate: false),
 ]
 
 say("")
@@ -107,6 +118,10 @@ say(">>> IMPORTANT: keep MUSIC PLAYING (audible) for the whole run <<<")
 say("")
 
 for trial in trials {
+    lastTrialName = trial.name
+    lastTrialWidth = trial.width
+    lastTrialHeight = trial.height
+    lastTrialExclude = trial.excludeSelf
     say("\n---- trial \(trial.name) ----")
     audioBufferCount = 0
     screenBufferCount = 0
@@ -131,6 +146,10 @@ for trial in trials {
             try await stream.addStreamOutput(
                 delegate, type: .screen,
                 sampleHandlerQueue: DispatchQueue(label: "diag.tap"))
+            // Audio needs its own output registration too.
+            try await stream.addStreamOutput(
+                delegate, type: .audio,
+                sampleHandlerQueue: DispatchQueue(label: "diag.audio.tap"))
             try await stream.startCapture()
         } catch {
             startError = error
@@ -156,6 +175,7 @@ for trial in trials {
 
     say("RESULT \(trial.name): audio buffers=\(audioBufferCount), " +
         "video buffers=\(screenBufferCount)")
+    audioBuffersTotal += audioBufferCount
 
     Task { try? await stream.stopCapture() }
     RunLoop.main.run(mode: .default, before:
@@ -164,10 +184,10 @@ for trial in trials {
 
 say("\n==== summary ====")
 say("audio buffers total: \(audioBufferCount)")
-if audioBufferCount > 0 {
-    say("=> AUDIO DELIVERY WORKS for trial '\(trial.name)'.")
+if audioBuffersTotal > 0 {
+    say("=> AUDIO DELIVERY WORKS for trial '\(lastTrialName)'.")
     say("   Adopt that config in audio-macos.swift:")
-    say("   size=\(trial.width)x\(trial.height), excludesSelf=\(trial.excludeSelf)")
+    say("   size=\(lastTrialWidth)x\(lastTrialHeight), excludesSelf=\(lastTrialExclude)")
 } else {
     say("=> NO audio buffers in ANY config.")
     say("   Confirm music was AUDIBLY playing the entire run.")

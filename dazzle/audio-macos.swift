@@ -62,15 +62,64 @@ final class AudioTapDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     private let ioLock = NSLock()
     private var wroteHeader = false
     private var isRunning = true
+    // Diagnostics: count arrivals by tag and writes, reported once
+    // per second from the main loop.
+    static var audioArrivals = 0
+    static var screenArrivals = 0
+    static var otherArrivals = 0
+    static var bytesWritten = 0
+    static var diagLogged = 0
+    static var failLogged = 0
+
+    static func snapshotLine() -> String {
+        return String(format: "AUDIOMACOS: stats arrivals audio=%d screen=%d other=%d bytes=%d\n",
+                      audioArrivals, screenArrivals, otherArrivals, bytesWritten)
+    }
 
     func stream(_ stream: SCStream,
                 didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        // Audio arrives tagged .audio on modern SDKs; early SCK
-        // delivered everything tagged .screen. Accept both so the
-        // helper works across macOS versions. (Video frames tagged
-        // .screen are simply discarded by the conversion below.)
-        guard type == .audio || type == .screen else { return }
+        switch type {
+        case .audio: AudioTapDelegate.audioArrivals += 1
+        case .screen: AudioTapDelegate.screenArrivals += 1
+        default: AudioTapDelegate.otherArrivals += 1
+        }
+        // Per-second-ish progress line (verbose): emitted from the
+        // delegate itself every 50 arrivals — GCD timers proved
+        // unreliable inside the SCK-serving process.
+        if verboseLogging, (AudioTapDelegate.audioArrivals
+                + AudioTapDelegate.screenArrivals) % 50 == 0 {
+            FileHandle.standardError.write(
+                Data(AudioTapDelegate.snapshotLine().utf8))
+        }
+        // Diagnostic: log first 5 audio-ASBD buffers seen (tag &
+        // sample count) to understand trickle throughput.
+        if verboseLogging, AudioTapDelegate.diagLogged < 5,
+           sampleBuffer.formatDescription?.mediaType == .audio {
+            AudioTapDelegate.diagLogged += 1
+            let ns = sampleBuffer.numSamples
+            let sz = CMSampleBufferGetTotalSampleSize(sampleBuffer)
+            let line = String(
+                "AUDIOMACOS: audio buffer #\(AudioTapDelegate.diagLogged): "
+                + "tag=\(type == .audio ? "audio" : "screen") "
+                + "numSamples=\(ns) totalBytes=\(sz)\n")
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        // Modern SCK tags audio .audio and video .screen; only very
+        // old SDKs delivered everything tagged .screen. Converting
+        // video buffers through the audio path starves the audio
+        // delivery queue (observed: 60fps of 160x120 frames hogging
+        // the sample handler). So: video is counted and dropped, and
+        // audio is accepted whichever tag it carries.
+        if type == .screen {
+            // Legacy macOS (< ~12.3) delivered audio tagged .screen
+            // and never .audio; on those, audio samples have an audio
+            // ASBD while video buffers don't — use that to tell them
+            // apart instead of the tag.
+            guard sampleBuffer.formatDescription?.mediaType == .audio else {
+                return
+            }
+        }
         guard isRunning else { return }
 
         // First buffer: announce the negotiated format so the Python
@@ -87,17 +136,40 @@ final class AudioTapDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         guard let samples = AudioSamples.int16(from: sampleBuffer) else {
+            // Diagnostic: why did conversion fail? Log the buffer's
+            // geometry for the first several failures.
+            if verboseLogging, AudioTapDelegate.diagLogged < 10 {
+                AudioTapDelegate.failLogged += 1
+                let asbd = sampleBuffer.formatDescription?.audioStreamBasicDescription
+                let n = sampleBuffer.numSamples
+                let tb = CMSampleBufferGetTotalSampleSize(sampleBuffer)
+                let ch = asbd?.mChannelsPerFrame ?? 0
+                let bits = asbd?.mBitsPerChannel ?? 0
+                let fmt = asbd?.mFormatFlags ?? 0
+                let line = "AUDIOMACOS: convert FAIL #\(AudioTapDelegate.failLogged): "
+                    + "numSamples=\(n) totalBytes=\(tb) ch=\(ch) bits=\(bits) fmt=\(fmt)\n"
+                FileHandle.standardError.write(Data(line.utf8))
+            }
             return        // malformed/empty buffer: skip silently
         }
         ioLock.lock()
         defer { ioLock.unlock() }
         guard isRunning else { return }
 
-        // Blocking write: if the Python side stops reading (app frozen
-        // mid-quit) the 64 KiB pipe buffer fills and this thread parks
-        // instead of leaking a runaway writer.
-        let data = samples.withUnsafeBytes { Data($0) }
-        FileHandle.standardOutput.write(data)
+        /// PCM delivery from ScreenCaptureKit (sample handler queue).
+        /// ORPHAN GUARD: if our parent (dazzle's capture worker) dies,
+        /// stdout's write end breaks. Writing to a dead pipe raises
+        /// EPIPE; catch it and exit immediately instead of blocking
+        /// forever on a full pipe nobody drains (observed as orphaned
+        /// dazzle_audio processes surviving app quit — the user-visible
+        /// "lingering python/helper process" failure).
+        do {
+            let data = samples.withUnsafeBytes { Data($0) }
+            try FileHandle.standardOutput.write(contentsOf: data)
+            AudioTapDelegate.bytesWritten += data.count
+        } catch {
+            exit(0)   // parent gone (or pipe broken): die with the app
+        }
     }
 
     func stop() {
@@ -255,74 +327,129 @@ func checkPermissionOrExit(completion: @escaping (Error?) -> Void) {
     // main thread on a semaphore starves that queue and the probe
     // never completes (observed as a silent hang). The result is
     // delivered via `completion` instead.
+    //
+    // PROMPT-STORM FIX (2026-12-04): the old loop re-probed every 5 s
+    // for ~90 s. Every probe makes tccd re-evaluate Screen Capture —
+    // and for a freshly re-signed bundle (each rebuild produces a new
+    // ad-hoc cdhash) there is never a matching prior grant, so EACH
+    // probe raised a FRESH permission dialog: ~18 prompts per spawn,
+    // and audio.py respawned every 30 s. Now: probe ONCE. On failure
+    // exit 2 immediately; the Python side owns the retry cadence, so
+    // the user sees at most one prompt per backoff window. A transient
+    // probe failure costs one extra backoff cycle — acceptable.
     Task {
-        var lastError: Error? = nil
-        var attempt = 0
-        while attempt < 18 {
-            do {
-                _ = try await SCShareableContent.excludingDesktopWindows(
-                    true, onScreenWindowsOnly: false)
-                lastError = nil
-                break
-            } catch {
-                lastError = error
-                attempt += 1
-                // Sleep between attempts. Using Task.sleep keeps the
-                // cooperative pool unblocked; the main thread is never
-                // held, so the main queue keeps servicing callbacks.
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-            }
+        do {
+            _ = try await SCShareableContent.excludingDesktopWindows(
+                true, onScreenWindowsOnly: false)
+            completion(nil)
+        } catch {
+            completion(error)
         }
-        completion(lastError)
     }
 }
 
 func run(sampleRate: Int) -> Never {
-    // Everything (permission probe, stream setup) runs inside one
-    // async chain; the main thread goes straight to dispatchMain()
-    // so the main run loop can deliver SCK/TCC callbacks.
+    // LINEAR FLOW (2026-12-04 rewrite): the previous structure — probe
+    // in a Task whose completion spawned ANOTHER Task for stream setup
+    // with DispatchQueue.main.sync inside — silently killed audio
+    // delivery after ~2 buffers while screen video kept flowing. The
+    // diagnostics (linear flow, run-loop pumping) always received
+    // ~500 audio buffers/10 s. This version mirrors the proven
+    // minimal-audio-helper.swift flow exactly, keeping the wire
+    // contract (int16 stereo PCM on stdout) and exit codes.
 
-    // 1. Permission gate (async; exits 2 on standing denial).
-    checkPermissionOrExit { probeError in
-        if let err = probeError {
-            logStderr("permission probe failed: \(err)")
-            exit(2)
-        }
-        logStderr("permission OK")
+    // WINDOW-FIRST DELAY: let dazzle's window appear before TCC draws
+    // its prompt (see history note in checkPermissionOrExit).
+    Thread.sleep(forTimeInterval: 2.0)
 
-        // 2. Build and start the stream. SCK requires a display
-        //    filter even for audio-only streams, so we take the first
-        //    shareable display from the content query.
-        let cfg = buildStreamConfiguration(sampleRate: sampleRate)
-        let delegate = AudioTapDelegate()
-        Task {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    true, onScreenWindowsOnly: false)
-                guard let display = content.displays.first else {
-                    logStderr("no shareable display")
-                    exit(4)
-                }
-                let filter = SCContentFilter(display: display,
-                                             excludingWindows: [])
-                let stream = SCStream(filter: filter,
-                                      configuration: cfg,
-                                      delegate: delegate)
-                try await stream.addStreamOutput(
-                    delegate, type: .screen,
-                    sampleHandlerQueue: DispatchQueue(
-                        label: "dazzle.audio.tap"))
-                try await stream.startCapture()
-                logStderr("capture started")
-            } catch {
-                logStderr("setup failed: \(error)")
-                exit(4)
-            }
+    // 1. Permission gate: ONE shareable-content query as the TCC
+    //    canary, awaited by pumping the run loop (never blocking it).
+    var probeError: Error?
+    let probeSema = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            _ = try await SCShareableContent.excludingDesktopWindows(
+                true, onScreenWindowsOnly: false)
+        } catch {
+            probeError = error
         }
+        probeSema.signal()
+    }
+    while probeSema.wait(timeout: .now() + 0.2) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.2))
+    }
+    if let err = probeError {
+        logStderr("permission probe failed: \(err)")
+        exit(2)
+    }
+    logStderr("permission OK")
+
+    // 2. Fetch shareable content and build/start the stream. SCK
+    //    requires a display filter even for audio-only streams.
+    var content: SCShareableContent?
+    let contentSema = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(
+                true, onScreenWindowsOnly: false)
+        } catch {
+            logStderr("content query failed: \(error)")
+            exit(4)
+        }
+        contentSema.signal()
+    }
+    while contentSema.wait(timeout: .now() + 0.2) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.2))
+    }
+    guard let display = content?.displays.first else {
+        logStderr("no shareable display")
+        exit(4)
     }
 
-    // 3. Park; the main run loop services SCK/TCC callbacks.
-    dispatchMain()
+    let cfg = buildStreamConfiguration(sampleRate: sampleRate)
+    let delegate = AudioTapDelegate()
+    // Construct SCStream ON THE MAIN THREAD — we ARE the main thread
+    // here, exactly like the working diagnostics. Building it on a
+    // Task's background thread broke the audio tap.
+    let filter = SCContentFilter(display: display, excludingWindows: [])
+    let stream = SCStream(filter: filter, configuration: cfg,
+                          delegate: delegate)
+
+    let startSema = DispatchSemaphore(value: 0)
+    var startError: Error?
+    Task {
+        do {
+            try await stream.addStreamOutput(
+                delegate, type: .screen,
+                sampleHandlerQueue: DispatchQueue(
+                    label: "dazzle.audio.screen"))
+            // Audio requires its OWN output registration —
+            // capturesAudio in the config only enables SCK's audio
+            // tap; without this subscription no audio buffers are
+            // ever delivered.
+            try await stream.addStreamOutput(
+                delegate, type: .audio,
+                sampleHandlerQueue: DispatchQueue(
+                    label: "dazzle.audio.tap"))
+            try await stream.startCapture()
+        } catch {
+            startError = error
+        }
+        startSema.signal()
+    }
+    while startSema.wait(timeout: .now() + 0.2) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.2))
+    }
+    if let e = startError {
+        logStderr("setup failed: \(e)")
+        exit(4)
+    }
+    logStderr("capture started")
+
+    // 3. Park; pump the main run loop so SCK keeps delivering.
+    while true {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.5))
+    }
 }
 
 // -----------------------------------------------------------------------------

@@ -1169,8 +1169,15 @@ class AudioTap:
     # first data gets a long grace; after data has flowed once, the
     # fast STALL_SECONDS watchdog takes over.
     FIRST_DATA_GRACE_S = 150.0
+    # START_DELAY_S: macOS only. Delays the first worker spawn so the
+    # Screen Recording permission prompt appears AFTER the window has
+    # activated (in front of it), instead of behind the just-opening
+    # window. Poll() serves flat zeros meanwhile, and the no-data
+    # grace (FIRST_DATA_GRACE_S) far exceeds this delay, so the
+    # stall watchdog won't fight the timer.
+    START_DELAY_S = 2.0
 
-    def __init__(self, settings=None):
+    def __init__(self, settings=None, start_delay=None):
         self.settings = settings or {}
         self.device_substr = str(self.settings.get("audio_device", "") or "")
         self._seq = 0
@@ -1201,10 +1208,36 @@ class AudioTap:
         self._thread_mode = sys.platform.startswith("darwin")
         self._thread = None
         self._thread_stop = threading.Event()
+        # SMOKE-TEST SUPPRESSION (2026-12-04): DAZZLE_NO_AUDIO=1
+        # disables the capture pipeline entirely — no helper spawn, no
+        # SCK probe, therefore no TCC Screen Recording prompt. Used by
+        # build_mac_bundle.py's smoke test, which must verify app
+        # registration without touching audio permissions.
+        if os.environ.get("DAZZLE_NO_AUDIO") == "1":
+            print("Audio: DAZZLE_NO_AUDIO=1 — capture pipeline "
+                  "disabled (no permission prompt will be raised).",
+                  flush=True)
+            self.shared = _ThreadShared()
+            return
+        # PROMPT-FOREGROUND DELAY: macOS only — default 2s so the
+        # Screen Recording prompt appears in front of the activated
+        # window rather than behind the just-opening one.
+        if start_delay is None:
+            start_delay = self.START_DELAY_S if self._thread_mode else 0.0
+        self._start_delay = float(start_delay or 0.0)
         # keep the compiled helper in sync with its source (macOS):
         # recompiles only when audio-macos.swift's hash changed.
         ensure_mac_helper_built()
-        self._spawn_worker()        # good citizenship: reap orphans left by dead previous sessions
+        if self._start_delay > 0:
+            self._last_spawn = time.monotonic()   # stall-guard baseline
+            t = threading.Timer(self._start_delay, self._spawn_worker)
+            t.daemon = True
+            t.start()
+            print("Audio: capture pipeline starts in %.1fs "
+                  "(lets the window appear before the permission "
+                  "prompt)." % self._start_delay, flush=True)
+        else:
+            self._spawn_worker()        # good citizenship: reap orphans left by dead previous sessions
         # (skipped while a scan is running; harmless otherwise)
         reap_orphan_workers()
         # startup visibility: make it obvious WHEN system audio is not
@@ -1233,6 +1266,8 @@ class AudioTap:
         worker process (single-process guarantee — see __init__); the
         pipeline runs as a daemon thread sharing this process's
         memory."""
+        if getattr(self, "_audio_suppressed", False):
+            return
         if self._thread_mode:
             # ---- macOS: thread pipeline, zero child processes ----
             old = self._thread
@@ -1309,6 +1344,8 @@ class AudioTap:
                 "rms": 0.0, "beat": 0.0}
 
     def poll(self):
+        if getattr(self, "_audio_suppressed", False):
+            return self._zero_data()
         if self.shared is None:
             return self._zero_data()
         with self.shared.get_lock():

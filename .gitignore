@@ -58,7 +58,14 @@ build/
 # --- Documentation hygiene: keep README + ARCHITECTURE, ignore other .md ---
 *.md
 !README.md
+!MACAUDIO.md
+!MACPYTHONAPP.md
 
 # --- Logs / dumps ---
 *.log
 *.tmp
+
+# --- Native helper build output (rebuilt by install.sh; never commit
+#     the binary — TCC binds Screen Recording grants to its identity) ---
+dazzle/native/bin/
+tools/**/*.sha256

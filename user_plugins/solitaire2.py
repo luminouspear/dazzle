@@ -70,11 +70,18 @@ MUSIC_SPAWN = 1.1
 MUSIC_REST = 0.045
 
 # klondike layout (GAME) — deck top-left, foundations top-right,
-# 7 tableau columns centered along the bottom
+# 7 EQ columns centered vertically, cards stacking upward
 TAB_X0 = -0.72
 TAB_DX = 0.24
-TAB_TOP = -0.32
-TAB_DY = 0.022
+TAB_BASE = -0.10           # EQ baseline (vertical center-ish)
+TAB_DY = 0.088             # vertical card pitch (stacking up)
+EQ_BANDS = [0, 1, 2, 3, 4, 1, 2]   # each column's music band
+EQ_HEIGHT = 0.55            # max stack rise above baseline at lvl=1
+
+
+def _eq_cols():
+    """X positions of the 7 EQ columns (aspect-corrected roughly)."""
+    return set(TAB_X0 + i * TAB_DX for i in range(7))
 STOCK_POS = (-0.85, 0.36)
 FOUND_X0 = 0.38
 FOUND_DX = 0.145
@@ -199,7 +206,7 @@ void main() {
 class _Card:
     __slots__ = ("x", "y", "vx", "vy", "live", "seated", "home_x",
                  "home_y", "flying", "bounces", "color", "hop_y",
-                 "hop_v", "hue", "level", "regen", "wscale")
+                 "hop_v", "hue", "level", "regen", "wscale", "sidx")
 
     def __init__(self):
         self.live = False
@@ -219,6 +226,7 @@ class _Card:
         self.level = 0
         self.regen = 0.0
         self.wscale = 1.0
+        self.sidx = 0
 
 
 def _hsv_rgb(h, s, v):
@@ -304,8 +312,10 @@ class Solitaire2Scene(Scene):
             k = i - 32
             pile = k % 7
             depth = k // 7
+            c.sidx = depth
             c.home_x = TAB_X0 + pile * TAB_DX
-            c.home_y = TAB_TOP - depth * TAB_DY
+            # stack upward from the baseline (EQ bars grow up)
+            c.home_y = TAB_BASE + depth * TAB_DY
         c.x = c.home_x
         c.y = c.home_y
         c.seated = True
@@ -443,22 +453,41 @@ class Solitaire2Scene(Scene):
                         c.seated = True
                 continue
             if mode == 0 and c.seated:
-                bassL = self._last_groups[0]
-                beat = self._last_beat
-                hop_target = (bassL + beat) * SEATED_HOP
-                if c.hop_v == 0.0 and hop_target > c.hop_y:
-                    c.hop_v = hop_target * 6.0
-                if c.hop_v != 0.0 or c.hop_y > 0.0:
-                    c.hop_v -= SEATED_GRAV * dt
-                    c.hop_y += c.hop_v * dt
-                    if c.hop_y < 0.0:
-                        c.hop_y = 0.0
-                        c.hop_v = 0.0
-                c.y = c.home_y + c.hop_y
-                energy = bassL + beat * 0.5
-                c.hue = (c.hue + dt * (0.03 + 0.25 * energy)) % 1.0
-                c.color = _hsv_rgb(c.hue, 0.55,
-                                   0.75 + 0.25 * energy)
+                if c.home_x in _eq_cols():
+                    # EQ column: target height from band level
+                    col = int(round((c.home_x - TAB_X0) / TAB_DX))
+                    band = EQ_BANDS[col] if 0 <= col < 7 else 0
+                    lvl = self._last_groups[band]
+                    want = TAB_BASE + lvl * EQ_HEIGHT
+                    # seat index determines ordering; lower sidx
+                    # cards sit lower in the stack
+                    target_y = min(want, TAB_BASE + c.sidx * TAB_DY)
+                    c.y += (target_y - c.y) * min(1.0, 8.0 * dt)
+                    if c.y < TAB_BASE - 0.001:
+                        c.y = TAB_BASE
+                    # hue cycles with its band energy
+                    c.hue = (c.hue
+                             + dt * (0.03 + 0.3 * lvl)) % 1.0
+                    c.color = _hsv_rgb(c.hue, 0.55,
+                                       0.75 + 0.25 * lvl)
+                else:
+                    bassL = self._last_groups[0]
+                    beat = self._last_beat
+                    hop_target = (bassL + beat) * SEATED_HOP
+                    if c.hop_v == 0.0 and hop_target > c.hop_y:
+                        c.hop_v = hop_target * 6.0
+                    if c.hop_v != 0.0 or c.hop_y > 0.0:
+                        c.hop_v -= SEATED_GRAV * dt
+                        c.hop_y += c.hop_v * dt
+                        if c.hop_y < 0.0:
+                            c.hop_y = 0.0
+                            c.hop_v = 0.0
+                    c.y = c.home_y + c.hop_y
+                    energy = bassL + beat * 0.5
+                    c.hue = (c.hue
+                             + dt * (0.03 + 0.25 * energy)) % 1.0
+                    c.color = _hsv_rgb(c.hue, 0.55,
+                                       0.75 + 0.25 * energy)
             elif mode == 1:
                 # DRIFT: smooth glide + wall wrap
                 c.x += c.vx * dt
@@ -547,7 +576,24 @@ class Solitaire2Scene(Scene):
             else:
                 while self.pop_clock >= eff_rate:
                     self.pop_clock -= eff_rate
+                    # prefer popping EQ columns when loud
                     self._pop_card(energy)
+
+        if mode == 0:
+            # EQ columns: loud bands push their TOP card off
+            for col in range(7):
+                band = EQ_BANDS[col]
+                lvl = groups[band]
+                if lvl > 0.75:
+                    cx = TAB_X0 + col * TAB_DX
+                    best = None
+                    for c in self.cards:
+                        if (c.live and c.seated and not c.flying
+                                and abs(c.x - cx) < 0.05):
+                            if best is None or c.y > best.y:
+                                best = c
+                    if best is not None:
+                        self._launch(best, energy)
 
         self.sim_acc += dt
         while self.sim_acc >= SIM_STEP:

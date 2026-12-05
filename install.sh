@@ -294,25 +294,20 @@ Mic fallback will be used."
                 # The helper is unsigned (see note above), so the TCC
                 # grant normally SURVIVES this rebuild. Only mention
                 # Screen Recording if permission is pending anyway.
-                # smoke test: 6s; contract codes: 0 ok, 2 = permission
-                # pending (EXPECTED first run), other = problem.
-                "$OUT_BIN" --verbose &
-                HP=$!
-                sleep 6
-                if kill -0 "$HP" 2>/dev/null; then
-                    kill "$HP" 2>/dev/null
-                    say "OK: audio helper running (awaiting Screen \
-Recording permission, or already approved)."
-                elif wait "$HP"; then
-                    say "OK: audio helper exited cleanly (permission \
-likely already granted)."
-                elif [ "$(wait "$HP" 2>/dev/null; echo $?)" = "2" ]; then
-                    say "OK: Screen Recording permission not yet \
-granted — expected on first install. Approve under System \
-Settings > Privacy & Security > Screen Recording, then restart \
-dazzle."
+                # SMOKE TEST = COMPILE-ONLY CHECK (2026-12-04): the
+                # previous 6 s live run queried ScreenCaptureKit, which
+                # raised a TCC prompt during install and (repeated
+                # across installs/rebuilds) contributed to cyclical
+                # re-asks. Running the binary now happens only from
+                # within the app bundle at real usage. Here we just
+                # verify the artifact: executable bit + readable Mach-O.
+                if [ -x "$OUT_BIN" ] && \
+                   file "$OUT_BIN" | grep -q "Mach-O"; then
+                    say "OK: audio helper built ($OUT_BIN)."
+                    say "It will run when dazzle starts capture; the "
+                    say "Screen Recording prompt appears then, once."
                 else
-                    say "WARNING: audio helper smoke test failed. \
+                    say "WARNING: audio helper artifact check failed. \
 Check $OUT_DIR/build.log. Mic fallback will be used."
                 fi
             else

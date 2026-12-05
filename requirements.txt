@@ -3,6 +3,11 @@ numpy>=1.24
 moderngl>=5.10
 pyglet>=2.0
 soundcard>=0.4.5
+# NOTE: deliberately NO pyobjc here. pyobjc-core has no wheels for the
+# CLT Python 3.9.6 (stub bootstrap) and fails to compile from source on
+# Python 3.14 (Homebrew) as of 2026-12 — verified locally. The Dock
+# icon is handled entirely by the .app bundle (Info.plist + icns +
+# compiled Swift stub as CFBundleExecutable); see build_mac_bundle.py.
 # Windows now-playing metadata is OPTIONAL and installed best-effort
 # by install.bat (never a hard dependency): winsdk is abandoned (last
 # release 1.0.0b10, 2023 — fresh installs of it fail on every modern

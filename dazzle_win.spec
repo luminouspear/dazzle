@@ -6,25 +6,37 @@
 
 import os
 
-from PyInstaller.utils.hooks import collect_submodules
-
 block_cipher = None
 ROOT = os.path.abspath(".")
 
 # Scene modules are discovered at RUNTIME via pkgutil.iter_modules +
 # importlib.import_module("." + name) in dazzle/scenes/__init__.py.
-# PyInstaller's static graph cannot follow dynamic imports, so without
-# this the bundle silently omits every scene module that nothing else
-# references statically (observed: 15 scenes missing from the frozen
-# registry, their JSONs quarantined as "unknown scene" on first run).
-# collect_submodules walks the real package tree and also catches the
-# mode_scenes subpackage.
+# PyInstaller's static graph cannot follow dynamic imports, so every
+# scene module must be listed explicitly here or the bundle silently
+# omits it (observed: 15 scenes missing from the frozen registry, their
+# JSONs quarantined as "unknown scene" on first run; collect_submodules
+# also returned empty at spec-parse time because it imports the package
+# — executing the registry scan — in a context where that fails quietly).
+# os.listdir is used instead: no imports, no side effects, and every
+# module appears as its own "Analyzing hidden import" build-log line so
+# presence is provable. New scene files are picked up automatically.
+_scene_pkgs = [
+    ("dazzle.scenes", os.path.join(ROOT, "dazzle", "scenes")),
+    ("dazzle.scenes.mode_scenes",
+     os.path.join(ROOT, "dazzle", "scenes", "mode_scenes")),
+]
+explicit_scene_imports = []
+for _pkg, _dir in _scene_pkgs:
+    for _fn in sorted(os.listdir(_dir)):
+        if _fn.endswith(".py") and not _fn.startswith("_"):
+            explicit_scene_imports.append(_pkg + "." + _fn[:-3])
+
 hiddenimports = [
     # soundcard ships a PyInstaller hook but enumerate against the
     # packaged winsdk sometimes misses these:
     "winsdk.windows.media.capture",
     "soundcard.mediafoundation",
-] + collect_submodules("dazzle.scenes")
+] + explicit_scene_imports
 
 datas = [
     # (source_dir, destination) - shipped data the app reads at runtime

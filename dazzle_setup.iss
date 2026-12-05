@@ -32,7 +32,7 @@
 ; Setup's IDE) and never change it again - it is the identity upgrades
 ; are matched against. The value below is a placeholder-style unique
 ; string, not a valid GUID; replace it before the first stable release.
-AppId={{8A7C2E31-9B4D-4C4E-A1F6-D5C3B2E0DAZZLE}
+AppId={{6BA6C73A-7A3B-42DE-83BD-53B1AFE36C84}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}

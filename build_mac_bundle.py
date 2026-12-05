@@ -631,14 +631,27 @@ def smoke_test():
 # --------------------------------------------------------------------
 
 def zip_app():
+    """Zip via `ditto`, preserving SYMLINKS and resource forks.
+
+    The bundle contains symlinks (Python.framework/Versions/Current at
+    minimum) that are part of the codesigned seal. The previous
+    zipfile/os.walk implementation DROPPED every symlink (os.walk never
+    yields symlinks as files), so the distributed zip unzipped to an
+    app whose seal was broken — macOS reported "'dazzle.app' is
+    damaged and can't be opened" (codesign: 'a sealed resource is
+    missing or invalid: Versions/Current'). ditto stores symlinks as
+    symlinks and is the macOS-canonical way to archive .app bundles.
+    """
     zpath = os.path.join(DIST, "dazzle-macos.zip")
     if os.path.exists(zpath):
         os.remove(zpath)
-    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as zf:
-        for dirpath, dirnames, filenames in os.walk(APP):
-            for name in filenames:
-                p = os.path.join(dirpath, name)
-                zf.write(p, os.path.relpath(p, DIST))
+    rc = subprocess.run(
+        ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",
+         APP, zpath],
+        capture_output=True, text=True)
+    if rc.returncode != 0:
+        raise RuntimeError("ditto zip failed: %s%s"
+                           % (rc.stdout, rc.stderr))
     print("OK: %s" % zpath)
     return zpath
 

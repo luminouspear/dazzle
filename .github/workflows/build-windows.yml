@@ -160,6 +160,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-build.txt
 
+      - name: Create project venv (bundle input)
+        # build_mac_bundle.py freezes the repo .venv into the .app
+        # (Contents/Resources/site-packages); it requires .venv to
+        # exist with runtime deps installed. Runtime deps only - the
+        # build tools (pyinstaller/pillow) were installed above into
+        # the system Python and are not bundled.
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+
       - name: Build dazzle.app
         run: python3 build_mac_bundle.py --clean
 
@@ -193,6 +203,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Stamp version from tag
+        shell: bash
         run: |
           if [[ "$GITHUB_REF_NAME" == v* ]]; then
             TAG="${GITHUB_REF_NAME#v}"

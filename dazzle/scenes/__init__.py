@@ -96,9 +96,23 @@ for _mod_info in pkgutil.iter_modules(__path__):
 
 # ---- mode_scenes subpackage scan (new-generation builtins) ----
 _MODE_PKG = "mode_scenes"
-_mode_path = os.path.join(os.path.dirname(__file__), _MODE_PKG)
-if os.path.isdir(_mode_path):
-    for _mod_info in pkgutil.iter_modules([_mode_path]):
+# Resolve the subpackage through the IMPORT SYSTEM, never the
+# filesystem: under PyInstaller this module lives as bytecode inside
+# the PYZ archive and dirname(__file__) is an empty directory, so an
+# os.path.isdir() check silently skipped the whole scan in frozen
+# builds (mode scenes missing from the registry, EQ-placeholder
+# fallback). find_spec().submodule_search_locations works frozen and
+# unfrozen alike; it is None only if mode_scenes is genuinely absent.
+try:
+    import importlib.util as _ilu
+    _mode_spec = _ilu.find_spec("." + _MODE_PKG, __name__)
+    _mode_paths = (list(_mode_spec.submodule_search_locations)
+                   if _mode_spec and _mode_spec.submodule_search_locations
+                   else [])
+except Exception:
+    _mode_paths = []
+if _mode_paths:
+    for _mod_info in pkgutil.iter_modules(_mode_paths):
         if _mod_info.name in ("__init__",):
             continue
         try:

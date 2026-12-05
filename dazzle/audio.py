@@ -372,10 +372,10 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                 windowed = chunk * np.hanning(FFT_SIZE) \
                     .astype(np.float32)
                 spec = np.abs(np.fft.rfft(windowed))
+                freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
                 # append-only spectral metrics (parallel to mono)
                 centroid, flux, prev_mag = _spectral_metrics(
                     spec, freqs, prev_mag)
-                freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
                 edges = np.geomspace(BAND_FLOOR_HZ, BAND_CEIL_HZ,
                                      N_BANDS + 1)
                 bands = np.zeros(N_BANDS, dtype=np.float32)
@@ -420,6 +420,14 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                 shared[5] = rms
                 shared[6] = beat
                 shared[7] = shared[7] + 1
+                # appended slots — never read by legacy scenes
+                shared[8] = l_rms
+                shared[9] = r_rms
+                shared[10] = bal_smooth
+                shared[11] = corr
+                shared[12] = side_rms
+                shared[13] = centroid
+                shared[14] = flux
             yield True
     except GeneratorExit:
         raise
@@ -845,14 +853,24 @@ def _capture_worker(device_substr, shared, worker_settings=None):
         last_warn_time = 0.0       # last warning emit time (cooldown)
         dbg_last = 0.0
 
+        # ---- appended stereo/spectral state (parallel to mono) ----
+        bal_smooth = 0.0
+        prev_mag = None
+        l_rms = r_rms = corr = side_rms = 0.0
+        centroid = flux = 0.0
+
         # ---- per-block pipeline (shared by every backend) ----
-        def feed(mono):
+        def feed(mono, st_frames=None):
             """Extend the ring with one mono block, run the FFT +
             AGC + beat analysis, and publish to shared memory.
-            `mono` is float32 of shape (BLOCK,)."""
+            `mono` is float32 of shape (BLOCK,). `st_frames` is an
+            optional (BLOCK, ch) stereo payload for the appended
+            metrics — legacy callers pass nothing."""
             nonlocal ring, groups, beat, bass_hist, gain, grp_avg
             nonlocal silent_since, silent_reported, silent_loud_run
             nonlocal last_warn_time, dbg_last
+            nonlocal bal_smooth, prev_mag
+            nonlocal l_rms, r_rms, corr, side_rms, centroid, flux
 
             ring.extend(mono)
 
@@ -897,6 +915,12 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 spec = np.abs(np.fft.rfft(windowed))
                 freqs = np.fft.rfftfreq(FFT_SIZE,
                                         1.0 / SAMPLE_RATE)
+                # append-only stereo/spectral metrics (parallel)
+                l_rms, r_rms, bal_raw, corr, side_rms = \
+                    _stereo_metrics(st_frames)
+                bal_smooth += (bal_raw - bal_smooth) * 0.12
+                centroid, flux, prev_mag = _spectral_metrics(
+                    spec, freqs, prev_mag)
                 edges = np.geomspace(BAND_FLOOR_HZ,
                                      BAND_CEIL_HZ,
                                      N_BANDS + 1)
@@ -974,6 +998,14 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 shared[5] = rms
                 shared[6] = beat
                 shared[7] = shared[7] + 1
+                # appended slots — never read by legacy scenes
+                shared[8] = l_rms
+                shared[9] = r_rms
+                shared[10] = bal_smooth
+                shared[11] = corr
+                shared[12] = side_rms
+                shared[13] = centroid
+                shared[14] = flux
 
         # ---- platform dispatch: where the samples come from ----
         use_linux = False
@@ -1017,7 +1049,9 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                           "started (worker process).", flush=True)
                     for data in _mac_capture_frames(
                             helper, sample_rate, device_substr):
-                        feed(data)
+                        mono, st_frames = data \
+                            if isinstance(data, tuple) else (data, None)
+                        feed(mono, st_frames)
                 except KeyboardInterrupt:
                     raise
                 except SystemExit:
@@ -1044,12 +1078,16 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                     silent_loud_run = 0
                     while True:
                         data = rec.record(numframes=BLOCK)
+                        st = data if (isinstance(data, np.ndarray)
+                                      and data.ndim == 2
+                                      and data.shape[1] >= 2) \
+                            else None
                         mono = np.asarray(data, dtype=np.float32)
                         if mono.ndim == 2:
                             mono = np.sqrt(
                                 (mono.astype(np.float64) ** 2)
                                 .mean(axis=1)).astype(np.float32)
-                        feed(mono)
+                        feed(mono, st)
 
             except KeyboardInterrupt:
                 raise
@@ -1423,7 +1461,10 @@ class AudioTap:
     @staticmethod
     def _zero_data():
         return {"groups": np.zeros(N_GROUPS, dtype=np.float32),
-                "rms": 0.0, "beat": 0.0}
+                "rms": 0.0, "beat": 0.0,
+                "l_rms": 0.0, "r_rms": 0.0, "balance": 0.0,
+                "corr": 0.0, "side": 0.0,
+                "centroid": 0.0, "flux": 0.0}
 
     def poll(self):
         if getattr(self, "_audio_suppressed", False):
@@ -1439,8 +1480,16 @@ class AudioTap:
             self._last_rms = vals[5]
             self._stall_reported = False
             self._ever_got_data = True
+            # appended keys — additive, legacy consumers ignore them
             return {"groups": np.array(vals[0:5], dtype=np.float32),
-                    "rms": vals[5], "beat": vals[6]}
+                    "rms": vals[5], "beat": vals[6],
+                    "l_rms": vals[8] if len(vals) > 8 else 0.0,
+                    "r_rms": vals[9] if len(vals) > 9 else 0.0,
+                    "balance": vals[10] if len(vals) > 10 else 0.0,
+                    "corr": vals[11] if len(vals) > 11 else 0.0,
+                    "side": vals[12] if len(vals) > 12 else 0.0,
+                    "centroid": vals[13] if len(vals) > 13 else 0.0,
+                    "flux": vals[14] if len(vals) > 14 else 0.0}
         if self._thread_mode:
             # macOS thread pipeline: "stalled" means the thread died
             # (exception/exit); respawn via _spawn_worker as usual.

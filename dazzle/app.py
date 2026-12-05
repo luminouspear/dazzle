@@ -887,6 +887,15 @@ class App:
             # API differences between moderngl versions.
             self.last_beat = data["beat"]
             self.last_rms = data["rms"]
+            # appended stereo/spectral signals (additive; only new
+            # scenes read these — nothing existing references them)
+            self.stereo_l = data.get("l_rms", 0.0)
+            self.stereo_r = data.get("r_rms", 0.0)
+            self.audio_balance = data.get("balance", 0.0)
+            self.audio_corr = data.get("corr", 0.0)
+            self.audio_side = data.get("side", 0.0)
+            self.audio_centroid = data.get("centroid", 0.0)
+            self.audio_flux = data.get("flux", 0.0)
             scene_obj.update_cpu(self, vals, dt, now)
             self._perf_ema("cpu_sim", _pf() - _t1); _t1 = _pf()
             prog = scene_obj.program(self.ctx)

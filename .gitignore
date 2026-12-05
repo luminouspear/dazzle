@@ -90,3 +90,8 @@ build/
 #     the binary — TCC binds Screen Recording grants to its identity) ---
 dazzle/native/bin/
 tools/**/*.sha256
+
+# local-only docs and media
+MACAUDIO.md
+MACPYTHONAPP.md
+*.gif

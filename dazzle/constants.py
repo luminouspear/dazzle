@@ -229,6 +229,9 @@ BUILTINS = [
     {"name": "Solitaire 2", "scene": "solitaire2",
      "stem": "solitaire2",
      "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Binary Star", "scene": "binary_star",
+     "stem": "binary_star",
+     "params": {"speed": 1.0, "hue": 0.55, "complexity": 0.5, "glow": 1.0}},
 ]
 
 

@@ -1,0 +1,10 @@
+{
+  "name": "Mystify",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.1,
+    "hue": 0.6,
+    "speed": 1.0
+  },
+  "scene": "mystify"
+}

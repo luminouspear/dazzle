@@ -11,6 +11,8 @@ dist/
 *.bak
 *.ipynb
 build_*
+# ...except the macOS bundle builder, part of the release pipeline
+!build_mac_bundle.py
 
 # Generated at CI build time by .github/workflows/build-windows.yml
 # (version stamped from the git tag). Never commit; see
@@ -32,6 +34,9 @@ ENV/
 settings.json
 visualizations/*.json
 !visualizations/.gitkeep
+# builtin scene JSONs are part of the shipped app (spec datas +
+# library seeding) and must be tracked:
+!visualizations/builtin*.json
 
 # --- IDE / editors ---
 .vscode/

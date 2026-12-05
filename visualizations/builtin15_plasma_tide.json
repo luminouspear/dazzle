@@ -1,0 +1,11 @@
+{
+  "name": "Plasma Tide",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.0,
+    "hue": 0.55,
+    "speed": 1.0
+  },
+  "scene": "plasmatide",
+  "stem": "plasma_tide"
+}

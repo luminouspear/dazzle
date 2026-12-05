@@ -1,0 +1,11 @@
+{
+  "name": "Flying Stars",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.2,
+    "hue": 0.0,
+    "speed": 1.0
+  },
+  "scene": "flyingstars",
+  "stem": "flying_stars"
+}

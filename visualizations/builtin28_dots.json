@@ -1,0 +1,10 @@
+{
+  "name": "Dots",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.1,
+    "hue": 0.7,
+    "speed": 1.0
+  },
+  "scene": "dots"
+}

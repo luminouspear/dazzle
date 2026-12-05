@@ -1,0 +1,62 @@
+{
+  "name": "Big Brother",
+  "params": {
+    "complexity": 0.5,
+    "glow": 0.8,
+    "hue": 0.85,
+    "speed": 1.0
+  },
+  "parts": [
+    {
+      "band": 0,
+      "hue": 0.0,
+      "params": {
+        "gain": 5.0,
+        "radius": 10.0
+      },
+      "type": "core"
+    },
+    {
+      "band": 1,
+      "hue": 0.18,
+      "params": {
+        "dist": 0.14,
+        "gain": 5.0,
+        "thickness": 0.07
+      },
+      "type": "ring"
+    },
+    {
+      "band": 2,
+      "hue": 0.38,
+      "params": {
+        "dist": 0.28,
+        "gain": 5.0,
+        "thickness": 0.07
+      },
+      "type": "ring"
+    },
+    {
+      "band": 3,
+      "hue": 0.6,
+      "params": {
+        "dist": 0.42,
+        "gain": 5.0,
+        "thickness": 0.07
+      },
+      "type": "ring"
+    },
+    {
+      "band": 4,
+      "hue": 0.82,
+      "params": {
+        "dist": 0.56,
+        "gain": 5.0,
+        "thickness": 0.07
+      },
+      "type": "ring"
+    }
+  ],
+  "scene": "bigbrother",
+  "stem": "big_brother"
+}

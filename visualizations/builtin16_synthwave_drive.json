@@ -1,0 +1,11 @@
+{
+  "name": "Synthwave Drive",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.2,
+    "hue": 0.85,
+    "speed": 1.0
+  },
+  "scene": "synthwave",
+  "stem": "synthwave_drive"
+}

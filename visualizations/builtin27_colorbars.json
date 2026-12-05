@@ -1,0 +1,11 @@
+{
+  "name": "Color Bars",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.1,
+    "hue": 0.62,
+    "speed": 1.0
+  },
+  "scene": "colorbars",
+  "stem": "colorbars"
+}

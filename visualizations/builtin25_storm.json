@@ -1,0 +1,11 @@
+{
+  "name": "The Storm",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.0,
+    "hue": 0.58,
+    "speed": 1.0
+  },
+  "scene": "storm",
+  "stem": "storm"
+}

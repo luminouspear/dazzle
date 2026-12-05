@@ -1,0 +1,68 @@
+{
+  "name": "Vortex Storm (Classic)",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.0,
+    "hue": 0.75,
+    "speed": 1.0
+  },
+  "parts": [
+    {
+      "band": 0,
+      "hue": 0.0,
+      "params": {
+        "gain": 5.0,
+        "radius": 8.0
+      },
+      "type": "core"
+    },
+    {
+      "band": 1,
+      "hue": 0.4,
+      "params": {
+        "count": 14.0,
+        "gain": 5.0,
+        "sharpness": 4.0
+      },
+      "type": "streaks"
+    },
+    {
+      "band": 2,
+      "hue": 0.6,
+      "params": {
+        "arms": 3.0,
+        "gain": 5.0,
+        "tightness": 5.0
+      },
+      "type": "spiral"
+    },
+    {
+      "band": 3,
+      "hue": 0.8,
+      "params": {
+        "dist": 0.55,
+        "gain": 5.0,
+        "thickness": 0.08
+      },
+      "type": "shell"
+    },
+    {
+      "band": 4,
+      "hue": 0.0,
+      "params": {
+        "density": 0.98,
+        "gain": 5.0
+      },
+      "type": "sparks"
+    }
+  ],
+  "scene": "vortexstorm",
+  "stem": "vortex_storm",
+  "warp": {
+    "hue_rot": 0.0,
+    "kaleido": 0.0,
+    "pull": 0.004,
+    "spin": 0.0,
+    "zoom": 0.97
+  }
+}

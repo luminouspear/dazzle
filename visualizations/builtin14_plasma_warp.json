@@ -1,0 +1,11 @@
+{
+  "name": "Plasma Warp",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.0,
+    "hue": 0.35,
+    "speed": 1.0
+  },
+  "scene": "plasmawarp",
+  "stem": "plasma_warp"
+}

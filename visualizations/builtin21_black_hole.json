@@ -1,0 +1,11 @@
+{
+  "name": "Black Hole",
+  "params": {
+    "complexity": 0.5,
+    "glow": 1.0,
+    "hue": 0.62,
+    "speed": 0.8
+  },
+  "scene": "blackhole",
+  "stem": "black_hole"
+}

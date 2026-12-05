@@ -21,7 +21,7 @@ import random
 
 from pyglet.window import key as K
 
-from dazzle.scenes.base import Scene, COMMON_GLSL
+from ..base import Scene, COMMON_GLSL
 
 TRACE_MODES = False         # temporary: prints mode/action changes
 

@@ -15,7 +15,10 @@ import json
 import re
 
 APP_NAME = "dazzle"
-APP_VERSION = "1.0.0"
+try:
+    from ._version import APP_VERSION   # stamped from git tag at build time
+except ImportError:
+    APP_VERSION = "1.0.0-alpha"         # dev default: untagged source checkouts
 
 # FROZEN PATH POLICY: in a PyInstaller build __file__ points inside the
 ROOT_DIR = (os.path.dirname(os.path.abspath(sys.executable))
@@ -189,6 +192,18 @@ BUILTINS = [
      "params": {"speed": 1.0, "hue": 0.70, "complexity": 0.5, "glow": 1.1}},
     {"name": "Digital Fire", "scene": "digitalfire",
      "params": {"speed": 1.0, "hue": 0.07, "complexity": 0.5, "glow": 1.2}},
+    # ---- mode_scenes (newer-generation scenes, dazzle/scenes/mode_scenes) ----
+    # Appended (never inserted) so existing builtinNN filenames stay
+    # stable — see builtin_filename().
+    {"name": "Etch 2", "scene": "etch2",
+     "stem": "etch2",
+     "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Glassworks", "scene": "glassworks",
+     "stem": "glassworks",
+     "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Solitaire 2", "scene": "solitaire2",
+     "stem": "solitaire2",
+     "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
 ]
 
 

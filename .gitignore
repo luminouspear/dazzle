@@ -12,6 +12,15 @@ dist/
 *.ipynb
 build_*
 
+# Generated at CI build time by .github/workflows/build-windows.yml
+# (version stamped from the git tag). Never commit; see
+# dazzle/_version.py.example for the expected shape.
+dazzle/_version.py
+
+# End-user plugin authoring guide - distributed with release zips /
+# the docs site rather than the source tree.
+user_scenes.md
+
 # --- Virtual environments ---
 .venv/
 venv/

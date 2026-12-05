@@ -28,7 +28,7 @@ import numpy as np
 import pyglet
 from pyglet.window import key as K
 
-from dazzle.scenes.base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ---------------- tuning dials ----------------
 N_CARDS = 96

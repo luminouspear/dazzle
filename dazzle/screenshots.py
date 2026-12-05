@@ -20,15 +20,20 @@ import datetime
 
 import numpy as np
 
+# Freeze-aware root: in a PyInstaller build ROOT_DIR is the exe's
+# folder (beside settings.json), matching the FROZEN PATH POLICY in
+# constants.py. Deriving from __file__ instead would put exports in
+# _internal/ inside the bundle, which is wiped on upgrade.
+from .constants import ROOT_DIR
+
 DIR_NAME = "screenshots"
 PREFIX = "dazzle_screenshot_"
 
 def _shots_dir():
     """<project root>/screenshots, created on demand. The project root
-    is the parent of this package directory (where settings.json lives)."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(here)
-    path = os.path.join(root, DIR_NAME)
+    is ROOT_DIR from constants.py (exe folder when frozen, repo root in
+    development) — the same place settings.json lives."""
+    path = os.path.join(ROOT_DIR, DIR_NAME)
     os.makedirs(path, exist_ok=True)
     return path
 

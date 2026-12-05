@@ -18,14 +18,19 @@ import os
 import re
 import datetime
 
+# Freeze-aware root: in a PyInstaller build ROOT_DIR is the exe's
+# folder (beside settings.json), matching the FROZEN PATH POLICY in
+# constants.py. Deriving from __file__ instead would put exports in
+# _internal/ inside the bundle, which is wiped on upgrade.
+from .constants import ROOT_DIR
+
 HEADER_KEY = "dazzle_config_export"
 HEADER_VERSION = 1
 
-# Project root: exported_settings is created beside it (same parent
-# area as the screenshots folder). Change _ROOT here if your
-# screenshots folder lives under a different parent.
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXPORT_DIR = os.path.join(_ROOT, "exported_settings")
+# Exports are created beside the project root (same parent area as
+# the screenshots folder). Change this by editing ROOT_DIR in
+# constants.py — the derivation is centralized there.
+EXPORT_DIR = os.path.join(ROOT_DIR, "exported_settings")
 
 _NAME_RE = re.compile(r"dazzle_config_.+_export_(\d{5})\.json$")
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")

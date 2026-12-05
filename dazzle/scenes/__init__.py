@@ -36,6 +36,20 @@ if getattr(_sys, "frozen", False):
         os.path.dirname(os.path.abspath(_sys.executable)),
         "user_plugins")
 
+# WRITABLE PLUGIN DIR (macOS .app bundles): the bundle is codesigned
+# as a sealed unit — writing into it breaks the seal (Gatekeeper
+# "damaged"/re-prompts), and App Management TCC often blocks the write
+# outright. Bundled example plugins ship inside the app; user-added
+# plugins go in the platform-standard per-user location. macOS only:
+# Windows plugins sit beside the exe (freely writable, per-user
+# install dir), Linux AppImages extract before editing.
+_USER_APP_SUPPORT_DIR = None
+if _sys.platform == "darwin":
+    _base = os.environ.get("HOME") or os.path.expanduser("~")
+    _USER_APP_SUPPORT_DIR = os.path.join(
+        _base, "Library", "Application Support", "dazzle",
+        "user_plugins")
+
 SCENE_REGISTRY = {}
 _PROBLEMS = []      # (scene_id, [problems]) collected during the scan
 
@@ -59,6 +73,11 @@ def _scan_module(mod, source_name):
 
 
 # ---- builtin scan (package modules) ----
+# mode_scenes/ is a SUBPACKAGE of newer-generation scenes built on the
+# terse helper style (see base.standard_opts); iter_modules skips
+# subpackages, so its modules are scanned separately below. New
+# scenes should go in mode_scenes/ — older top-level modules migrate
+# there one at a time as they are converted to the helper style.
 for _mod_info in pkgutil.iter_modules(__path__):
     if _mod_info.name in ("base", "legacy", "__init__"):
         continue
@@ -69,6 +88,22 @@ for _mod_info in pkgutil.iter_modules(__path__):
               % (_mod_info.name, _e), flush=True)
         continue
     _scan_module(_mod, _mod_info.name)
+
+# ---- mode_scenes subpackage scan (new-generation builtins) ----
+_MODE_PKG = "mode_scenes"
+_mode_path = os.path.join(os.path.dirname(__file__), _MODE_PKG)
+if os.path.isdir(_mode_path):
+    for _mod_info in pkgutil.iter_modules([_mode_path]):
+        if _mod_info.name in ("__init__",):
+            continue
+        try:
+            _mod = importlib.import_module(
+                "." + _MODE_PKG + "." + _mod_info.name, __name__)
+        except Exception as _e:
+            print("!! mode_scenes module '%s' failed to import: %r"
+                  % (_mod_info.name, _e), flush=True)
+            continue
+        _scan_module(_mod, _MODE_PKG + "/" + _mod_info.name)
 
 # scenes awaiting the per-program port (numeric-id legacy JSONs route
 # through shaders.py via app.py's legacy fallback)
@@ -112,6 +147,44 @@ if os.path.isdir(USER_PLUGINS_DIR):
         _before = set(SCENE_REGISTRY)
         _scan_module(_mod, "user_plugins/" + _fn)
         _USER_SCENES += [s for s in SCENE_REGISTRY if s not in _before]
+
+# ---- writable plugin scan (macOS: ~/Library/Application Support/) ----
+# Scanned AFTER the bundled user_plugins/ dir; same rules, same
+# registration. Created lazily — a missing dir just skips the scan.
+if _USER_APP_SUPPORT_DIR:
+    if not os.path.isdir(_USER_APP_SUPPORT_DIR):
+        try:
+            os.makedirs(_USER_APP_SUPPORT_DIR, exist_ok=True)
+        except OSError:
+            _USER_APP_SUPPORT_DIR = None
+    if _USER_APP_SUPPORT_DIR:
+        for _fn in sorted(os.listdir(_USER_APP_SUPPORT_DIR)):
+            if not _fn.endswith(".py") or _fn.startswith("_"):
+                continue
+            _path = os.path.join(_USER_APP_SUPPORT_DIR, _fn)
+            _spec = importlib.util.spec_from_file_location(
+                "user_plugin_" + _fn[:-3], _path)
+            try:
+                _mod = importlib.util.module_from_spec(_spec)
+                _spec.loader.exec_module(_mod)
+            except ImportError as _e:
+                if "relative import" in str(_e):
+                    print("!! user plugin '%s': relative imports are not "
+                          "supported. Change the import to "
+                          "'from dazzle.scenes.base import ...' "
+                          "(absolute)." % _fn, flush=True)
+                else:
+                    print("!! user plugin '%s' failed to import: %r"
+                          % (_fn, _e), flush=True)
+                continue
+            except Exception as _e:
+                print("!! user plugin '%s' failed to import: %r"
+                      % (_fn, _e), flush=True)
+                continue
+            _before = set(SCENE_REGISTRY)
+            _scan_module(_mod, "Application Support/user_plugins/" + _fn)
+            _USER_SCENES += [s for s in SCENE_REGISTRY
+                             if s not in _before]
 
 # auto-create a visualization JSON for each user scene that lacks one,
 # so it shows up in the list after the builtins

@@ -24,7 +24,7 @@
 #   Y LINES  — 5 / 10 / 20 / 40 / 60 pens
 #
 # User plugins must import absolutely:
-from dazzle.scenes.base import Scene
+from ..base import Scene
 
 import math
 import random

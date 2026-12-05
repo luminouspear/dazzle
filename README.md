@@ -37,9 +37,25 @@ All platforms render identically; only the audio-capture backend differs per OS.
 
 ## Download
 
-macOS and Linux users: use the install script below (both platforms run dazzle from source). On macOS it compiles the audio helper on your machine, which is also why we don't ship a macOS binary; on Linux nothing extra is compiled — capture uses PulseAudio/PipeWire directly.
+Prebuilt releases are on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases) — no Python needed:
+
+- **Windows** — two options: `dazzle-setup.exe` (installs to your user folder, adds Start Menu/desktop shortcuts; per-user, no admin) or the `.zip` (portable, unzip and run `dazzle.exe`).
+- **macOS** — `dazzle-vX.Y.Z-macos.zip`: unzip and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.
+- **Linux** — `dazzle-vX.Y.Z-x86_64.AppImage`: `chmod +x` it and run. No install, works on any recent distro.
+
+The AppImage, Windows zip/installer, and macOS zip all bundle Python — nothing to install beforehand.
+
+Prefer to run from source? The per-platform instructions below set up a Python environment on your machine (on macOS this also compiles the audio helper locally — the release binary ships it precompiled; on Linux nothing extra is compiled — capture uses PulseAudio/PipeWire directly).
 
 ## Installation
+
+### Windows (release)
+
+Download and run `dazzle-setup.exe` from the Releases page — it installs per-user to `%LOCALAPPDATA%\Programs\dazzle` (no admin prompt) and creates Start Menu and optional desktop shortcuts. Uninstall any time via Windows Settings → Apps.
+
+The installer's uninstall does **not** keep your saved visualizations or settings: they live next to the app (`settings.json`, `visualizations/`, `screenshots/`, `exported_settings/`). Copy them out first if you plan to reinstall. Upgrades keep everything — only a full uninstall removes them.
+
+Portable alternative: grab the `.zip` from Releases, unzip anywhere, run `dazzle.exe`. Delete the folder to remove it. Same file layout — your settings/visualizations/screenshots live beside the exe.
 
 ### Windows (from source)
 
@@ -64,6 +80,23 @@ py -3.14 -m venv .venv
 .venv\Scripts\python main.py
 ```
 
+### macOS (release)
+
+Grab `dazzle-vX.Y.Z-macos.zip` from the Releases page — no Python, no command-line tools, no install script needed.
+
+1. Unzip it.
+2. Drag `dazzle.app` to `/Applications` (or anywhere you like).
+3. **First launch — allow the app:** because dazzle isn't notarized (no paid Apple developer account), macOS will block it the first time. Double-click, get told it "cannot be verified", then open **System Settings → Privacy & Security** and click **Open Anyway** next to dazzle, then **Open** in the follow-up dialog. This is a one-time approval per app version. (Terminal alternative: `xattr -cr /Applications/dazzle.app` before first launch.)
+4. **First launch — screen recording permission:** macOS will also ask for Screen Recording; approve under _System Settings → Privacy & Security → Screen Recording_, then restart dazzle. Details in the from-source section below.
+
+**Plugins on macOS:** the example plugins are bundled inside the app, but the `.app` bundle itself is read-only (adding files inside it breaks macOS's code signature). To add your own plugins on macOS, put `.py` files in:
+
+```
+~/Library/Application Support/dazzle/user_plugins/
+```
+
+That folder is created automatically on first launch; anything in it is loaded after the bundled examples, with the same rules (absolute imports, see the Plugins section).
+
 ### macOS
 
 Requires Xcode command-line tools (free from Apple — no paid developer account needed; the installer offers them automatically if missing) and Python 3.10+. If the helper build fails for any reason (e.g. no Swift toolchain), dazzle still runs and falls back to microphone input (startup prints a clear `SYSTEM AUDIO: OFF` banner when this happens).
@@ -87,7 +120,23 @@ chmod +x run.sh
 
 Because the app isn't notarized (no paid Apple developer account), macOS may show an _"Apple could not verify…"_ dialog on first open of the audio helper. Right-click → **Open** once (or run `xattr -cr` on the helper) to allow it. This prompt happens at most once per compiled helper.
 
-### Linux
+### Linux (release)
+
+Grab `dazzle-vX.Y.Z-x86_64.AppImage` from the Releases page — no Python, nothing to install:
+
+```bash
+chmod +x dazzle-vX.Y.Z-x86_64.AppImage
+./dazzle-vX.Y.Z-x86_64.AppImage
+```
+
+Runs on any distro with glibc from ~2021 onward (Debian 11+, Ubuntu 20.04+, Fedora 34+, Arch, etc.). Audio capture uses your desktop's PulseAudio/PipeWire monitor, as described in Requirements.
+
+Notes:
+- Some file managers can run it by double-click right away; if yours refuses, the `chmod +x` above is the fix.
+- No menu entry is created — the AppImage is standalone. If you'd like one, AppImageLauncher (widely packaged) integrates AppImages into the app menu automatically.
+- Uninstall = delete the file.
+
+### Linux (from source)
 
 Requires Python 3.10+; audio capture uses `pw-record` (PipeWire) or `parec` (PulseAudio), present on virtually every desktop distro:
 
@@ -118,6 +167,7 @@ dazzle supports drop-in scene plugins — single `.py` files that add new visual
 
 - **From source**: put them in `user_plugins/` in the repository root.
 - **Windows release**: put them in `user_plugins/` next to `dazzle.exe` (the folder is included in the zip with a few example plugins).
+- **macOS release (.app)**: the bundled examples are inside the app, but the bundle is read-only — put your own `.py` files in `~/Library/Application Support/dazzle/user_plugins/` (created automatically on first launch).
 - **AppImage / Linux packages**: the bundled examples are included; user-added plugins go next to `AppRun` (extract the AppImage first) or in `/opt/dazzle/user_plugins/` for the Arch package.
 
 Each plugin registers every `Scene` subclass it defines, and a visualization entry is auto-created for it, appearing in the list after the built-ins. Plugins must use absolute imports (`from dazzle.scenes.base import ...`) — relative imports aren't supported. Broken plugins are reported on the console at startup and skipped; they can't stop dazzle from running.

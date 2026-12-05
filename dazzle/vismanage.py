@@ -112,6 +112,15 @@ def write_current(app, force=False):
             app.lib.touch(app.vis_index)
     except OSError as e:
         print("Write failed: %s" % e)
+    # Editing sessions (dragging QWERTY/Y sliders etc.) hot-reload the
+    # shader every write — each reload abandons GPU resources (old
+    # programs, vertex lists, labels rebuilt via touch()) that pyglet
+    # leaves to GC finalizers. A finalizer firing mid-repaint inside a
+    # wedged driver froze the app (watchdog stack: __del__ ->
+    # delete_buffer). Once per throttle window, settle all pending
+    # teardowns here, at a quiescent point outside any construction.
+    import gc as _gc
+    _gc.collect()
 
 
 def start_save_as(app):

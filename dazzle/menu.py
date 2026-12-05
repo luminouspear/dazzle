@@ -44,6 +44,12 @@ DEFAULT_WALL_BASE = 14
 DEFAULT_BG_COLOR = (24, 24, 28)
 DEFAULT_WALL_COLOR = (150, 142, 190)
 DEFAULT_OPACITY = 84.0
+
+# Label-pool memory limits: the soft cap triggers gradual eviction of
+# the oldest entries (spread over frames); the hard valve flushes all
+# 2048 at once and should be hit rarely, if ever.
+LABEL_CACHE_SOFT_CAP = 1536
+LABEL_CACHE_EVICT_N = 256
 DEFAULT_FONT_SIZE = 18
 FONT_MIN = 8
 FONT_MAX = 64
@@ -466,6 +472,12 @@ class Menu:
                 pass
         self._menu_tex = None
         self._menu_fbo = None
+        # Settle the released FBO/texture's GL teardown immediately:
+        # release() only drops references, and a finalizer firing
+        # later — possibly mid-repaint — repeats the crash pattern
+        # seen with label buffers (freeze during rapid resizing).
+        import gc as _gc
+        _gc.collect()
         
     def set_font_size(self, size):
         self._font_size = max(FONT_MIN, min(FONT_MAX, int(size)))
@@ -600,9 +612,32 @@ class Menu:
                 # GL teardown at this deterministic point; remaining
                 # __del__ calls become no-ops on already-deleted lists.
                 self._flush_label_cache()
+            elif len(self._label_cache) > LABEL_CACHE_SOFT_CAP:
+                # Soft cap: spread teardown cost over frames instead of
+                # hitting the hard valve (one large hitch). Evicts the
+                # OLDEST entries by insertion order — an approximation
+                # of LRU that avoids tracking access order per frame.
+                self._evict_labels(LABEL_CACHE_EVICT_N)
             self._label_cache[key] = lab
         lab.position = (x, y, 0)
         return lab
+
+    def _evict_labels(self, n):
+        """Delete + drop the n oldest pooled labels (insertion order).
+        Explicit delete() performs the GL teardown now; the later
+        __del__ on each object is a no-op."""
+        dead = []
+        for k in self._label_cache:
+            dead.append(k)
+            if len(dead) >= n:
+                break
+        for k in dead:
+            lab = self._label_cache.pop(k, None)
+            if lab is not None:
+                try:
+                    lab.delete()
+                except Exception:
+                    pass
 
     def _flush_label_cache(self):
         """Delete every pooled label's GL resources NOW, at a chosen

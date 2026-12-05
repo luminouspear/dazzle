@@ -285,14 +285,19 @@ jobs:
           exec "$HERE/usr/bin/python3" "$HERE/usr/share/dazzle/main.py" "$@"
           EOF
           chmod +x AppDir/AppRun
-          mkdir -p AppDir/usr/bin
-          ln -sf ../../../../../../build-venv/bin/python3 AppDir/usr/bin/python3 || true
+          # NOTE: do NOT pre-create AppDir/usr/bin/python3 here.
+          # linuxdeploy deploys the -e executable itself; a pre-made
+          # symlink (tried earlier) becomes a dangling relative link
+          # and linuxdeploy's copy onto it fails with ENOENT.
           ./tooling/linuxdeploy \
             --appdir AppDir \
             -e build-venv/bin/python3 \
             -d AppDir/usr/share/applications/dazzle.desktop \
             -i AppDir/usr/share/icons/hicolor/512x512/apps/dazzle.png \
             --output appimage
+          # verify the interpreter actually landed
+          test -f AppDir/usr/bin/python3 \
+            || { echo "::error::linuxdeploy did not deploy python3"; exit 1; }
           mv dazzle*.AppImage "dazzle-${{ github.ref_name }}-x86_64.AppImage"
 
       - name: Smoke-test the AppImage (headless check)

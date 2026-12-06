@@ -67,19 +67,12 @@ _legacy_menu/
 tools/
 
 # --- Build / packaging artifacts ---
-*.spec
-# ...except the Windows build spec, which is part of the release
-# pipeline (.github/workflows/build-windows.yml consumes it).
-!dazzle_win.spec
 *.manifest
 build/
 
 # --- Documentation hygiene: keep README + strategy docs, ignore other .md ---
 *.md
 !README.md
-!MACAUDIO.md
-!MACPYTHONAPP.md
-!EXPORTINGAPPSTRATEGY.md
 # user_scenes.md stays ignored (distributed with release zips, not the tree)
 
 # --- Logs / dumps ---
@@ -92,6 +85,5 @@ dazzle/native/bin/
 tools/**/*.sha256
 
 # local-only docs and media
-MACAUDIO.md
-MACPYTHONAPP.md
+*.png
 *.gif

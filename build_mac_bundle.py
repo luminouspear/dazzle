@@ -423,6 +423,34 @@ def build_app():
     exe_bin = os.path.join(MACOS_DIR, "dazzle-bin")
     shutil.copy2(fw_fwbin, exe_bin)
     os.chmod(exe_bin, 0o755)
+    # Make the copied interpreter RELOCATABLE: by default it carries the
+    # ABSOLUTE install name of the original framework libpython
+    # (/Library/Frameworks/... or /opt/homebrew/...), so the app only
+    # runs on machines that have that exact framework installed (CI
+    # artifact failed with: dyld Library not loaded:
+    # /Library/Frameworks/Python.framework/.../Python). Rewrite the
+    # dependency to the BUNDLED framework via @executable_path —
+    # dazzle-bin sits in Contents/MacOS/, the mini-framework's lib in
+    # Contents/Resources/Python.framework/Versions/<ver>/Python.
+    bundled_lib = os.path.join("@executable_path", "..", "Resources",
+                               "Python.framework", "Versions",
+                               platform.python_version_tuple()[0] + "." +
+                               platform.python_version_tuple()[1], "Python")
+    rc_it = run(["install_name_tool", "-change",
+                 os.path.join(fw_root, "Versions",
+                              platform.python_version_tuple()[0] + "." +
+                              platform.python_version_tuple()[1],
+                              "Python"),
+                 bundled_lib, exe_bin]).returncode
+    if rc_it != 0:
+        raise SystemExit("install_name_tool -change failed (rc=%d)" % rc_it)
+    # the rewrite invalidates the (copied) signature; re-sign now so the
+    # final ad-hoc signature seals the RELOCATABLE binary
+    rc_cs = run(["codesign", "--force", "--deep", "--sign", "-", exe_bin]
+                ).returncode
+    if rc_cs != 0:
+        raise SystemExit("codesign dazzle-bin failed (rc=%d)" % rc_cs)
+    print("dazzle-bin libpython dependency -> %s" % bundled_lib)
     # mini-framework inside Resources (lib + stdlib, bin + cats
     # skipped): the copied GUI binary resolves libpython via
     # @loader_path/../Python and the stdlib via PYTHONHOME.

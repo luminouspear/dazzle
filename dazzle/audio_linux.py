@@ -89,14 +89,17 @@ def is_linux():
 
 
 def _pick_tool():
-    """Return (tool_name) for the first available system capture
-    utility. Preference order: pw-record (PipeWire native) is the
-    modern default on current distros; parec works under the
-    PulseAudio compat layer on both old and new stacks."""
-    for tool in ("pw-record", "parec"):
-        if shutil.which(tool):
-            return tool
-    return None
+    """Return the list of available system capture utilities in
+    preference order. Preference order: pw-record (PipeWire native) is
+    the modern default on current distros; parec works under the
+    PulseAudio compat layer on both old and new stacks. The list form
+    lets capture_frames rotate through ALL available tools on
+    consecutive fast deaths, so one broken client (e.g. pw-record
+    unable to attach on some PipeWire builds) never permanently
+    disables capture while a sibling tool works."""
+    tools = [tool for tool in ("pw-record", "parec")
+             if shutil.which(tool)]
+    return tools
 
 
 def _pw_dump_nodes():
@@ -213,14 +216,16 @@ def capture_frames(device_substr):
     fast-death circuit breaker tripping) — audio.py treats that like
     device invalidation and retries with its normal backoff.
     """
-    tool = _pick_tool()
-    if tool is None:
+    tool_list = _pick_tool()
+    if not tool_list:
         raise RuntimeError(
             "no Linux loopback tool found: install pipewire-utils "
             "(pw-record) or pulseaudio-utils (parec)")
 
     fast_deaths = 0
+    tool_idx = 0
     while True:
+        tool = tool_list[tool_idx % len(tool_list)]
         proc = None
         drain = None
         started = time.monotonic()
@@ -246,12 +251,22 @@ def capture_frames(device_substr):
                       % (elapsed, fast_deaths, _FAST_DEATH_RUN,
                          _stderr_note(drain)), flush=True)
                 if fast_deaths >= _FAST_DEATH_RUN:
+                    if len(tool_list) > 1:
+                        # Rotate to the next capture tool: a working
+                        # sibling (parec under pipewire-pulse) must
+                        # never be blocked by a broken pw-record.
+                        fast_deaths = 0
+                        tool_idx += 1
+                        print("AUDIO-LINUX: rotating to next capture "
+                              "tool after %d fast deaths of %s"
+                              % (_FAST_DEATH_RUN, tool), flush=True)
+                        continue
                     raise RuntimeError(
                         "Linux capture tool %s dies immediately, "
                         "%d attempts in a row — audio stack appears "
                         "broken (last stderr: %s). Run dazzle's "
                         "diag-linux-audio tool for a full diagnosis."
-                        % (tool, fast_deaths,
+                        % (tool, _FAST_DEATH_RUN,
                            drain.tail() or ["(none)"]))
             else:
                 fast_deaths = 0

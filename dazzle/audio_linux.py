@@ -246,10 +246,16 @@ def capture_frames(device_substr):
             elapsed = time.monotonic() - started
             if elapsed < _FAST_DEATH_LIMIT:
                 fast_deaths += 1
-                print("AUDIO-LINUX: stream ended after %.1fs "
-                      "(fast death %d/%d)%s"
-                      % (elapsed, fast_deaths, _FAST_DEATH_RUN,
-                         _stderr_note(drain)), flush=True)
+                # CHATTER POLICY: repeated fast deaths print only a
+                # single line (attempt 1, with stderr). Intermediates
+                # stay silent — retrying produces identical lines that
+                # drown the console when a stack is broken. Rotation
+                # and the breaker trip still announce themselves.
+                if fast_deaths == 1:
+                    print("AUDIO-LINUX: stream ended after %.1fs "
+                          "(fast death %d/%d)%s"
+                          % (elapsed, fast_deaths, _FAST_DEATH_RUN,
+                             _stderr_note(drain)), flush=True)
                 if fast_deaths >= _FAST_DEATH_RUN:
                     if len(tool_list) > 1:
                         # Rotate to the next capture tool: a working

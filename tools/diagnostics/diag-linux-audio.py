@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
-# tools/diagnostics/diag-linux-audio.py  (v3)
+# tools/diagnostics/diag-linux-audio.py  (v5 — TARGET LADDER)
 #
-# Standalone Linux audio-capture diagnostic for dazzle.
+# Tests the exact ladder dazzle would use, in order, and reports which
+# rung carries signal:
 #
-# v3 CHANGES (after CachyOS runs 1 and 2):
-#   - CLOSED-LOOP TEST SIGNAL: each probe now records WHILE dazzle's
-#     own diagnostic plays a synthesized 440 Hz tone through the
-#     default sink. A probe that captures the tone is PROVEN working
-#     end-to-end — independent of whether the user had music playing.
-#     Prior runs were ambiguous: parec attached (rc 0) but delivered
-#     0 bytes, which is either a broken monitor OR a silent sink.
-#   - PROBE H: pw-cat --record --raw (native PipeWire CLI alternative
-#     to pw-record, different client code path on 1.6.x).
-#   - PROBE I: pw-record --list-targets (shows what pw-record can even
-#     resolve on this build).
-#   - Per-probe timeline: reports bytes in the FIRST and SECOND half
-#     separately, so a late-starting stream isn't missed.
+#   RUNG 1  pw-record --target <default sink's NUMERIC node id>
+#           (works when ids are fresh; the proven-good form locally)
+#   RUNG 2  pw-record --target <default sink>.monitor  (name form)
+#   RUNG 3  pw-record --target <EVERY OTHER sink's numeric id>
+#           (hardware sinks BEFORE virtual ones — under Sunshine the
+#            audio may still be flowing through the real device)
+#   RUNG 4  parec -d <default sink>.monitor
+#   RUNG 5  parec -d <EVERY OTHER monitor source name>
+#           (again hardware before virtual)
+#   RUNG 6  parec -d <default source>  (mic; capture-path sanity)
 #
-# RUN ON THE LINUX BOX. No music needed — the script supplies its own.
-#   python3 diag-linux-audio.py            # full run, ~60 s
-#   python3 diag-linux-audio.py --fast     # skip service checks
+# Each rung records while the diagnostic plays its own 440 Hz tone, so
+# "nothing was playing" is ruled out. A rung is a WIN when it hears the
+# tone — then dazzle should walk the same ladder. Note: the tone plays
+# to the DEFAULT sink, so rungs 3/5 only win if audio ALSO reaches the
+# other sinks (duplicate/eCHO routing). If NO rung wins while the tone
+# audibly plays, nothing in the graph carries capturable audio and the
+# fix is routing, not code.
 #
-# Exit code 0 = at least one probe heard the test tone.
+# Usage:  python3 diag-linux-audio.py [--fast] [--no-tone]
 
 import argparse
 import json
@@ -32,16 +34,11 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
-# ---------------------------------------------------------------------------
-# helpers
-# ---------------------------------------------------------------------------
-
-READ_SECONDS = 4.0        # how long each closed-loop probe runs
+READ_SECONDS = 3.0
 TONE_SECONDS = READ_SECONDS + 1.0
-RMS_SILENCE = 0.001       # below this the capture is effectively silent
+RMS_SILENCE = 0.001
 TONE_FREQ = 440.0
 
 
@@ -49,7 +46,7 @@ def which(name):
     return shutil.which(name)
 
 
-def run(cmd, timeout=5.0):
+def run(cmd, timeout=6.0):
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=timeout)
@@ -68,8 +65,8 @@ def section(title):
     print("=" * 72)
 
 
+# ------------------------------------------------------------------ tone
 def make_tone_wav(path, seconds=TONE_SECONDS, rate=48000):
-    """Write a 440 Hz sine WAV (s16le stereo) to `path`."""
     n = int(seconds * rate)
     frames = bytearray()
     for i in range(n):
@@ -89,42 +86,96 @@ def make_tone_wav(path, seconds=TONE_SECONDS, rate=48000):
 
 
 def play_tone(wav_path):
-    """Play the tone WAV to the DEFAULT sink, in a background thread.
-    Uses pw-play (native) then paplay (pulse) whichever exists.
-    Returns the player process handle (or None)."""
     for player in ("pw-play", "paplay"):
         if not which(player):
             continue
         try:
             proc = subprocess.Popen(
-                [player, wav_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            print("  [tone] playing via %s (pid %d) for %.1fs"
-                  % (player, proc.pid, TONE_SECONDS))
+                [player, wav_path], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            print("  [tone] %s (pid %d)" % (player, proc.pid))
             return proc
         except Exception:
             continue
-    print("  [tone] ERROR: no player available (install pipewire-audio)")
+    print("  [tone] ERROR: no player available")
     return None
 
 
 def stop_player(proc):
-    if proc is None:
-        return
-    try:
-        proc.terminate()
-        proc.wait(timeout=2.0)
-    except Exception:
-        pass
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
 
 
+# ----------------------------------------------------------------- graph
+def pw_graph():
+    """Return (nodes, default_sink_name) from pw-dump.
+    nodes: [{id, name, media_class, desc}]."""
+    rc, out, err = run(["pw-dump"], 8.0)
+    nodes = []
+    default_sink = ""
+    if rc == 0 and out.strip():
+        try:
+            objs = json.loads(out)
+            for obj in objs:
+                if obj.get("type") == "PipeWire:Interface:Metadata":
+                    for entry in obj.get("metadata") or []:
+                        if "default.audio.sink" in \
+                                (entry.get("key") or ""):
+                            val = entry.get("value")
+                            if isinstance(val, dict):
+                                default_sink = val.get("name") or ""
+                            elif isinstance(val, str):
+                                default_sink = val
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                props = (obj.get("info") or {}).get("props") or {}
+                media = props.get("media.class") or ""
+                if not media.startswith("Audio/"):
+                    continue
+                nodes.append({
+                    "id": obj.get("id"),
+                    "name": props.get("node.name") or "",
+                    "media_class": media,
+                    "desc": props.get("node.description") or "",
+                })
+        except Exception as exc:
+            print("  pw-dump parse failed: %r" % exc)
+    if not default_sink:
+        rc, out, _ = run(["pactl", "get-default-sink"])
+        if rc == 0:
+            default_sink = out.strip()
+    return nodes, default_sink
+
+
+def pa_monitor_sources():
+    """All monitor SOURCE names from pactl, order preserved."""
+    rc, out, _ = run(["pactl", "list", "short", "sources"])
+    names = []
+    for line in (out or "").splitlines():
+        cols = line.split("\t")
+        if len(cols) >= 2 and cols[1].endswith(".monitor"):
+            names.append(cols[1])
+    return names
+
+
+def sort_hardware_first(names):
+    """Virtual sinks (sunshine/null/loopback/virtual) go last."""
+    VIRTUAL = ("sunshine", "null", "virtual", "loopback", "combined")
+    def key(n):
+        low = n.lower()
+        return (1 if any(v in low for v in VIRTUAL) else 0, n)
+    return sorted(names, key=key)
+
+
+# ---------------------------------------------------------------- probes
 def record_probe(argv, seconds=READ_SECONDS):
-    """Record a raw-PCM capture child for `seconds`. Returns dict with
-    status/bytes/rms plus first-half vs second-half byte counts:
-      ok / silent / exited / never_started"""
+    """Pipe probe with handshake-debris filtering (first 0.2 s)."""
     result = {"status": "never_started", "bytes": 0, "rms": 0.0,
-              "peak": 0, "rc": None, "stderr_tail": "", "elapsed": 0.0,
-              "half1": 0, "half2": 0}
+              "peak": 0, "rc": None, "stderr_tail": "", "elapsed": 0.0}
     try:
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0)
@@ -139,7 +190,7 @@ def record_probe(argv, seconds=READ_SECONDS):
     err_chunks = []
     deadline = time.monotonic() + seconds
     t0 = time.monotonic()
-    midpoint = t0 + seconds / 2.0
+    grace_end = t0 + 0.2
 
     def drain_err():
         try:
@@ -166,12 +217,10 @@ def record_probe(argv, seconds=READ_SECONDS):
         except Exception:
             chunk = None
         if chunk:
+            if time.monotonic() < grace_end:
+                continue
             total += len(chunk)
-            if time.monotonic() < midpoint:
-                result["half1"] += len(chunk)
-            else:
-                result["half2"] += len(chunk)
-            n = len(chunk) // 2          # int16 LE pairs (stereo assumed)
+            n = len(chunk) // 2
             if n:
                 ints = struct.unpack("<%dh" % n, chunk[:n * 2])
                 sum_sq += sum(v * v for v in ints)
@@ -190,8 +239,7 @@ def record_probe(argv, seconds=READ_SECONDS):
     result["peak"] = peak
     if samples:
         result["rms"] = (sum_sq / samples) ** 0.5 / 32768.0
-    result["stderr_tail"] = "".join(err_chunks)[-800:]
-
+    result["stderr_tail"] = "".join(err_chunks)[-500:]
     try:
         proc.terminate()
         try:
@@ -202,7 +250,6 @@ def record_probe(argv, seconds=READ_SECONDS):
     except Exception:
         pass
     result["rc"] = proc.poll()
-
     if total > 1024 and result["rms"] > RMS_SILENCE:
         result["status"] = "ok"
     elif total > 1024:
@@ -215,245 +262,137 @@ def record_probe(argv, seconds=READ_SECONDS):
 def report(tag, r):
     print("\n--- %s" % tag)
     print("    status   : %s" % r["status"])
-    print("    bytes    : %d in %.1fs  (first half %d / second half %d)"
-          % (r["bytes"], r["elapsed"], r["half1"], r["half2"]))
+    print("    bytes    : %d in %.1fs" % (r["bytes"], r["elapsed"]))
     print("    rms      : %.5f   peak: %d" % (r["rms"], r["peak"]))
-    print("    exit code: %s" % r["rc"])
-    tail = r["stderr_tail"].strip()
+    tail = r.get("stderr_tail", "").strip()
     if tail:
-        for line in tail.splitlines()[-6:]:
+        for line in tail.splitlines()[-4:]:
             print("    stderr> %s" % line)
 
 
-# ---------------------------------------------------------------------------
-# pw-dump node enumeration
-# ---------------------------------------------------------------------------
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fast", action="store_true")
+    ap.add_argument("--no-tone", action="store_true",
+                    help="do not play the test tone (external audio)")
+    args = ap.parse_args()
 
-def pw_nodes():
-    rc, out, err = run(["pw-dump"], 8.0)
-    if rc != 0 or not out.strip():
-        print("  pw-dump failed (rc=%d): %s" % (rc, err.strip()[:120]))
-        return [], None
-    try:
-        objs = json.loads(out)
-    except Exception as exc:
-        print("  pw-dump JSON parse failed: %r" % exc)
-        return [], None
-    nodes = []
-    default_sink_name = ""
-    for obj in objs:
-        if obj.get("type") == "PipeWire:Interface:Metadata":
-            for entry in obj.get("metadata") or []:
-                if "default.audio.sink" in (entry.get("key") or ""):
-                    val = entry.get("value")
-                    if isinstance(val, dict):
-                        default_sink_name = val.get("name") or ""
-                    elif isinstance(val, str):
-                        default_sink_name = val
-        if obj.get("type") != "PipeWire:Interface:Node":
-            continue
-        props = (obj.get("info") or {}).get("props") or {}
-        media = props.get("media.class") or ""
-        if not media.startswith(("Audio/", "Stream/Input/Audio")):
-            continue
-        nodes.append({
-            "id": obj.get("id"),
-            "name": props.get("node.name") or "",
-            "media_class": media,
-            "desc": props.get("node.description") or "",
-        })
-    sink_id = None
-    for n in nodes:
-        if n["media_class"] == "Audio/Sink" \
-                and n["name"] == default_sink_name:
-            sink_id = n["id"]
-            break
-    return nodes, sink_id
-
-
-# ---------------------------------------------------------------------------
-# checks
-# ---------------------------------------------------------------------------
-
-def check_tools():
-    section("1. CAPTURE TOOLS ON PATH")
-    found = {}
-    for tool in ("pw-record", "parec", "pactl", "pw-cli", "pw-dump",
-                 "pw-cat", "pw-play", "paplay", "wpctl"):
-        p = which(tool)
-        found[tool] = p
-        print("  %-10s %s" % (tool, p or "MISSING"))
-    return found
-
-
-def check_server():
-    section("2. SOUND SERVER / SESSION SERVICES")
-    rc, out, err = run(["pactl", "info"])
-    if rc == 0:
-        for line in out.splitlines():
-            if line.startswith(("Server Name", "Default Sink",
-                                "Server Version")):
-                print("  %s" % line.strip())
+    print("dazzle linux audio diagnostic (target ladder) — %s"
+          % time.strftime("%Y-%m-%d %H:%M:%S"))
+    if args.fast:
+        section("SERVICES SKIPPED (--fast)")
     else:
-        print("  pactl failed: %s %s" % (err.strip(), out.strip()))
-    for svc in ("pipewire", "pipewire-pulse", "wireplumber"):
-        rc, out, err = run(["systemctl", "--user", "is-active", svc], 3.0)
-        state = out.strip() or err.strip()
-        flag = "" if state == "active" else "   <-- NOT ACTIVE"
-        print("  %-14s %s%s" % (svc, state, flag))
+        section("SERVICES")
+        for svc in ("pipewire", "pipewire-pulse", "wireplumber"):
+            rc, out, _ = run(["systemctl", "--user", "is-active", svc],
+                             3.0)
+            print("  %-14s %s" % (svc, out.strip()))
 
-
-def check_devices(found):
-    section("3. SINKS / SOURCES / NODES")
-    rc, out, err = run(["pactl", "get-default-sink"])
-    default_sink = out.strip() if rc == 0 and out.strip() else ""
-    print("  default sink (pactl): %s" % (default_sink or "(none)"))
-
-    nodes, sink_id = pw_nodes()
-    print("\n  PipeWire nodes with NUMERIC ids (pw-dump):")
-    print("  %-8s %-24s %-22s %s" % ("ID", "MEDIA.CLASS", "NODE.NAME",
-                                    "DESCRIPTION"))
+    section("GRAPH")
+    nodes, default_sink = pw_graph()
+    print("  default sink: %s" % (default_sink or "(unknown)"))
     for n in nodes:
-        print("  %-8s %-24s %-22s %s"
-              % (n["id"], n["media_class"], n["name"], n["desc"]))
-    print("\n  => default sink node id: %s" % (sink_id or "NOT FOUND"))
+        marker = " <== default" if n["name"] == default_sink else ""
+        print("  %-6s %-22s %-30s %s%s"
+              % (n["id"], n["media_class"], n["name"], n["desc"],
+                 marker))
 
-    if found.get("pw-record"):
-        rc, out, err = run(["pw-record", "--list-targets"], 5.0)
-        print("\n  pw-record --list-targets (rc=%d):" % rc)
-        for line in (out or "").splitlines()[:20]:
-            print("    %s" % line)
-        if err.strip():
-            print("    stderr> %s" % err.strip().splitlines()[-1])
-    return default_sink, sink_id
-
-
-def check_captures(found, default_sink, sink_id, tone_wav):
-    section("4. CLOSED-LOOP CAPTURE PROBES (diagnostic plays its own tone)")
+    section("TARGET LADDER PROBES")
+    tmp = tempfile.mktemp(suffix=".wav", prefix="dazzle-diag-")
+    make_tone_wav(tmp)
+    if args.no_tone:
+        print("  [tone] disabled (--no-tone) — rely on external audio")
     results = {}
 
     def probe(tag, argv):
-        player = play_tone(tone_wav)
-        time.sleep(0.4)          # let the tone start
+        player = None if args.no_tone else play_tone(tmp)
+        time.sleep(0.4)
         r = record_probe(argv)
         stop_player(player)
         results[tag] = r
         report(tag, r)
         time.sleep(0.3)
 
-    if found.get("pw-record"):
-        tgt = ["--format", "s16", "--channels", "2", "--rate", "48000"]
-        if sink_id is not None:
-            probe("PROBE F: pw-record --target %s (sink node id)"
-                  % sink_id,
-                  ["pw-record"] + tgt + ["--target", str(sink_id), "-"])
+    tgt = ["--format", "s16", "--channels", "2", "--rate", "48000"]
+    has_pw = which("pw-record")
+    has_pa = which("parec")
+    ds_node = next((n for n in nodes
+                    if n["name"] == default_sink
+                    and n["media_class"] == "Audio/Sink"), None)
+
+    if has_pw:
+        # RUNG 1: default sink numeric id
+        if ds_node is not None:
+            probe("RUNG 1: pw-record --target %s (default sink id)"
+                  % ds_node["id"],
+                  ["pw-record"] + tgt + ["--target", str(ds_node["id"]),
+                                         "-"])
+        # RUNG 2: default sink monitor name
         if default_sink:
-            probe("PROBE A: pw-record --target %s.monitor"
+            probe("RUNG 2: pw-record --target %s.monitor"
                   % default_sink,
                   ["pw-record"] + tgt +
                   ["--target", default_sink + ".monitor", "-"])
-        probe("PROBE B: pw-record --target @DEFAULT_MONITOR@",
-              ["pw-record"] + tgt + ["--target", "@DEFAULT_MONITOR@", "-"])
-        probe("PROBE C: pw-record (no target)",
-              ["pw-record"] + tgt + ["-"])
+        # RUNG 3: every OTHER sink id, hardware first
+        others = [n for n in nodes
+                  if n["media_class"] == "Audio/Sink"
+                  and n["id"] != (ds_node or {}).get("id")]
+        for n in sort_hardware_first([n["name"] for n in others]):
+            node = next(x for x in others if x["name"] == n)
+            probe("RUNG 3: pw-record --target %s (other sink %s)"
+                  % (node["id"], node["name"]),
+                  ["pw-record"] + tgt +
+                  ["--target", str(node["id"]), "-"])
 
-    if found.get("pw-cat"):
-        probe("PROBE H: pw-cat --record --raw (default target)",
-              ["pw-cat", "--record", "--raw",
-               "--format", "s16", "--channels", "2",
-               "--rate", "48000", "-"])
-
-    if found.get("parec"):
+    if has_pa:
+        # RUNG 4: default monitor via parec
         if default_sink:
-            probe("PROBE D: parec -d %s.monitor" % default_sink,
+            probe("RUNG 4: parec -d %s.monitor" % default_sink,
                   ["parec", "-d", default_sink + ".monitor",
-                   "--format=s16le", "--rate=48000", "--channels=2", "-"])
-            probe("PROBE G: parec --raw -d %s.monitor" % default_sink,
-                  ["parec", "--raw", "-d", default_sink + ".monitor",
-                   "--format=s16le", "--rate=48000", "--channels=2", "-"])
-        # sanity: capture the analog MIC — proves the parec client works
-        rc, out, err = run(["pactl", "get-default-source"])
+                   "--format=s16le", "--rate=48000", "--channels=2",
+                   "-"])
+        # RUNG 5: every other monitor source, hardware first
+        for src in sort_hardware_first(pa_monitor_sources()):
+            if src == (default_sink or "") + ".monitor":
+                continue
+            probe("RUNG 5: parec -d %s" % src,
+                  ["parec", "-d", src, "--format=s16le",
+                   "--rate=48000", "--channels=2", "-"])
+        # RUNG 6: mic sanity
+        rc, out, _ = run(["pactl", "get-default-source"])
         mic = out.strip() if rc == 0 else ""
         if mic:
-            probe("PROBE I: parec -d %s (MIC — client sanity check)"
-                  % mic,
-                  ["parec", "-d", mic,
-                   "--format=s16le", "--rate=48000", "--channels=2", "-"])
-    return results
+            probe("RUNG 6: parec -d %s (mic sanity)" % mic,
+                  ["parec", "-d", mic, "--format=s16le",
+                   "--rate=48000", "--channels=2", "-"])
 
-
-def verdict(results, found):
-    section("5. VERDICT")
-    ok = [tag for tag, r in results.items() if r["status"] == "ok"]
-    silent = [tag for tag, r in results.items() if r["status"] == "silent"]
-    dead = [tag for tag, r in results.items() if r["status"] == "exited"]
-
+    section("VERDICT")
+    ok = [t for t, r in results.items() if r["status"] == "ok"]
+    silent = [t for t, r in results.items() if r["status"] == "silent"]
     if ok:
-        print("  PROVEN WORKING (heard the diagnostic's own tone):")
-        for tag in ok:
-            print("    + %s (rms %.5f)" % (tag, results[tag]["rms"]))
+        print("  LADDER WINNERS (heard the tone):")
+        for t in ok:
+            print("    + %s (rms %.5f)" % (t, results[t]["rms"]))
+        print("\n  => port these rungs (in this order) into "
+              "audio_linux._resolve_pw_target / _build_capture_argv.")
     else:
-        print("  NO probe heard the test tone.")
+        print("  No rung heard the tone.")
+        if silent:
+            print("\n  Attached-but-silent rungs:")
+            for t in silent:
+                print("    ~ %s" % t)
+        print("  If the tone was audibly playing during the run, then")
+        print("  NOTHING in this graph carries capturable audio while")
+        print("  in this state — the fix is routing (e.g. Sunshine")
+        print("  config), not capture code. If the tone was NOT audibly")
+        print("  playing, re-run with speakers live to confirm.")
 
-    mic_ok = any("MIC" in tag for tag in ok)
-    mon_ok = any("MIC" not in tag for tag in ok)
-    if mic_ok and not mon_ok:
-        print("\n  -> The MIC probe worked but no monitor probe did: the")
-        print("     parec client is fine, so the problem is MONITOR-SPECIFIC.")
-        print("     Most likely: audio routes through the Sunshine virtual")
-        print("     sink whose monitor doesn't forward, OR the tone played")
-        print("     to a different sink than the probed monitor. Check:")
-        print("       pactl get-default-sink     (tone went here)")
-        print("       wpctl status               (who consumes the tone)")
-    elif mon_ok:
-        print("\n  -> Monitor capture works: dazzle should capture using")
-        print("     the equivalent backend config. If the app still shows")
-        print("     zeros, compare its 'AUDIO-LINUX: starting' line with")
-        print("     the working probe above.")
-
-    if silent:
-        print("\n  Silent-but-attached probes (bytes, no signal):")
-        for tag in silent:
-            print("    ~ %s" % tag)
-        print("  -> Attaches but hears nothing even with a known-good")
-        print("     tone playing: wrong node or a routing/monitor bug.")
-
-    if dead and not ok:
-        print("\n  Probes that exited/produced nothing:")
-        for tag in dead:
-            print("    x %s (rc=%s)" % (tag, results[tag]["rc"]))
-
-    print("\n  Exit code: %d (0 means a probe heard the tone)"
-          % (0 if ok else 1))
-    return 0 if ok else 1
-
-
-def main():
-    ap = argparse.ArgumentParser(
-        description="dazzle Linux audio capture diagnostic")
-    ap.add_argument("--fast", action="store_true",
-                    help="skip slow checks (services/device dumps)")
-    args = ap.parse_args()
-
-    print("dazzle linux audio diagnostic — %s" %
-          time.strftime("%Y-%m-%d %H:%M:%S"))
-    found = check_tools()
-    if not args.fast:
-        check_server()
-    default_sink, sink_id = check_devices(found)
-
-    tmp = tempfile.mktemp(suffix=".wav", prefix="dazzle-diag-")
-    make_tone_wav(tmp)
-    print("\n  [tone] test signal: %s (%.1fs, %d Hz)"
-          % (tmp, TONE_SECONDS, TONE_FREQ))
     try:
-        results = check_captures(found, default_sink, sink_id, tmp)
-    finally:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
-    sys.exit(verdict(results, found))
+        os.unlink(tmp)
+    except Exception:
+        pass
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

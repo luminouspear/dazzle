@@ -69,4 +69,14 @@ multiprocessing.freeze_support()    # MUST precede everything else
 from dazzle.app import run
 
 if __name__ == "__main__":
+    # SELF-INTEGRATION HOOK (Linux AppImage only): defer to
+    # AppImageLauncher when the user has it, clean up dead launcher
+    # entries otherwise. Best effort, never fatal, and a no-op outside
+    # AppImage (source checkouts, macOS bundles, frozen Windows).
+    try:
+        from dazzle.desktop_integration import is_appimage, integrate
+        if is_appimage():
+            integrate()
+    except Exception:
+        pass
     run()

@@ -232,6 +232,9 @@ BUILTINS = [
     {"name": "Binary Star", "scene": "binary_star",
      "stem": "binary_star",
      "params": {"speed": 1.0, "hue": 0.55, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Glitter", "scene": "glitter",
+     "stem": "glitter",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
 ]
 
 

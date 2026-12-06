@@ -64,7 +64,6 @@ Desktop.ini
 
 # --- jank :)
 _legacy_menu/
-tools/
 
 # --- Build / packaging artifacts ---
 *.manifest

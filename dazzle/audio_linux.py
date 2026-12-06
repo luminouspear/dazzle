@@ -29,13 +29,19 @@
 # DEFAULT-TARGET POLICY (fix for the "pw-record starts, stream ends
 # every ~1 s, forever" failure): pw-record invoked WITHOUT --target
 # records the default CAPTURE device (a microphone), not the sink
-# monitor — and on systems with no usable default source it exits
-# immediately. We therefore resolve the default sink via
-# `pactl get-default-sink` (or pw-cli/wpctl) and record its
-# explicit .monitor node, falling back to the @DEFAULT_MONITOR@
-# token, and only then to a bare invocation. Nothing is hardcoded:
-# the sink name is re-resolved on every reconnect, so sink changes
-# and device swaps are picked up.
+# monitor — and some PipeWire graphs (virtual sinks from Sunshine,
+# etc.) expose NO monitor nodes by name at all, so even
+# <sink>.monitor and @DEFAULT_MONITOR@ fail with "no target node
+# available". Resolution order therefore is:
+#   1. user's pinned substring -> monitor/sink node id (pw-dump match);
+#   2. default sink's NUMERIC node id via pw-dump (recording a sink
+#      node taps its monitor ports — works even with no monitor
+#      names in the graph);
+#   3. "<default-sink>.monitor" name;
+#   4. @DEFAULT_MONITOR@ token;
+#   5. bare invocation (last resort).
+# The target is re-resolved on every reconnect, so sink changes and
+# device swaps are picked up.
 #
 # CIRCUIT BREAKER: a capture child that dies within _FAST_DEATH_LIMIT
 # seconds _FAST_DEATH_RUN times in a row is treated as a broken stack,
@@ -93,11 +99,40 @@ def _pick_tool():
     return None
 
 
-def _default_sink_name():
-    """Best-effort default output sink name. pactl first (works under
-    both pipewire-pulse and plain PulseAudio), then wpctl (native
-    WirePlumber, present on PipeWire systems even without the pulse
-    layer). Never raises; empty string when unknown."""
+def _pw_dump_nodes():
+    """Enumerate PipeWire nodes via `pw-dump` with numeric ids.
+    Returns a list of dicts {id, name, media_class}. Empty on failure.
+    pw-dump (not pw-cli) is used because pw-cli's output strips ids
+    from prop lines on some versions and its id lines parse badly."""
+    try:
+        out = subprocess.run(
+            ["pw-dump"], capture_output=True, text=True, timeout=5.0)
+        if out.returncode != 0 or not out.stdout.strip():
+            return []
+        import json
+        objs = json.loads(out.stdout)
+        nodes = []
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Node":
+                continue
+            info = obj.get("info") or {}
+            props = info.get("props") or {}
+            media = props.get("media.class") or ""
+            if not media.startswith("Audio/"):
+                continue
+            nodes.append({
+                "id": obj.get("id"),
+                "name": props.get("node.name") or "",
+                "media_class": media,
+            })
+        return nodes
+    except Exception:
+        return []
+
+
+def _pw_default_sink():
+    """Default sink NAME, preferring pactl (cheap) over a pw-dump
+    metadata pass. Empty string when unknown."""
     try:
         out = subprocess.run(
             ["pactl", "get-default-sink"], capture_output=True,
@@ -109,23 +144,29 @@ def _default_sink_name():
         pass
     try:
         out = subprocess.run(
-            ["wpctl", "status"], capture_output=True,
-            text=True, timeout=2.0)
-        for line in out.stdout.splitlines():
-            low = line.lower()
-            if "sink" in low and "*" in line:
-                name = line.split(".")[-1].strip()
-                if name:
-                    return name
+            ["pw-dump"], capture_output=True, text=True, timeout=5.0)
+        import json
+        objs = json.loads(out.stdout)
+        for obj in objs:
+            if obj.get("type") != "PipeWire:Interface:Metadata":
+                continue
+            for entry in obj.get("metadata") or []:
+                if "default.audio.sink" in (entry.get("key") or ""):
+                    val = entry.get("value")
+                    if isinstance(val, dict):
+                        return val.get("name") or ""
+                    if isinstance(val, str):
+                        return val
     except Exception:
         pass
     return ""
 
 
 def _monitor_source_name():
-    """Display name of the default output sink's monitor source, for
-    the LOOPBACK RESOLVED log line and the parec -d fallback."""
-    name = _default_sink_name()
+    """Best-effort display name of the default output sink's monitor
+    source, for the LOOPBACK RESOLVED log line and the parec -d
+    fallback. Never fatal."""
+    name = _pw_default_sink()
     return ("%s.monitor" % name) if name else "default sink monitor"
 
 
@@ -138,7 +179,6 @@ class _StderrDrain(threading.Thread):
         super().__init__(daemon=True)
         self.pipe = pipe
         self.lines = []
-        self.daemon = True
 
     def run(self):
         try:
@@ -227,9 +267,6 @@ def capture_frames(device_substr):
         except RuntimeError:
             _stop(proc)
             raise
-        except Exception:
-            _stop(proc)
-            raise
 
 
 def _stderr_note(drain):
@@ -266,22 +303,26 @@ def _build_capture_argv(tool, device_substr):
 
 def _resolve_pw_target(device_substr):
     """Resolve the pw-record --target argument for this connect
-    attempt. Order:
-      1. user's pinned substring matched against PipeWire monitor
-         nodes (unchanged behavior);
-      2. explicit "<default-sink>.monitor" — the reliable loopback;
-      3. the @DEFAULT_MONITOR@ token (pw-record >= 0.3.52-ish);
-      4. None = bare invocation (last resort).
-    Every reconnect re-runs this, so sink changes are followed."""
+    attempt. See DEFAULT-TARGET POLICY in the header. Every reconnect
+    re-runs this, so sink changes are followed."""
     want = str(device_substr or "").lower()
     if want:
         matched = _match_pipe_target(device_substr)
         if matched is not None:
             return matched
 
-    sink = _default_sink_name()
-    if sink and sink not in ("auto_null",) and not sink.startswith("auto_null"):
-        return sink + ".monitor"
+    # Explicit numeric node id for the default sink — the form that
+    # works even when the graph exposes no monitor node names.
+    sink_name = _pw_default_sink()
+    if sink_name:
+        for node in _pw_dump_nodes():
+            if node["name"] == sink_name and \
+                    node["media_class"] == "Audio/Sink":
+                return str(node["id"])
+
+    # Named monitor form.
+    if sink_name:
+        return sink_name + ".monitor"
 
     # Explicit token form: supported by current pw-record releases.
     try:
@@ -296,24 +337,22 @@ def _resolve_pw_target(device_substr):
 
 
 def _match_pipe_target(device_substr):
-    """Under PipeWire, resolve the user's device substring to a node
-    id suitable for pw-record --target. Returns None when unmatched
-    or when pw-cli is unavailable."""
+    """Resolve the user's device substring to a numeric node id via
+    pw-dump. Matches monitor/sink nodes first; falls back to any node
+    whose name contains the substring. Returns None when unmatched
+    or when pw-dump is unavailable."""
     want = str(device_substr or "").lower()
     if not want:
         return None
-    try:
-        out = subprocess.run(
-            ["pw-cli", "ls", "Node"], capture_output=True,
-            text=True, timeout=2.0)
-        for line in out.stdout.splitlines():
-            low = line.lower()
-            if want in low and "monitor" in low:
-                nid = line.split()[0].split("=")[-1]
-                if nid.isdigit():
-                    return nid
-    except Exception:
-        pass
+    nodes = _pw_dump_nodes()
+    for node in nodes:
+        low = node["name"].lower()
+        if want in low and (".monitor" in low
+                            or node["media_class"] == "Audio/Sink"):
+            return str(node["id"])
+    for node in nodes:
+        if want in node["name"].lower():
+            return str(node["id"])
     return None
 
 
@@ -342,8 +381,8 @@ def _match_pa_source(device_substr):
 def _pump_blocks(proc):
     """Read raw int16 stereo frames from the child's stdout and yield
     normalized mono float32 blocks of exactly BLOCK frames. A child
-    that stops producing bytes for _PIPE_STALL_SECONDS is killed so
-    the outer loop reconnects instead of hanging forever."""
+    that stops producing bytes for _PIPE_STALL_SECONDS is treated as
+    a dead pipe so the outer loop reconnects instead of hanging."""
     carry = b""
     frames_needed = BLOCK
     last_byte = time.monotonic()

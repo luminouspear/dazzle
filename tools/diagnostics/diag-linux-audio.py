@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
-# tools/diagnostics/diag-linux-audio.py
+# tools/diagnostics/diag-linux-audio.py  (v2)
 #
 # Standalone Linux audio-capture diagnostic for dazzle.
 #
-# PURPOSE
-#   dazzle's Linux backend drives parec / pw-record in a subprocess and
-#   reads raw int16 stereo PCM from their stdout. The production failure
-#   mode seen in the field is pw-record starting and exiting immediately,
-#   every ~1 second, forever — which loses the child's stderr, so the
-#   app log alone can't say why. This tool reproduces every capture
-#   configuration the app uses (plus the bare invocations), keeps each
-#   child's stderr, measures how many bytes and how much signal each
-#   configuration actually delivers, and prints a verdict.
+# v2 CHANGES (after the first CachyOS run):
+#   - The previous run proved pw-record cannot attach to ANY monitor by
+#     NAME on that box ("no target node available" for <sink>.monitor
+#     AND @DEFAULT_MONITOR@ AND bare) and parec attached to the
+#     monitor (rc 0, full 3 s) but delivered 0 bytes. v2 therefore:
+#       * enumerates nodes via `pw-dump` with NUMERIC IDS (pw-cli
+#         parsing printed [None] ids — fixed by reading "info" props);
+#       * adds PROBE F: pw-record --target <numeric sink node id>,
+#         the standard workaround when monitor names aren't exposed;
+#       * adds PROBE G: parec in native (uncompressed) mode with
+#         --raw to bypass any format negotiation weirdness;
+#       * reports sink/stream RUNNING state so "nothing is playing"
+#         can be distinguished from "capture is broken".
 #
-# RUN IT ON THE LINUX BOX, ideally WHILE MUSIC IS PLAYING:
+# RUN ON THE LINUX BOX, ideally WHILE MUSIC IS PLAYING:
 #   python3 diag-linux-audio.py            # full run, ~30 s
 #   python3 diag-linux-audio.py --fast     # skip the slow service checks
 #
 # Exit code 0 = at least one working capture config found.
-# Paste the whole output back into the dazzle chat.
 
 import argparse
+import json
 import os
 import shutil
 import struct
@@ -66,8 +70,7 @@ def record_probe(argv, seconds=READ_SECONDS):
       ok            bytes received with meaningful signal
       silent        bytes received but flat-line signal
       exited        child died on its own before delivering (rc kept)
-      never_started couldn't spawn at all
-    stderr is accumulated so the diagnosis can quote it."""
+      never_started couldn't spawn at all"""
     result = {"status": "never_started", "bytes": 0, "rms": 0.0,
               "peak": 0, "rc": None, "stderr_tail": "", "elapsed": 0.0}
     try:
@@ -89,8 +92,7 @@ def record_probe(argv, seconds=READ_SECONDS):
         try:
             import fcntl
             fd = proc.stderr.fileno()
-            fcntl.fcntl(fd, fcntl.F_SETFL,
-                        os.O_NONBLOCK)
+            fcntl.fcntl(fd, fcntl.F_SETFL, os.O_NONBLOCK)
             data = proc.stderr.read()
             if data:
                 err_chunks.append(data.decode("utf-8", "replace"))
@@ -112,8 +114,7 @@ def record_probe(argv, seconds=READ_SECONDS):
             chunk = None
         if chunk:
             total += len(chunk)
-            # int16 LE pairs (stereo assumed; odd bytes ignored)
-            n = len(chunk) // 2
+            n = len(chunk) // 2          # int16 LE pairs (stereo assumed)
             if n:
                 ints = struct.unpack("<%dh" % n, chunk[:n * 2])
                 sum_sq += sum(v * v for v in ints)
@@ -167,6 +168,66 @@ def report(tag, r):
 
 
 # ---------------------------------------------------------------------------
+# pw-dump node enumeration (numeric ids — the reliable targeting path)
+# ---------------------------------------------------------------------------
+
+def pw_nodes():
+    """Parse `pw-dump` and return a list of dicts:
+      {id, name, media_class, desc}  for every Audio/Sink, Audio/Source
+      and Stream/Input/Audio node. Empty list on any failure."""
+    rc, out, err = run(["pw-dump"], 8.0)
+    if rc != 0 or not out.strip():
+        print("  pw-dump failed (rc=%d): %s" % (rc, err.strip()[:120]))
+        return []
+    try:
+        objs = json.loads(out)
+    except Exception as exc:
+        print("  pw-dump JSON parse failed: %r" % exc)
+        return []
+    nodes = []
+    for obj in objs:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        info = obj.get("info") or {}
+        props = info.get("props") or {}
+        media = props.get("media.class") or ""
+        name = props.get("node.name") or props.get("node.nick") or ""
+        if not media.startswith(("Audio/", "Stream/Input/Audio")):
+            continue
+        nodes.append({
+            "id": obj.get("id"),
+            "name": name,
+            "media_class": media,
+            "desc": props.get("node.description") or "",
+        })
+    return nodes
+
+
+def pw_default_sink_name_from_metadata():
+    """Default sink name from PipeWire's default-metadata (independent
+    of pactl). Returns '' on failure."""
+    rc, out, err = run(["pw-dump"], 8.0)
+    if rc != 0:
+        return ""
+    try:
+        objs = json.loads(out)
+    except Exception:
+        return ""
+    for obj in objs:
+        if obj.get("type") != "PipeWire:Interface:Metadata":
+            continue
+        for entry in obj.get("metadata") or []:
+            key = entry.get("key") or ""
+            if "default.audio.sink" in key:
+                val = entry.get("value")
+                if isinstance(val, dict):
+                    return val.get("name") or ""
+                if isinstance(val, str):
+                    return val
+    return ""
+
+
+# ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
 
@@ -204,16 +265,12 @@ def check_server():
             print("  -> plain PulseAudio server.")
     else:
         print("  pactl failed: %s %s" % (err.strip(), out.strip()))
-        print("  -> No PulseAudio-compatible server answering. Check:")
-        print("     systemctl --user status pipewire pipewire-pulse wireplumber")
 
     for svc in ("pipewire", "pipewire-pulse", "wireplumber"):
         rc, out, err = run(["systemctl", "--user", "is-active", svc], 3.0)
         state = out.strip() or err.strip()
         flag = "" if state == "active" else "   <-- NOT ACTIVE"
         print("  %-14s %s%s" % (svc, state, flag))
-    if "pipewire-pulse" not in (out.strip() for out in [state]):
-        pass
 
 
 def check_devices(found):
@@ -222,64 +279,59 @@ def check_devices(found):
     rc, out, err = run(["pactl", "get-default-sink"])
     if rc == 0 and out.strip():
         default_sink = out.strip()
-        print("  default sink: %s" % default_sink)
+        print("  default sink (pactl): %s" % default_sink)
         print("  monitor expected at name: %s.monitor" % default_sink)
-    else:
-        print("  WARNING: pactl get-default-sink returned nothing "
-              "(rc=%d). On PipeWire systems without pipewire-pulse this "
-              "is expected; node-based resolution will be used." % rc)
+    md_name = pw_default_sink_name_from_metadata()
+    print("  default sink (pw-dump metadata): %s"
+          % (md_name or "(not found)"))
 
     rc, out, err = run(["pactl", "list", "short", "sinks"])
     if rc == 0 and out.strip():
         print("\n  pactl sinks:")
         for line in out.splitlines():
             print("    %s" % line)
-    else:
-        print("  pactl sinks unavailable (rc=%d): %s"
-              % (rc, err.strip()[:120]))
 
     rc, out, err = run(["pactl", "list", "short", "sources"])
     if rc == 0 and out.strip():
         print("\n  pactl sources:")
         for line in out.splitlines():
             print("    %s" % line)
-    else:
-        print("  pactl sources unavailable (rc=%d): %s"
-              % (rc, err.strip()[:120]))
 
-    monitors = []
-    if found.get("pw-cli"):
-        rc, out, err = run(["pw-cli", "ls", "Node"], 5.0)
-        if rc == 0:
-            print("\n  PipeWire audio nodes (pw-cli):")
-            cur_id = None
-            for line in out.splitlines():
-                if line.strip().startswith("id:"):
-                    cur_id = line.split(":", 1)[1].strip()
-                low = line.lower()
-                if "node.name" in low or "media.class" in low:
-                    print("    [%s] %s" % (cur_id, line.strip()))
-                    if ".monitor" in low:
-                        monitors.append(line)
-        else:
-            print("  pw-cli ls Node failed (rc=%d): %s"
-                  % (rc, err.strip()[:120]))
-    print("\n  %d monitor-looking entries found."
-          % sum(".monitor" in m for m in monitors))
-    return default_sink
+    nodes = pw_nodes()
+    print("\n  PipeWire nodes with NUMERIC ids (pw-dump):")
+    print("  %-8s %-24s %-22s %s" % ("ID", "MEDIA.CLASS", "NODE.NAME",
+                                    "DESCRIPTION"))
+    for n in nodes:
+        print("  %-8s %-24s %-22s %s"
+              % (n["id"], n["media_class"], n["name"], n["desc"]))
+    sink_id = None
+    for n in nodes:
+        if n["media_class"] == "Audio/Sink" and \
+                (n["name"] == (default_sink or md_name)):
+            sink_id = n["id"]
+            break
+    print("\n  => default sink node id: %s" % (sink_id or "NOT FOUND"))
+    return default_sink, sink_id, nodes
 
 
-def check_captures(found, default_sink):
+def check_captures(found, default_sink, sink_id):
     section("4. LIVE CAPTURE PROBES (music should be playing!)")
     results = {}
 
     if found.get("pw-record"):
         tgt = ["--format", "s16", "--channels", "2", "--rate", "48000"]
+
+        if sink_id is not None:
+            argv = ["pw-record"] + tgt + ["--target", str(sink_id), "-"]
+            results["pw-record node-id"] = record_probe(argv)
+            report("PROBE F: pw-record --target %s (numeric sink node id "
+                   "— recording a sink taps its monitor)"
+                   % sink_id, results["pw-record node-id"])
+
         if default_sink:
             argv = ["pw-record"] + tgt + \
                    ["--target", default_sink + ".monitor", "-"]
-            results["pw-record <sink>.monitor"] = \
-                record_probe(argv)
+            results["pw-record <sink>.monitor"] = record_probe(argv)
             report("PROBE A: pw-record --target %s.monitor"
                    % default_sink, results["pw-record <sink>.monitor"])
 
@@ -290,8 +342,7 @@ def check_captures(found, default_sink):
 
         argv = ["pw-record"] + tgt + ["-"]
         results["pw-record bare"] = record_probe(argv)
-        report("PROBE C: pw-record (no target — reproduces the app's "
-               "empty-audio_device path)", results["pw-record bare"])
+        report("PROBE C: pw-record (no target)", results["pw-record bare"])
 
     if found.get("parec"):
         if default_sink:
@@ -301,6 +352,15 @@ def check_captures(found, default_sink):
             results["parec sink.monitor"] = record_probe(argv)
             report("PROBE D: parec -d %s.monitor" % default_sink,
                    results["parec sink.monitor"])
+
+        # native (uncompressed, no negotiation) path
+        if default_sink:
+            argv = ["parec", "--raw", "-d", default_sink + ".monitor",
+                    "--format=s16le", "--rate=48000",
+                    "--channels=2", "-"]
+            results["parec raw"] = record_probe(argv)
+            report("PROBE G: parec --raw -d %s.monitor (native mode)"
+                   % default_sink, results["parec raw"])
 
         argv = ["parec", "--format=s16le", "--rate=48000",
                 "--channels=2", "-"]
@@ -321,9 +381,6 @@ def verdict(results, found):
         print("  WORKING configurations:")
         for tag in ok:
             print("    + %s (rms %.5f)" % (tag, results[tag]["rms"]))
-        print("\n  dazzle should work using a config equivalent to one of")
-        print("  the above. If the app still fails, compare its printed")
-        print("  'AUDIO-LINUX: starting ...' line with the probes above.")
     else:
         print("  No configuration delivered real signal.")
 
@@ -331,23 +388,32 @@ def verdict(results, found):
         print("\n  Received bytes but FLAT signal (silence):")
         for tag in silent:
             print("    ~ %s" % tag)
-        print("  -> capture attaches but is listening to the wrong node,")
-        print("     or nothing is actually playing on that sink. Try moving")
-        print("     the player to a different output device and re-run.")
+        print("  -> capture attaches but hears nothing: either nothing is")
+        print("     playing on that sink right now, or the wrong node.")
+        print("     Confirm audio is actually playing, then re-run.")
 
     if dead and not ok:
-        print("\n  Every probe exited immediately. Common causes, in order:")
-        print("    1. pipewire-pulse not running (pactl absent/broken) —")
-        print("       systemctl --user enable --now pipewire-pulse")
-        print("    2. pw-record too old for @DEFAULT_MONITOR@ tokens —")
-        print("       update pipewire, or rely on explicit --target names")
-        print("    3. default sink not set — wpctl set-default <id>")
-        print("    4. Flatpak/sandbox blocking the pipewire socket")
+        print("\n  Probes that exited immediately:")
+        for tag in dead:
+            print("    x %s (rc=%s)" % (tag, results[tag]["rc"]))
+        notes = []
+        if results.get("pw-record node-id", {}).get("status") == "ok":
+            pass
+        if results.get("pw-record node-id", {}).get("status") == "exited":
+            notes.append("even the NUMERIC sink node id fails under "
+                         "pw-record -> the pw-record client itself is "
+                         "broken/incompatible; use the parec path")
+        if results.get("parec sink.monitor", {}).get("bytes", 0) == 0 and \
+           results.get("parec sink.monitor", {}).get("rc") == 0:
+            notes.append("parec attaches to the monitor (rc 0) but "
+                         "delivers 0 bytes: classic symptom of a "
+                         "format-negotiation mismatch — try PROBE G "
+                         "(--raw), or the sink may truly be silent")
+        for note in notes:
+            print("  -> " + note)
 
     if not found.get("pw-record"):
-        print("\n  pw-record missing: on PipeWire systems parec works only")
-        print("  if pipewire-pulse provides the pulse compat layer. Install")
-        print("  pipewire-utils for the native path.")
+        print("\n  pw-record missing: install pipewire-utils.")
 
     print("\n  Exit code: %d (0 means a working probe was found)"
           % (0 if ok else 1))
@@ -366,15 +432,8 @@ def main():
     found = check_tools()
     if not args.fast:
         check_server()
-    default_sink = check_devices(found)
-    results = {} if args.fast else {}
-    if args.fast:
-        # fast mode: only the probes
-        class F(dict):
-            pass
-        results = check_captures(found, default_sink)
-    else:
-        results = check_captures(found, default_sink)
+    default_sink, sink_id, nodes = check_devices(found)
+    results = check_captures(found, default_sink, sink_id)
     sys.exit(verdict(results, found))
 
 

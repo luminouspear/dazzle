@@ -1,9 +1,17 @@
 {
+<<<<<<< HEAD
   "generated": "2026-12-08 12:41:23",
   "resolution": "5120x2160",
   "perf_tier": "high",
   "fps_unlocked_during_run": true,
   "dwell_s": 15.0,
+=======
+  "generated": "2026-12-08 17:38:10",
+  "resolution": "2560x979",
+  "perf_tier": "medium",
+  "fps_unlocked_during_run": true,
+  "dwell_s": 4.0,
+>>>>>>> 0338525 (Performance sweep across scenes.)
   "warmup_s": 2.0,
   "fps_target": null,
   "mode_test": null,
@@ -18,7 +26,11 @@
         0,
         0
       ],
+<<<<<<< HEAD
       "filter_index": 3,
+=======
+      "filter_index": 17,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "hud": true,
       "clock": false
     },
@@ -31,7 +43,11 @@
         2,
         2
       ],
+<<<<<<< HEAD
       "filter_index": 4,
+=======
+      "filter_index": 18,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "hud": false,
       "clock": true
     },
@@ -106,12 +122,20 @@
         2,
         0,
         0,
+<<<<<<< HEAD
         3,
         3
       ],
       "filter_index": 10,
       "hud": false,
       "clock": true
+=======
+        1
+      ],
+      "filter_index": 19,
+      "hud": true,
+      "clock": false
+>>>>>>> 0338525 (Performance sweep across scenes.)
     }
   ],
   "frame_budget_ms": 16.67,
@@ -122,6 +146,7 @@
       "lib_name": "builtin01_hyper_tunnel",
       "vis_name": "builtin01_hyper_tunnel",
       "scene_id": "?",
+<<<<<<< HEAD
       "frames": 2268,
       "avg_frame_ms": 6.616,
       "p95_frame_ms": 16.08,
@@ -133,6 +158,19 @@
       "ema_bind_ms": 0.084,
       "ema_draw_ms": 3.993,
       "ema_filter_ms": 4.066,
+=======
+      "frames": 425,
+      "avg_frame_ms": 9.412,
+      "p95_frame_ms": 15.799,
+      "p99_frame_ms": 21.176,
+      "max_frame_ms": 104.387,
+      "min_frame_ms": 2.938,
+      "avg_fps": 106.2,
+      "ema_cpu_sim_ms": 0.128,
+      "ema_bind_ms": 2.958,
+      "ema_draw_ms": 0.031,
+      "ema_filter_ms": 0.061,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "ema_blit_ms": 0.036,
       "frames_over_16ms": 0,
       "frames_over_33ms": 0,
@@ -142,6 +180,7 @@
       "lib_name": "builtin02_comet_lines",
       "vis_name": "builtin02_comet_lines",
       "scene_id": "?",
+<<<<<<< HEAD
       "frames": 2200,
       "avg_frame_ms": 6.819,
       "p95_frame_ms": 18.065,
@@ -154,6 +193,20 @@
       "ema_draw_ms": 0.024,
       "ema_filter_ms": 0.05,
       "ema_blit_ms": 0.016,
+=======
+      "frames": 438,
+      "avg_frame_ms": 9.159,
+      "p95_frame_ms": 15.264,
+      "p99_frame_ms": 19.516,
+      "max_frame_ms": 44.626,
+      "min_frame_ms": 2.745,
+      "avg_fps": 109.2,
+      "ema_cpu_sim_ms": 0.11,
+      "ema_bind_ms": 2.182,
+      "ema_draw_ms": 0.028,
+      "ema_filter_ms": 0.056,
+      "ema_blit_ms": 0.032,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "frames_over_16ms": 0,
       "frames_over_33ms": 0,
       "resolution": "5120x2160"
@@ -162,6 +215,7 @@
       "lib_name": "builtin03_laser_show",
       "vis_name": "builtin03_laser_show",
       "scene_id": "?",
+<<<<<<< HEAD
       "frames": 2305,
       "avg_frame_ms": 6.508,
       "p95_frame_ms": 15.986,
@@ -170,6 +224,20 @@
       "min_frame_ms": 3.132,
       "avg_fps": 153.7,
       "ema_cpu_sim_ms": 0.15,
+=======
+      "frames": 436,
+      "avg_frame_ms": 9.196,
+      "p95_frame_ms": 15.093,
+      "p99_frame_ms": 20.324,
+      "max_frame_ms": 31.103,
+      "min_frame_ms": 3.019,
+      "avg_fps": 108.7,
+      "ema_cpu_sim_ms": 0.102,
+      "ema_bind_ms": 2.669,
+      "ema_draw_ms": 0.025,
+      "ema_filter_ms": 0.05,
+      "ema_blit_ms": 0.03,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "frames_over_16ms": 0,
       "frames_over_33ms": 0,
       "resolution": "5120x2160"
@@ -178,6 +246,7 @@
       "lib_name": "builtin04_spectral_lamp",
       "vis_name": "builtin04_spectral_lamp",
       "scene_id": "?",
+<<<<<<< HEAD
       "frames": 2168,
       "avg_frame_ms": 6.926,
       "p95_frame_ms": 18.378,
@@ -210,6 +279,20 @@
       "ema_draw_ms": 0.075,
       "ema_filter_ms": 0.119,
       "ema_blit_ms": 0.022,
+=======
+      "frames": 425,
+      "avg_frame_ms": 9.429,
+      "p95_frame_ms": 16.405,
+      "p99_frame_ms": 27.873,
+      "max_frame_ms": 32.961,
+      "min_frame_ms": 4.1,
+      "avg_fps": 106.1,
+      "ema_cpu_sim_ms": 0.15,
+      "ema_bind_ms": 3.634,
+      "ema_draw_ms": 0.028,
+      "ema_filter_ms": 0.056,
+      "ema_blit_ms": 0.034,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "frames_over_16ms": 0,
       "frames_over_33ms": 0,
       "resolution": "5120x2160"
@@ -218,6 +301,7 @@
       "lib_name": "builtin06_fractal_flight",
       "vis_name": "builtin06_fractal_flight",
       "scene_id": "?",
+<<<<<<< HEAD
       "frames": 2338,
       "avg_frame_ms": 6.416,
       "p95_frame_ms": 15.081,
@@ -230,6 +314,20 @@
       "ema_draw_ms": 0.039,
       "ema_filter_ms": 0.069,
       "ema_blit_ms": 0.016,
+=======
+      "frames": 448,
+      "avg_frame_ms": 8.929,
+      "p95_frame_ms": 14.366,
+      "p99_frame_ms": 24.924,
+      "max_frame_ms": 49.665,
+      "min_frame_ms": 1.953,
+      "avg_fps": 112.0,
+      "ema_cpu_sim_ms": 0.074,
+      "ema_bind_ms": 1.053,
+      "ema_draw_ms": 0.026,
+      "ema_filter_ms": 0.052,
+      "ema_blit_ms": 0.03,
+>>>>>>> 0338525 (Performance sweep across scenes.)
       "frames_over_16ms": 0,
       "frames_over_33ms": 0,
       "resolution": "5120x2160"
@@ -877,6 +975,7 @@
   ],
   "ranked_fastest_first": [
     {
+<<<<<<< HEAD
       "vis_name": "builtin07_starfield_vortex",
       "avg_frame_ms": 6.115,
       "avg_fps": 163.5
@@ -1065,6 +1164,31 @@
       "vis_name": "builtin05_pipe_dreams",
       "avg_frame_ms": 11.381,
       "avg_fps": 87.9
+=======
+      "vis_name": "builtin05_pipe_dreams [Q=GARDEN]",
+      "avg_frame_ms": 8.929,
+      "avg_fps": 112.0
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=AIRY]",
+      "avg_frame_ms": 9.159,
+      "avg_fps": 109.2
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=PACKED]",
+      "avg_frame_ms": 9.196,
+      "avg_fps": 108.7
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=SPARSE]",
+      "avg_frame_ms": 9.412,
+      "avg_fps": 106.2
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=MAZE]",
+      "avg_frame_ms": 9.429,
+      "avg_fps": 106.1
+>>>>>>> 0338525 (Performance sweep across scenes.)
     }
   ]
 }

@@ -21,7 +21,7 @@ dazzle/_version.py
 
 # End-user plugin authoring guide - distributed with release zips /
 # the docs site rather than the source tree.
-user_scenes.md
+!user_scenes.md
 
 # --- Virtual environments ---
 .venv/
@@ -37,6 +37,7 @@ visualizations/*.json
 # builtin scene JSONs are part of the shipped app (spec datas +
 # library seeding) and must be tracked:
 !visualizations/builtin*.json
+bench_report.json
 
 # --- IDE / editors ---
 .vscode/

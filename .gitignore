@@ -68,6 +68,7 @@ _legacy_menu/
 # --- Build / packaging artifacts ---
 *.manifest
 build/
+retired/
 
 # --- Documentation hygiene: keep README + strategy docs, ignore other .md ---
 *.md

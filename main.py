@@ -66,6 +66,73 @@ if getattr(sys, "frozen", False) and sys.stdout is None \
 
 multiprocessing.freeze_support()    # MUST precede everything else
 
+# --bench flags: scene benchmark sweep. Translated to env vars so the
+# frozen-app argv path and source path behave identically, then STRIPPED
+# from argv (pyglet's window parser rejects unknown flags hard).
+#   --bench              full sweep, 15 s per scene, unlocked fps
+#   --bench=N            seconds per scene
+#   --bench-scenes=LIST  L-menu row numbers (1-based) to bench
+#   --bench-fps=N        framerate target for the sweep (session-only)
+#   --bench-mode=Q       mode test: cycle one slot (Q/W/E/R/T/Y) through
+#                        every value, dwell each; needs --bench-scenes
+#   -h / --help          this text
+_BENCH_HELP = """\
+dazzle benchmark flags (pyglet window flags like --size/--fullscreen
+also work alongside):
+
+  --bench               bench every scene (default 15 s each), then
+                        write bench_report.json and exit
+  --bench=N             seconds per scene (3-120, default 15)
+  --bench-scenes=A,B    bench only these scenes; numbers are the row
+                        numbers shown in the L menu (1-based),
+                        e.g. --bench-scenes=24,2
+  --bench-fps=N         cap the sweep at N fps (10-360) instead of
+                        running unlocked; session-only, user settings
+                        are not modified
+  --bench-mode=Q        MODE TEST: cycles one mode slot (Q W E R T Y)
+                        through every one of its values with a dwell
+                        each; requires --bench-scenes; report rows are
+                        labelled per value, e.g. Pipe Dreams [Q=SPARSE]
+  -h, --help            show this help and exit
+
+Examples:
+  python main.py --bench
+  python main.py --bench-scenes=24,2 --bench=8
+  python main.py --bench-fps=60 --bench
+  python main.py --bench-scenes=5 --bench-mode=Q --bench=8
+"""
+if "-h" in sys.argv or "--help" in sys.argv:
+    print(_BENCH_HELP)
+    sys.exit(0)
+
+_args = sys.argv[1:]
+_rest = []
+while _args:
+    _arg = _args.pop(0)
+    if _arg == "--bench":
+        os.environ.setdefault("DAZZLE_BENCH", "1")
+    elif _arg.startswith("--bench="):
+        try:
+            os.environ["DAZZLE_BENCH"] = "1"
+            _secs = float(_arg.split("=", 1)[1])
+            if _secs > 0:
+                os.environ["DAZZLE_BENCH_TIME"] = str(_secs)
+        except ValueError:
+            print("--bench=N ignored: %r is not a number" % _arg)
+    elif _arg.startswith("--bench-scenes=") \
+            or _arg.startswith("--bench-scene="):
+        os.environ["DAZZLE_BENCH"] = "1"
+        os.environ["DAZZLE_BENCH_SCENES"] = _arg.split("=", 1)[1]
+    elif _arg.startswith("--bench-fps="):
+        os.environ["DAZZLE_BENCH"] = "1"
+        os.environ["DAZZLE_BENCH_FPS"] = _arg.split("=", 1)[1]
+    elif _arg.startswith("--bench-mode="):
+        os.environ["DAZZLE_BENCH"] = "1"
+        os.environ["DAZZLE_BENCH_MODE_TEST"] = _arg.split("=", 1)[1]
+    else:
+        _rest.append(_arg)          # keep for pyglet (its flags)
+sys.argv = sys.argv[:1] + _rest
+
 from dazzle.app import run
 
 if __name__ == "__main__":

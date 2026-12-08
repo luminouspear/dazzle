@@ -73,6 +73,7 @@ uniform float u_aspect;
 uniform vec4  u_ca;        // color anchor A (h,s,v,kind)
 uniform vec4  u_cb;        // color anchor B
 uniform float u_dens;      // Q 0..1
+uniform vec2  u_lr;        // left/right channel RMS (twin-radial origin)
 uniform float u_pat;       // E 0..5
 uniform float u_resp;      // R
 uniform float u_shape;     // T 0..5
@@ -146,10 +147,33 @@ void main() {
         on = step(1.0 - dens, n * (0.25 + lvl * 1.3));
     } else if (pat < 2.5) {
         // RADIAL: expanding pulses from center, one ring speed/band
-        float r = length((p - 0.5) * vec2(u_aspect, 1.0));
-        float ph = r * (2.5 + band * 1.1) - t * (0.8 + lvl * 2.0);
-        float ring = exp(-abs(fract(ph) - 0.5) * 9.0);
-        on = ring * step(cr.y, 0.35 + lvl);
+        if (u_resp > 2.5) {
+            // HAIRTRIGGER variant: twin origins — left origin driven
+            // by the LEFT channel RMS, right origin by the RIGHT
+            // channel RMS. Each side has its own ring train (distinct
+            // speed + band offset) so the trains cross-fade where the
+            // two wavefields overlap.
+            vec2 ac = vec2(0.22 * u_aspect, 0.5);   // left origin (uv)
+            vec2 bc = vec2(0.78 * u_aspect, 0.5);   // right origin (uv)
+            float rl = length((p - ac) * vec2(u_aspect, 1.0));
+            float rr = length((p - bc) * vec2(u_aspect, 1.0));
+            float ll = clamp(u_lr.x * u_resp * 0.9, 0.0, 1.0);
+            float lr_ = clamp(u_lr.y * u_resp * 0.9, 0.0, 1.0);
+            float phl = rl * (2.5 + band * 1.1) - t * (0.8 + ll * 2.0);
+            float phr = rr * (3.1 + band * 0.9) - t * (0.8 + lr_ * 2.0);
+            float ringl = exp(-abs(fract(phl) - 0.5) * 9.0);
+            float ringr = exp(-abs(fract(phr) - 0.5) * 9.0);
+            float mixw = clamp(p.x + 0.35 * (ll - lr_), 0.0, 1.0);
+            float ring = mix(ringl, ringr, mixw);
+            ring = max(ring, ringl * ringr * 0.9);  // overlap boost
+            on = ring * step(cr.y, 0.35 + max(ll, lr_));
+        } else {
+            // CLASSIC: single center origin (unchanged)
+            float r = length((p - 0.5) * vec2(u_aspect, 1.0));
+            float ph = r * (2.5 + band * 1.1) - t * (0.8 + lvl * 2.0);
+            float ring = exp(-abs(fract(ph) - 0.5) * 9.0);
+            on = ring * step(cr.y, 0.35 + lvl);
+        }
     } else if (pat < 3.5) {
         // WAVE: diagonal traveling waves of brightness
         float w = sin((p.x + p.y) * (6.0 + band) - t * (1.2 + lvl * 2.5));
@@ -289,6 +313,10 @@ class GlitterScene(Scene):
                   float(int(round(app.mode_value(4))) % 6))
         self._set(prog, "u_motion",
                   float(int(round(app.mode_value(5))) % 4))
+        # stereo channels for RADIAL twin-origin mode (left/right RMS)
+        self._set(prog, "u_lr",
+                  (float(getattr(app, "stereo_l", 0.0) or 0.0),
+                   float(getattr(app, "stereo_r", 0.0) or 0.0)))
         self._set(prog, "u_scx", self.scroll_dir[0])
         self._set(prog, "u_scy", self.scroll_dir[1])
         try:

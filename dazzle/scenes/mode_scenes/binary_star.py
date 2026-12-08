@@ -19,6 +19,29 @@ import numpy as np
 from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 DECAYS = [0.9960, 0.9985, 0.99955, 0.99985, 1.0]
+
+# INTERLOCK juice (a different kind: dynamic tension & collision)
+INTLK_TENSION = 0.55     # beat pulse pulls the rings APART instantly
+INTLK_SNAP = 0.85        # loud passages snap the rings back together
+INTLK_PUMP = 0.35        # size pump on beat (both stars swell)
+INTLK_CHARGE = 1.8       # brightness charge where rings OVERLAP
+INTLK_TUG_FREQ = 1.9     # frequency of the per-star elastic tug
+INTLK_TUG_AMT = 0.045    # amplitude of the elastic tug offset
+
+# CONCENTRIC interior-radius breathing (steady-audio swell)
+BREATHE_REST = 0.055     # ring-0 radius at silence (x half-heights)
+BREATHE_MULT = 2.0       # (legacy; unused by the interior-driven path)
+BREATHE_ATTAU = 1.4      # seconds to expand toward sustained rms
+BREATHE_RELTAU = 2.2     # seconds to contract as energy softens
+BREATHE_HOLD = 1.1       # rms above this fraction of current radius
+                         # counts as rising (attack), else release
+BREATHE_PUSH = 0.72      # how far rings slide toward the rim at peak
+                         # (1.0 = all rings collapse onto the rim)
+BREATHE_RIM = 0.46       # shared outer rim the rings crowd toward
+BREATHE_BEATKICK = 0.18  # instant beat expansion per ring (decaying)
+BREATHE_BEATLAG = 0.045  # per-ring lag: the wave ripples outward
+BREATHE_BEAT_DECAY = 0.12# kick attenuation per ring index
+BREATHE_PUNCH = 2.0      # band-level punch multiplier (instant)
 TRAIL_NAMES = ["SHORT", "MID", "LONG", "VERYLONG", "FOREVER"]
 
 # W duotone pairs: (name, hueA, hueB, sat, val)
@@ -57,7 +80,26 @@ ACTIONS = {}
 
 _GLSL_DEFS = """
 #define N_DUO %d
-""" % len(DUOTONES)
+#define BRE_MULT  %.3f
+#define BRE_REST  %.4f
+#define BRE_PUSH  %.3f
+#define BRE_RIM   %.4f
+#define BRE_BEATKICK %.3f
+#define BRE_BEATLAG  %.3f
+#define BRE_BEAT_DECAY %.3f
+#define BRE_PUNCH    %.2f
+#define IL_TENSION  %.3f
+#define IL_SNAP     %.3f
+#define IL_PUMP     %.3f
+#define IL_CHARGE   %.3f
+#define IL_TUGF     %.3f
+#define IL_TUGA     %.4f
+""" % (len(DUOTONES), BREATHE_REST * BREATHE_MULT, BREATHE_REST,
+       BREATHE_PUSH, BREATHE_RIM,
+       BREATHE_BEATKICK, BREATHE_BEATLAG, BREATHE_BEAT_DECAY,
+       BREATHE_PUNCH,
+       INTLK_TENSION, INTLK_SNAP, INTLK_PUMP, INTLK_CHARGE,
+       INTLK_TUG_FREQ, INTLK_TUG_AMT)
 
 FRAG_SRC = """
 #version 330
@@ -76,6 +118,8 @@ uniform float u_w1;        // wave harmonics (CPU-animated)
 uniform float u_w2;
 uniform float u_w3;
 uniform float u_ring;      // interlock separation phase
+uniform float u_breathe;   // concentric base radius (steady-audio swell)
+uniform float u_env;       // normalized 0..1 swell envelope (breathing)
 uniform float u_mode;      // Q 0 speakers 1 interlock 2 grid 3 concentric
 uniform float u_bgm;       // E backdrop 0..5
 uniform float u_spin;      // R
@@ -211,16 +255,35 @@ void main() {
                    clamp(u_rrm * 3.0 + u_beat * 0.5, 0.0, 1.0),
                    face, t, baseR, paint);
     } else if (mode < 1.5) {
-        // INTERLOCK: two ring systems sliding between full overlap
-        // and near-separation; strain driven by the music
-        float sep = 0.02 + 0.24 * (0.5 + 0.5 * sin(t * 0.7))
-                  + 0.25 * rms;
-        cL = vec2(-sep * u_aspect, 0.0);
-        cR = vec2( sep * u_aspect, 0.0);
-        baseR = 0.13 + 0.04 * rms;
-        float e = 0.3 + 0.7 * rms;
+        // INTERLOCK — juicy edition: the two stars behave like
+        // charged bodies connected by an elastic tether.
+        //  * Beats yank them APART (tension spikes with u_beat),
+        //    loud sustained passages snap them back together (snap).
+        //  * Each star tugs elastically around its anchor at its own
+        //    phase (staggered), so they oscillate against each other.
+        //  * Both swell (PUMP) on the beat.
+        //  * The overlap lens where their glow discs intersect
+        //    CHARGES bright — visual collision energy.
+        float beat = clamp(u_beat, 0.0, 1.0);
+        float pull = IL_TENSION * beat                 // beat fling
+                   - IL_SNAP * rms * rms;              // loud = attract
+        float sep = max(0.02 + 0.24 * (0.5 + 0.5 * sin(t * 0.7))
+                  + 0.25 * rms + pull, 0.03);
+        // elastic per-star tug, phases staggered so they oppose
+        float tugL = IL_TUGA * sin(t * IL_TUGF);
+        float tugR = IL_TUGA * sin(t * IL_TUGF + 3.14159);
+        cL = vec2((-sep + tugL) * u_aspect, tugL * 0.6);
+        cR = vec2(( sep + tugR) * u_aspect, tugR * 0.6);
+        baseR = 0.13 + 0.04 * rms + IL_PUMP * beat * rms;
+        float e = 0.3 + 0.7 * rms + 0.5 * beat;
         renderStar(p, u_st1, cL, e, face, t, baseR, paint);
         renderStar(p, u_st2, cR, e, face, t, baseR, paint);
+        // collision lens: where both discs overlap, charge bright
+        float dL = length(p - cL) - baseR * (0.75 + 0.5 * e);
+        float dR = length(p - cR) - baseR * (0.75 + 0.5 * e);
+        float both = max(-dL, 0.0) * max(-dR, 0.0);
+        paint += mix(u_st1, u_st2, 0.5)
+            * exp(-both * 60.0) * (IL_CHARGE * (0.4 + beat));
     } else if (mode < 2.5) {
         // CIRCLE GRID: aspect-corrected cell grid, round circles
         vec2 cellP = p * 6.0;
@@ -238,15 +301,44 @@ void main() {
         paint = max(paint, cc * max(m * (0.5 + lvl), rim * (0.3 + lvl)));
     } else {
         // CONCENTRIC: two overlapping ring stacks, offset centers,
-        // radii climbing with band levels
+        // radii climbing with band levels. The whole stack's base
+        // radius also breathes with steady audio: sustained rms
+        // expands the interior radius outward, quiet passages let it
+        // contract back (smoothed on CPU so it swells and wilts).
         for (int side = 0; side < 2; side++) {
             vec2 cc = (side == 0) ? vec2(-0.22 * u_aspect, 0.06)
                                   : vec2( 0.22 * u_aspect, -0.06);
             for (int k = 0; k < 5; k++) {
                 float lvl = u_ch[k];
-                float rk = 0.06 + 0.055 * float(k) * (1.0 + 0.3 * lvl);
+                // JUICY breathing: four stacked motion layers per ring
+                //  1. interior inflation (log-slide toward rim, env)
+                //  2. per-ring band modulation x3 (instant, punchy)
+                //  3. BEAT kick: each beat fires a pressure wave that
+                //     expands outward through the stack (ring k lags
+                //     by k*BRE_BEATLAG), like ripples on a pond
+                //  4. wobble: slow organic radius distortion from the
+                //     wave harmonics, so rings never sit perfectly
+                //     still even in sustained tones
+                float r0 = BRE_REST + 0.06 + 0.055 * float(k);
+                float lr0 = log(max(r0, 1e-4));
+                float lrim = log(BRE_RIM);
+                float lr = mix(lr0, lrim, u_env * BRE_PUSH);
+                float rk = exp(lr);
+
+                // beat pressure wave rippling outward through rings
+                float wavefront = u_beat * (1.0 - BRE_BEAT_DECAY
+                                            * float(k));
+                rk *= 1.0 + BRE_BEATKICK * wavefront;
+
+                // instant band punch (x3 gain — was 0.3)
+                rk *= 1.0 + 0.9 * lvl * BRE_PUNCH;
+
+                // organic wobble from wave harmonics
+                rk *= 1.0 + 0.06 * (sin(u_w1 + float(k) * 2.1)
+                                    + 0.6 * sin(u_w2 - float(k) * 1.3));
+
                 float d = abs(length(p - cc) - rk);
-                float glow = exp(-d * 60.0) * (0.35 + 1.1 * lvl);
+                float glow = exp(-d * 60.0) * (0.35 + 1.4 * lvl);
                 vec3 cc3 = (side == 0) ? u_st1 : u_st2;
                 paint = max(paint, cc3 * glow);
             }
@@ -274,6 +366,8 @@ class BinaryStarScene(Scene):
         super().__init__()
         self._wt = [0.0, 0.0, 0.0]
         self._ring = 0.0
+        self._breathe = 0.0    # concentric interior radius (breathing)
+        self._env = 0.0        # normalized 0..1 rms envelope feeding it
 
     def action_slot_label(self, slot):
         return "-"
@@ -301,6 +395,22 @@ class BinaryStarScene(Scene):
         self._wt[1] += dt * (1.3 + 9.0 * flux) * spin
         self._wt[2] += dt * (0.5 + 4.0 * bal * bal) * spin
         self._ring += dt * spin
+        # CONCENTRIC breathing: a slow attack/release envelope on rms
+        # (normalized 0..1). Steady audio pushes the interior radius
+        # outward toward BREATHE_MAX; softening lets it contract back
+        # to BREATHE_REST. Attack ~1.4 s tracks "steady" rather than
+        # transients; slower release (~2.2 s) so softening reads as a
+        # gentle wilt.
+        if rms > self._env * BREATHE_HOLD:
+            self._env += (rms - self._env) * min(dt / BREATHE_ATTAU, 1.0)
+        else:
+            self._env += (rms - self._env) * min(dt / BREATHE_RELTAU, 1.0)
+        self._env = min(max(self._env, 0.0), 1.0)
+        # u_breathe kept for compatibility with earlier uniform hookup
+        # (unused by the multiplicative shader path, which scales from
+        # u_env directly); u_env drives the breathing in the shader
+        self._breathe = (BREATHE_REST * BREATHE_MULT
+                         - BREATHE_REST) * self._env
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
@@ -333,6 +443,8 @@ class BinaryStarScene(Scene):
         self._set(prog, "u_w2", self._wt[1])
         self._set(prog, "u_w3", self._wt[2])
         self._set(prog, "u_ring", self._ring)
+        self._set(prog, "u_breathe", self._breathe)
+        self._set(prog, "u_env", self._env)
         # slot values passed as scalars — this moderngl build rejects
         # the array form of u_opt, so read them Python-side instead
         self._set(prog, "u_mode",

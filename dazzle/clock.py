@@ -14,6 +14,8 @@ import datetime
 import numpy as np
 import pyglet
 
+from .constants import USER_FONTS_DIR
+
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "assets", "fonts", "clock")
 
@@ -43,8 +45,8 @@ DEFAULTS = {
     "size_date": 100,          # % of base 32pt date size
     "kerning": 0,              # -100 .. +100, extra tracking px at 144pt
     "date_kerning": 0,         # -100 .. +100, extra tracking px, date row
-    "colon_x": 0,              # -20 .. +20 px, nudge the ':' horizontally
-    "colon_y": 0,              # -20 .. +20 px, nudge the ':' vertically
+    "colon_x": 0,              # -40 .. +40 px, nudge the ':' horizontally
+    "colon_y": 0,              # -40 .. +40 px, nudge the ':' vertically
     "hue_r": 100, "hue_g": 100, "hue_b": 100,   # 0..100 (%)
     "opacity": 100,            # 0..100 (%)
 }
@@ -106,30 +108,57 @@ def _family_from_ttf(path):
 _font_registry = None          # list of (family_name, path)
 
 def scan_fonts():
-    """Scan dazzle/assets/fonts/clock once, register each file with
-    pyglet, and build the menu list. Family name from the TTF name
-    table, or the filename minus extension when it can't be parsed."""
+    """Register clock fonts once and build the menu list. Sources:
+    the bundled dazzle/assets/fonts/clock AND the user font directory
+    DATA_DIR/user_fonts (same user-data root as screenshots/ and
+    visualizations/) — an additional, additive set on top of the
+    built-ins. Family name from the TTF name table, or the
+    filename minus extension when it can't be parsed. User fonts with
+    a family name identical to a bundled one take precedence (last
+    registration wins in freetype; the registry keeps the user path).
+    """
     global _font_registry
     if _font_registry is not None:
         return _font_registry
     reg = []
-    seen = set()
+    paths = []                      # bundled first ...
     if os.path.isdir(FONT_DIR):
-        for fn in sorted(os.listdir(FONT_DIR)):
-            if not fn.lower().endswith((".ttf", ".otf")):
-                continue
-            path = os.path.join(FONT_DIR, fn)
-            fam = _family_from_ttf(path) or os.path.splitext(fn)[0]
-            if fam in seen:
-                continue
-            try:
-                pyglet.font.add_file(path)
-            except Exception as e:
-                print("clock font not registered %s: %s" % (fn, e),
-                      flush=True)
-                continue
-            seen.add(fam)
-            reg.append((fam, path))
+        paths.extend(sorted(os.listdir(FONT_DIR)))
+    user_dir = USER_FONTS_DIR       # ... user last (wins duplicates)
+    user_paths = []
+    if os.path.isdir(user_dir):
+        for fn in sorted(os.listdir(user_dir)):
+            if fn.lower().endswith((".ttf", ".otf")):
+                user_paths.append(os.path.join(user_dir, fn))
+    def _add(path, fn):
+        fam = _family_from_ttf(path) or os.path.splitext(fn)[0]
+        try:
+            pyglet.font.add_file(path)
+        except Exception as e:
+            print("clock font not registered %s: %s" % (fn, e),
+                  flush=True)
+            return None
+        return fam
+    seen = set()
+    for fn in paths:
+        if not fn.lower().endswith((".ttf", ".otf")):
+            continue
+        path = os.path.join(FONT_DIR, fn)
+        fam = _add(path, fn)
+        if fam is None or fam in seen:
+            continue
+        seen.add(fam)
+        reg.append((fam, path))
+    for path in user_paths:
+        fam = _add(path, os.path.basename(path))
+        if fam is None:
+            continue
+        if fam in seen:
+            # user font replaces the bundled entry of the same family
+            reg = [(f, p) for (f, p) in reg if f != fam]
+        seen.add(fam)
+        reg.append((fam, path))
+    reg.sort(key=lambda t: t[0].lower())
     _font_registry = reg
     return reg
 
@@ -285,6 +314,7 @@ class ClockOverlay:
         self._blit = None            # (prog, quad, vao), built lazily
         self._family = _FALLBACK_FAMILY
         self._measure_cache = {}     # (ch, size) -> (cw, asc, desc)
+        self._font_cache = {}        # size -> loaded pyglet font
 
     def _ensure_blit(self, ctx):
         if self._blit is None:
@@ -303,27 +333,44 @@ class ClockOverlay:
             anchor_x=anchor_x, anchor_y="bottom")
 
     def _measure(self, ch, size, color):
-        """Glyph metrics, memoized per (char, size). The first call
-        per glyph draws a throwaway label to force layout (the FBO
-        must already be bound); afterwards rebuilds draw only the
-        final compose labels, so per-second allocation churn drops
-        sharply. No label pooling: pyglet Labels misbehave when
-        reused across rebuilds (stale vertex lists => garbled text).
+        """Glyph metrics, memoized per (char, size). Advances come
+        straight from the font's glyph table (glyph.advance), which is
+        exactly what pyglet's own text layout uses — proportional
+        fonts like Alata have wide bearings on M/m that lab.width on a
+        single-char label under-reports, making adjacent glyphs
+        overlap. The first call per font/size draws a throwaway label
+        to force layout (the FBO must already be bound); afterwards
+        rebuilds draw only the final compose labels. No label pooling:
+        pyglet Labels misbehave when reused across rebuilds (stale
+        vertex lists => garbled text).
         """
         key = (ch, size)
         hit = self._measure_cache.get(key)
         if hit is not None:
             return hit
-        lab = pyglet.text.Label(
-            ch, font_name=self._family, font_size=size, dpi=96,
-            x=0, y=0, color=color,
-            anchor_x="left", anchor_y="baseline")
-        lab.draw()          # forces layout (into the bound FBO)
-        cw = int(getattr(lab, "width", 0) or 0)
-        asc = int(getattr(lab, "ascent", 0) or size)
-        desc = int(getattr(lab, "descent", 0) or 0)
-        lab.delete()
-        res = (cw or int(size * 0.62), asc, desc)
+        # Get the loaded font object for this size (cached), then read
+        # the real glyph metrics from it.
+        fnt = self._font_cache.get(size)
+        if fnt is None:
+            fnt = pyglet.font.load(self._family, size=size, dpi=96)
+            self._font_cache[size] = fnt
+        try:
+            glyph = fnt.get_glyphs(ch)[0]
+            adv = int(getattr(glyph, "advance", 0) or 0)
+        except Exception:
+            adv = 0
+        if adv <= 0:
+            # Fallback: the old label-measure path.
+            lab = pyglet.text.Label(
+                ch, font_name=self._family, font_size=size, dpi=96,
+                x=0, y=0, color=color,
+                anchor_x="left", anchor_y="baseline")
+            lab.draw()          # forces layout (into the bound FBO)
+            adv = int(getattr(lab, "width", 0) or 0)
+            lab.delete()
+        asc = int(getattr(fnt, "ascent", 0) or size)
+        desc = int(getattr(fnt, "descent", 0) or 0)
+        res = (adv or int(size * 0.62), asc, desc)
         self._measure_cache[key] = res
         return res
 
@@ -508,14 +555,23 @@ class ClockOverlay:
         # poke outside the composition.
         row_w = max(comp_w, dw if date_items else 0)
 
-        # x: grow-from-corner anchoring (centered grows from center)
+        # x: grow-from-corner anchoring (centered grows from center).
+        # When the menu panel is open, the usable scene area ends at
+        # the panel's left edge — right/centered placements must stay
+        # fully left of it so the clock never overlaps the menu.
+        menu_rect = getattr(app, "_menu_rect", None)
+        x_right_limit = w
+        x_center_w = w
+        if menu_rect is not None:
+            x_right_limit = int(menu_rect[0])       # panel left edge
+            x_center_w = x_right_limit
         if placement.endswith("right"):
-            x_right = w - margin - edge
+            x_right = x_right_limit - margin - edge
             x_time = x_right - row_w
             x_date = x_right - (dw if date_items else 0)
         elif placement == "centered":
-            x_time = (w - row_w) // 2
-            x_date = (w - (dw if date_items else 0)) // 2
+            x_time = (x_center_w - row_w) // 2
+            x_date = (x_center_w - (dw if date_items else 0)) // 2
         else:
             x_time = margin + edge
             x_date = margin + edge
@@ -627,15 +683,13 @@ class ClockOverlay:
         preview = bool(getattr(app, "_clock_preview_active", False))
         if not cfg.get("visible") and not preview:
             return
-        # Live preview (clock settings in focus under the menu): show
-        # at bottom-left for editing — unless the user's own placement
-        # is already top-left, then leave it there. Overridden at draw
-        # time only; the saved config is never touched, so exiting the
-        # section restores the previous visibility/placement naturally.
-        if preview and cfg.get("placement") not in ("bottom-left",
-                                                    "top-left"):
-            cfg = dict(cfg)
-            cfg["placement"] = "bottom-left"
+        # Live preview (clock settings in focus under the menu): the
+        # clock renders at its REAL configured placement, clamped left
+        # of the open menu panel (via _menu_rect) so nothing overlaps
+        # the list — every corner previews where it will actually sit.
+        # Overridden at draw time only; the saved config is never
+        # touched, so exiting the section restores the previous
+        # visibility/placement naturally.
         # spec: the bottom-left clock hides while the HUD is visible;
         # every other placement is independent of the H toggle. The
         # preview ignores this rule (it's an editing aid).
@@ -649,7 +703,10 @@ class ClockOverlay:
                cfg.get("size_sub"), cfg.get("size_date"),
                cfg.get("hue_r"), cfg.get("hue_g"), cfg.get("hue_b"),
                cfg.get("opacity"), cfg.get("colon_x"),
-               cfg.get("colon_y"))
+               cfg.get("colon_y"),
+               # include the menu-open clamp so opening/closing the
+               # menu forces a reposition (avoids stale overlap)
+               bool(getattr(app, "_menu_rect", None)))
         if self._size != (w, h):
             self._size = (w, h)
             self._tex = None
@@ -658,6 +715,7 @@ class ClockOverlay:
                 or self._tex is None:
             if sig != self._sig:
                 self._measure_cache.clear()
+                self._font_cache.clear()
             self._last_sec = sec
             self._sig = sig
             try:

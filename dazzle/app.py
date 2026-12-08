@@ -84,12 +84,121 @@ FPS_COUNTER_ENABLED = True
 # per print — the window resets after each report).
 FPS_LOG_INTERVAL_S = 2.0
 
+_interrupt_deadline = None      # monotonic deadline for forced exit
+_interrupt_fd = None            # wakeup pipe (set_wakeup_fd)
+
+
+def _interrupt_watchdog(fd):
+    """Force-exit thread — the main line of defense when the main
+    thread is wedged in a native call (hung win.flip() vsync swap is
+    the observed case). Python signal handlers run only between
+    bytecodes, so a blocked main thread NEVER runs _on_sigint; but
+    CPython's C-level handler writes a byte to the wakeup fd on every
+    SIGINT regardless of main-thread state. Blocking on that fd here
+    makes Ctrl+C responsive even from deep inside a native call.
+
+    Countdown: first Ctrl+C arms FORCE_EXIT_AFTER_S (graceful chance);
+    each further SIGINT byte writes another byte to the fd and reads
+    as an immediate second press -> hard exit."""
+    import time as _t
+    import os as _os
+    import sys as _sys
+    import signal as _signal
+    global _shutdown_requested, _interrupt_deadline
+    sigint_byte = _signal.SIGINT.to_bytes(1, "little")
+    while True:
+        try:
+            b = _os.read(fd, 32)       # first SIGINT (non-blocking fd)
+        except (OSError, ValueError):
+            b = b"x"                    # fd closed at interpreter end
+        if not b:
+            _t.sleep(0.2)              # nothing pending: brief wait
+            continue
+        # set_wakeup_fd writes ONE BYTE PER SIGNAL, value = signal
+        # number: SIGCONT/SIGWINCH/etc. arrive at startup and during
+        # normal life (window resize, app activation) — only SIGINT is
+        # Ctrl+C. Filter here or every activation would "quit" the app.
+        # (iterating bytes yields ints; compare against the int value)
+        if not any(bb == _signal.SIGINT for bb in b):
+            continue
+        _shutdown_requested = True
+        if _interrupt_deadline is None:
+            _interrupt_deadline = _t.monotonic() + FORCE_EXIT_AFTER_S
+            print("Interrupted — shutting down. (press Ctrl+C again "
+                  "to force-exit immediately)", flush=True)
+            # keep draining: one more SIGINT before the deadline
+            # = force exit now (non-blocking fd: EAGAIN just means
+            # no second press yet — NOT a reason to abandon countdown)
+            dl = _interrupt_deadline
+            while _t.monotonic() < dl:
+                _t.sleep(0.2)
+                try:
+                    extra = _os.read(fd, 32)
+                except BlockingIOError:
+                    continue
+                except (OSError, ValueError):
+                    break
+                # only a genuine second SIGINT forces immediate exit
+                if any(bb == _signal.SIGINT for bb in extra):
+                    break
+            print("[exit] main thread unresponsive after interrupt — "
+                  "forcing exit.", flush=True)
+        else:
+            print("[exit] force exit requested.", flush=True)
+        try:
+            _sys.stdout.flush()
+            _sys.stderr.flush()
+        except Exception:
+            pass
+        _os._exit(130)      # conventional 128+SIGINT
+
+
+FORCE_EXIT_AFTER_S = 3.0
+
+
+def _install_interrupt_watchdog():
+    """Arm the fd-based interrupt watchdog (POSIX only — set_wakeup_fd
+    requires a real fd, which Windows' Ctrl+C emulation lacks; there
+    the signal-handler path still works). Returns True when armed."""
+    import signal
+    import threading
+    global _interrupt_fd
+    if not hasattr(signal, "set_wakeup_fd"):
+        return False
+    try:
+        r, w = -1, -1
+        r, w = os.pipe()
+        os.set_blocking(w, False)   # set_wakeup_fd requirement
+        os.set_blocking(r, False)   # watchdog polls, never blocks
+        signal.set_wakeup_fd(w)
+        threading.Thread(target=_interrupt_watchdog, args=(r,),
+                         daemon=True,
+                         name="dazzle-interrupt-watchdog").start()
+        _interrupt_fd = w   # keep the write end referenced
+        return True
+    except (OSError, ValueError) as e:
+        print("[exit] wakeup-fd watchdog unavailable (%r); falling "
+              "back to signal-handler mode" % (e,), flush=True)
+        return False
+
+
 def _on_sigint(signum, frame):
-    """Ctrl+C in the console: request a graceful shutdown instead of
-    raising KeyboardInterrupt (which can land mid-COM-call inside
-    pyglet's DirectWrite text renderer and spew a traceback)."""
-    global _shutdown_requested
+    """SIGINT handler — secondary path, only meaningful when the main
+    thread is actually executing bytecode (the wakeup-fd watchdog
+    handles the blocked-main-thread case). Marks graceful shutdown and
+    escalates to hard exit on repeat delivery.
+
+    IMPORTANT: when the fd watchdog is armed it owns the deadline;
+    this handler only flips the graceful flag (the watchdog reads the
+    same SIGINT via the wakeup fd and starts its own countdown)."""
+    global _shutdown_requested, _interrupt_deadline
     _shutdown_requested = True
+    if _interrupt_deadline is not None or _interrupt_fd is not None:
+        # watchdog owns escalation (armed) or is already counting down
+        return
+    _interrupt_deadline = time.monotonic() + FORCE_EXIT_AFTER_S
+    print("Interrupted — shutting down. (press Ctrl+C again to "
+          "force-exit immediately)", flush=True)
 
 
 def _restore_mirrors(app):
@@ -177,6 +286,7 @@ class App:
         self.decay = 0.95
         self.beat_flash = 0.6
         self.show_hud = bool(self.settings.get("show_hud", True))
+        self._menu_rect = None
         self.list_open = False
         self.list_sel = 0
         self.editor_open = False
@@ -206,6 +316,7 @@ class App:
         # overrides[i] = fine-tuned value or None (None = use modes[i])
         self.modes = []
         self.overrides = []
+        self.mode_locks = []
         self.sel_mode = 0
 
         # ---- global post-filters ----
@@ -385,6 +496,19 @@ class App:
     def on_window_resize(self, w, h):
         note_window_changed(self)
 
+    def _effective_fps_cap(self):
+        """Single source of truth for the pacer/vsync decision cap.
+
+        Priority: benchmark target (bench.bench_fps_cap, session-only,
+        NEVER persisted to settings) -> fps_unlocked -> fps_cap."""
+        bench = getattr(self, "bench", None)
+        target = getattr(bench, "fps_target", None) if bench else None
+        if target is not None:
+            return int(target)
+        if bool(self.settings.get("fps_unlocked", False)):
+            return None
+        return int(self.settings.get("fps_cap", 60) or 60)
+
     def apply_fps_limit(self):
         """Presentation pacing, re-run after a settings change or a
         monitor transition. Two mechanisms, with the driver's actual
@@ -401,8 +525,7 @@ class App:
         # perf tier cap override (low=30, medium=60, high=user setting)
         tier_cap = getattr(self, "perf", None) is not None \
             and self.perf.fps_cap
-        cap = None if bool(self.settings.get("fps_unlocked", False)) \
-            else int(self.settings.get("fps_cap", 60) or 60)
+        cap = self._effective_fps_cap()
         if tier_cap is not None and tier_cap is not False:
             cap = min(cap, int(tier_cap)) if cap else int(tier_cap)
         want_vsync = bool(self.settings.get("vsync", True))
@@ -468,6 +591,13 @@ class App:
         # pyglet's event loop, so pyglet.app.exit() is a no-op here.
         # Raise the flag the pump loop actually checks.
         self._quit_requested = True
+        # Instant visual exit: hide the window NOW, before the pump
+        # loop's final frame / teardown. The user perceives an
+        # immediate close; cleanup continues in the background.
+        try:
+            self.win.set_visible(False)
+        except Exception:
+            pass
         pyglet.app.exit()   # harmless; also covers a future switch
         return pyglet.event.EVENT_HANDLED
 
@@ -527,8 +657,8 @@ class App:
     def _snapshot_config(self, with_scene=False):
         return presets_mod.snapshot_config(self, with_scene)
 
-    def _apply_config(self, snap):
-        presets_mod.apply_config(self, snap)
+    def _apply_config(self, snap, respect_locks=False):
+        presets_mod.apply_config(self, snap, respect_locks)
 
     def _save_ss(self):
         presets_mod.save_ss(self)
@@ -725,6 +855,13 @@ class App:
         if not hasattr(self, "_perf"):
             self._perf = {}
         self.last_dt = dt
+        # ---- benchmark sweep (--bench / DAZZLE_BENCH env): steps the
+        # scene tour before this frame is rendered; dt of THIS frame
+        # belongs to the scene loaded last step, so step() runs first
+        # and the fresh scene's first measured frame is the NEXT call.
+        bench = getattr(self, "bench", None)
+        if bench is not None and bench.phase != bench.P_DONE:
+            bench.step(dt)
         # monitor transition: re-decide pacing once. Probing monitor
         # identity is a Win32 enumeration every call — throttle the
         # probe to 2 Hz instead of every frame. Drag-to-monitor
@@ -977,13 +1114,22 @@ class App:
             self.overlays.draw_confirm(self)
         elif self.editor_open:
             self.editor.draw()
+            # Publish the menu panel's screen rect so the clock can
+            # avoid drawing underneath it (issue: clock overlapped the
+            # open menu). Rect is (left, bottom, pw, ph) in GL px.
+            try:
+                self._menu_rect = self.editor._geom()
+            except Exception:
+                self._menu_rect = None
             self.overlays.draw_clock(self)   # clock live under the menu
         elif self.list_open:
             self.overlays.draw_list(self)
+            self._menu_rect = None
         else:
             if self.show_hud:
                 self.overlays.draw_hud(self, vals, scene_obj)
             self.overlays.draw_clock(self)
+            self._menu_rect = None
         # ---- screenshot (Ctrl+S / Cmd+S): the screen now holds the
         # fully composited frame (scene + filter + HUD/clock/toast
         # overlays), so the shot matches what's presented.
@@ -1064,6 +1210,17 @@ def run():
     app.load_index(app.vis_index, reseed=True)
     app.win.set_visible(True)
 
+    # ---- benchmark sweep (--bench / DAZZLE_BENCH env): after the
+    # initial load so the runner starts from a clean known state.
+    from . import bench as bench_mod
+    if bench_mod.active():
+        app.bench = bench_mod.BenchRunner(
+            app, per_scene=bench_mod.per_scene_seconds())
+        print("[bench] active — will sweep %d scene(s) then exit."
+              % len(app.bench.entries), flush=True)
+    else:
+        app.bench = None
+
     def frame(dt):
         try:
             if _shutdown_requested:
@@ -1077,11 +1234,25 @@ def run():
             # pyglet.clock.unschedule(frame)   # disabled while debugging
 
     # Ctrl+C: graceful shutdown instead of an asynchronous exception.
+    # The fd-based watchdog is the primary path (works even when the
+    # main thread is blocked inside win.flip()'s native swap); the
+    # SIGINT handler remains as the fallback for handler-mode.
     import signal
+    _watchdog_armed = False
+    try:
+        _watchdog_armed = _install_interrupt_watchdog()
+    except Exception as e:
+        print("[exit] watchdog install failed: %r" % (e,), flush=True)
+    # Always install the handler too: when the main thread is live it
+    # converts SIGINT into the graceful flag WITHOUT raising
+    # KeyboardInterrupt mid-render; when the main thread is blocked in
+    # native code the handler never runs and the watchdog is the only
+    # responder (by design).
     try:
         signal.signal(signal.SIGINT, _on_sigint)
     except (ValueError, OSError) as e:
-        print("SIGINT handler not installed (%s); Ctrl+C raises." % e)
+        if not _watchdog_armed:
+            print("SIGINT handler not installed (%s); Ctrl+C raises." % e)
 
     # SIGTERM: graceful shutdown. Delivers when launchd/the system asks
     # the app to quit (logout, `kill`, some Dock-quit flows) — without
@@ -1289,8 +1460,8 @@ def run():
             dt = now - prev
             prev = now
 
-            cap = None if bool(app.settings.get("fps_unlocked", False)) \
-                else int(app.settings.get("fps_cap", 60) or 60)
+            # ---- pacer cap: bench target wins, else user settings ----
+            cap = app._effective_fps_cap()
             # ---- fixed-cadence pacer ----
             # Frames are scheduled on an absolute grid: each deadline
             # is the previous deadline + interval, so per-frame
@@ -1383,6 +1554,11 @@ def run():
                 app.win.set_visible(False)
             except Exception:
                 pass
+            # bench sweep finished its tour: the report was already
+            # written by BenchRunner._finish().
+            if getattr(app, "bench", None) is not None \
+                    and app.bench.phase == app.bench.P_DONE:
+                print("[bench] clean exit confirmed.", flush=True)
     except KeyboardInterrupt:
         print("Interrupted — shutting down.", flush=True)
     finally:
@@ -1399,3 +1575,30 @@ def run():
             windowing_mod.mirror_close(app, name)
         persist_state(app, final=True)
         print("Settings saved.")
+        # ---- HARD EXIT (macOS) ----
+        # The macOS audio capture thread lives inside CoreAudio's
+        # realtime HAL. soundcard's recorder disposal races the HAL
+        # thread: after AudioUnit stop/dispose the converter callback
+        # can still fire against a torn-down _Resampler ("'_Resampler'
+        # object has no attribute 'todo'" spam) and a daemon thread
+        # parked in the HAL can wedge interpreter shutdown. Everything
+        # the process owes the outside world (settings, mirrors,
+        # audio state) is flushed ABOVE, so terminate without
+        # unwinding. Windows/Linux use the worker-process model and
+        # shut down cleanly; this guard is darwin-only.
+        if sys.platform.startswith("darwin"):
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os._exit(0)
+        # graceful path completed; cancel the force-exit watchdog
+        global _interrupt_deadline
+        _interrupt_deadline = None
+        if _interrupt_fd is not None:
+            try:
+                signal.set_wakeup_fd(-1)
+                os.close(_interrupt_fd)
+            except Exception:
+                pass

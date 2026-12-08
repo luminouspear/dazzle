@@ -303,7 +303,18 @@ class Scene:
                                      ("speed", "hue", "complexity", "glow")))
         self._set(prog, "u_ch", tuple(float(v) for v in app.channel_levels))
         self._set(prog, "u_amt", tuple(float(v) for v in app.channel_amounts))
-        self._set(prog, "u_opt", tuple(app.mode_uniforms()))
+        # u_opt upload: GLSL compilers trim a uniform array to the
+        # elements the shader actually reads (declared `float u_opt[8]`
+        # may expose array_length 6 when only u_opt[0..5] are used),
+        # and oversize uploads are rejected ("invalid uniform size"),
+        # silently killing all mode updates. Clamp to live array_length.
+        u_opt = prog.get("u_opt", None)
+        vals = app.mode_uniforms()
+        al = getattr(u_opt, "array_length", None) if u_opt is not None \
+            else None
+        if al is not None and len(vals) > al:
+            vals = vals[:al]
+        self._set(prog, "u_opt", tuple(vals))
         self._set(prog, "u_q", getattr(app, "perf", None).u_q
                   if hasattr(app, "perf") else 1.0)
     @classmethod

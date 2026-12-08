@@ -105,18 +105,25 @@ PAL_ID_DENIM = 1        # dusty blue / rust orange / slate (complementary)
 PAL_ID_OLIVE = 2        # sage / cream / terracotta (70s poster)
 PAL_ID_DUO = 3          # monochrome: deep / mid / pale of one hue
 PAL_ID_SEPIA = 4        # mustard / brick warm duotone
+PAL_ID_VIBRANT = 5      # electric lime / hot pink / azure (max saturation)
+PAL_ID_PASTEL = 6       # mint / peach / lavender (high value, soft sat)
+PAL_ID_SORBET = 7       # coral / lemon / sky (pastel-leaning primaries)
 PALETTES = [
     [(0.87, 0.75, 0.75), (0.13, 0.75, 0.75), (0.52, 0.75, 0.75)],
     [(0.58, 0.55, 0.55), (0.06, 0.65, 0.60), (0.62, 0.30, 0.75)],
     [(0.28, 0.45, 0.55), (0.12, 0.35, 0.85), (0.03, 0.60, 0.55)],
     [],                                        # DUO: generated at roll
     [(0.12, 0.70, 0.70), (0.02, 0.60, 0.50), (0.02, 0.60, 0.50)],
+    [(0.33, 1.00, 0.95), (0.90, 1.00, 0.95), (0.55, 1.00, 0.95)],
+    [(0.40, 0.55, 0.92), (0.07, 0.50, 0.92), (0.75, 0.45, 0.92)],
+    [(0.99, 0.70, 0.85), (0.16, 0.75, 0.85), (0.55, 0.65, 0.85)],
 ]
 DUO_V_STEPS = (0.35, 0.60, 0.85)   # deep / mid / pale tone ladder
 DUO_S_RANGE = (0.45, 0.70)         # muted saturation range for DUO
 PAL_NAMES = {PAL_ID_TRIAD: "TRIAD", PAL_ID_DENIM: "DENIM",
              PAL_ID_OLIVE: "OLIVE", PAL_ID_DUO: "DUO",
-             PAL_ID_SEPIA: "SEPIA"}
+             PAL_ID_SEPIA: "SEPIA", PAL_ID_VIBRANT: "VIBRANT",
+             PAL_ID_PASTEL: "PASTEL", PAL_ID_SORBET: "SORBET"}
 
 # --- backdrop ---
 BG_V_CANDY = 0.10       # candy backdrop darkness (same palette hues)
@@ -483,7 +490,6 @@ class DotsScene(Scene):
         # always exactly 3 anchors for the u_anchors[3] uniform
         while len(self.anchors) < 3:
             self.anchors.append(self.anchors[-1])
-
     def _roll_scroll_dir(self):
         ang = random.random() * 2.0 * math.pi
         self.scroll_dir = (math.cos(ang), math.sin(ang))

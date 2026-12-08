@@ -69,14 +69,14 @@ MAX_BRIGHT = 0.90     # mandatory clamp ceiling
 OPTS = standard_opts(
     MODE("TONE", ["MOODY", "NORMAL", "BRIGHT", "BLAZE"],
          [0.0, 1.0, 2.0, 3.0]),
-    COLOR(),
-    BACKGROUND("EDGE", ["FLUSH", "THIN", "GUTTER", "OUTLINE"],
-               [0.0, 1.0, 2.0, 3.0]),
-    RESPONSIVENESS(),
-    contextual("SKEW", ["NONE", "LEAN X", "LEAN Y", "TRAPEZOID"],
-               [0.0, 1.0, 2.0, 3.0]),
-    contextual("CAMERA", ["STATIC", "DRIFT", "ORBIT", "PULSE"],
-               [0.0, 1.0, 2.0, 3.0]),
+    color=COLOR(),
+    background=BACKGROUND("EDGE", ["FLUSH", "THIN", "GUTTER", "OUTLINE"],
+                          [0.0, 1.0, 2.0, 3.0]),
+    responsiveness=RESPONSIVENESS(),
+    extra4=contextual("SKEW", ["NONE", "LEAN X", "LEAN Y", "TRAPEZOID"],
+                      [0.0, 1.0, 2.0, 3.0]),
+    extra5=contextual("CAMERA", ["STATIC", "DRIFT", "ORBIT", "PULSE"],
+                      [0.0, 1.0, 2.0, 3.0]),
 )
 
 # GLSL-side constants: Python tuning dials injected as #defines so the

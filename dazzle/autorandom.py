@@ -118,8 +118,10 @@ def auto_fire(app, reason, hop_pref=False):
         if slots and random.choice([True, False]):
             slot = random.choice(slots)
             app._preset_cursor = slot
+            # auto path: locked slots keep their live values
             app._apply_config(
-                app._preset_store()[app._preset_key()][str(slot)])
+                app._preset_store()[app._preset_key()][str(slot)],
+                respect_locks=True)
             app.preset_toast("AUTO(%s) -> PRESET %d" % (reason, slot))
         else:
             app.randomize_config()

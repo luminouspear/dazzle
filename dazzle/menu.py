@@ -36,6 +36,7 @@ from .editor_theme import LEGENDS         # legends
 from . import logo as LOGO                # dazzle-logo.ans renderer
 from .editor_grid import make_label
 from .constants import (APP_NAME, APP_VERSION, MAX_PARTS, N_GROUPS,
+                        USER_FONTS_DIR,
                         PARAM_SPEC, PART_TYPES)
 
 # ---- defaults (constructor / settings can override) ----
@@ -125,7 +126,7 @@ SCROLL_TOP_PAD = 1
 
 # ---- scrollbar dials ----
 SCROLLBAR_COL = -3
-SCROLLBAR_X_OFFSET = 0
+SCROLLBAR_X_OFFSET = 8
 SCROLLBAR_W = 1
 SCROLLBAR_H = 1
 SB_ROW_GAP = 0.0
@@ -201,6 +202,7 @@ SETUP_CONTENT = [
     ("ctl", "bold", "tog"),
     ("text", "@gpu_status", None),
     ("section", "audio"),
+    ("choice", "audio source", None),
     ("text", "@audio_status", None),
     ("section", "playback"),
     ("choice", "auto-random", None),
@@ -400,6 +402,7 @@ class Menu:
         self._cw = None
         self._key = None
         self._label_cache = {}
+        self._label_cache_meta = {}   # measured-text-width cache
 
         # ---- offscreen texture cache (whole-menu repaint at 60 Hz) --
         self._menu_tex = None
@@ -514,9 +517,64 @@ class Menu:
     def _audio_devices(self):
         try:
             import soundcard as sc
+            try:
+                from .audio import _normalize_source
+                mode = _normalize_source(
+                    self.app.settings.get("audio_source"))
+            except Exception:
+                mode = "auto"
+            if mode == "input":
+                return [m.name for m in
+                        sc.all_microphones(include_loopback=False)]
             return [s.name for s in sc.all_speakers()]
         except Exception:
             return []
+
+    def _audio_source_failed(self):
+        """True when the tap is serving zeros because the requested
+        source mode could not be satisfied (used for the
+        'input (no audio)' style status suffix)."""
+        try:
+            tap = getattr(self.app, "tap", None)
+            if tap is None:
+                return True
+            if not getattr(tap, "_ever_got_data", False):
+                return True        # nothing since last spawn
+            return False
+        except Exception:
+            return True
+
+    def _audio_status(self):
+        """Report the actual sample rate the audio tap captured from
+        the running source (not the nominal device rate), plus which
+        capture source is active and any failure state."""
+        tap = getattr(self.app, "tap", None)
+        try:
+            if tap is None or getattr(tap, "dead", False):
+                return "\u25cb unavailable"
+            # which source is the pipeline actually using?
+            try:
+                from .audio import _normalize_source
+                src_mode = _normalize_source(
+                    self.app.settings.get("audio_source"))
+            except Exception:
+                src_mode = "auto"
+            no_data = not getattr(tap, "_ever_got_data", False)
+            sr = getattr(tap, "sample_rate", 0) or 0
+            src_sr = getattr(tap, "source_sample_rate", None)
+            rate = ("%dHz (source %dHz)" % (sr, src_sr) if src_sr
+                    else "%dHz" % sr)
+            if src_mode == "input":
+                if no_data:
+                    return "\u25cb input (no audio)"
+                return "\u25cf input  %s" % rate
+            if no_data:
+                return ("\u25cb output (no audio) — mic fallback "
+                        "unavailable" if src_mode == "output" else
+                        "\u25cb auto: no audio source available")
+            return "\u25cf running %s" % rate
+        except Exception:
+            return "\u25cb unavailable"
 
     def _bind_lines(self):
         """One focusable bind row per live binding (from keybinds.py),
@@ -561,6 +619,13 @@ class Menu:
                 opts = ["off"]
             cur = getattr(self.app, "auto_mode", "off")
             return (opts.index(cur) if cur in opts else 0, opts)
+        if label == "audio source":
+            from .audio import _normalize_source
+            mode = _normalize_source(
+                self.app.settings.get("audio_source"))
+            opts = ["AUTO (OUTPUT)", "OUTPUT", "INPUT"]
+            idx = {"auto": 0, "output": 1, "input": 2}.get(mode, 0)
+            return (idx, opts)
         if label == "audio device":
             names = self._audio_devices()
             setting = self.app.settings.get("audio_device") or ""
@@ -678,6 +743,21 @@ class Menu:
         elif label == "menu font size":
             self.set_font_size(FONT_CHOICES[nxt])
             return
+        elif label == "audio source":
+            from .audio import _normalize_source
+            mode = _normalize_source(
+                self.app.settings.get("audio_source"))
+            nxt = {"auto": ["output", "input"],
+                   "output": ["input", "auto"],
+                   "input": ["auto", "output"]}[mode][
+                       0 if delta > 0 else 1]
+            self.app.settings["audio_source"] = nxt
+            self.app.persist_state()
+            if getattr(self.app, "tap", None) is not None:
+                try:
+                    self.app.tap._spawn_worker()
+                except Exception:
+                    pass
         elif label == "audio device":
             self.app.settings["audio_device"] = opts[nxt]
             self.app.persist_state()
@@ -806,7 +886,7 @@ class Menu:
                 from . import clock as _cm
                 _v = _cm.get_cfg(app).get(
                     "colon_x" if label.endswith("x") else "colon_y", 0)
-                return max(0.0, min(1.0, (_v + 20) / 40.0))
+                return max(0.0, min(1.0, (_v + 40) / 80.0))
             key = _CLOCK_KEYS.get(label)
             if key:
                 from . import clock as clock_mod
@@ -831,7 +911,7 @@ class Menu:
             from . import clock as clock_mod
             clock_mod.set_value(
                 self.app, key,
-                int(round((max(0.0, min(1.0, frac)) * 40.0) - 20.0)))
+                int(round((max(0.0, min(1.0, frac)) * 80.0) - 40.0)))
             self._content_cache.pop("scene", None)
             self.touch()
             return
@@ -1070,6 +1150,35 @@ class Menu:
     def _pad_px(self):
         self._measure_font()
         return getattr(self, "_label_pad", 0.0)
+
+    def _text_width_px(self, text):
+        """Measured pixel width of a string at the menu font size.
+        Used for right-aligned header text where column-count math
+        under-estimates real glyph advances and lets the string tail
+        bleed over the right frame."""
+        self._measure_font()
+        if not text:
+            return 0.0
+        key = ("_tw", text, self._font_size)
+        w = self._label_cache_meta.get(key)
+        if w is not None:
+            return w
+        lab = None
+        try:
+            lab = make_label(text, self._font_size, -4000, -4000,
+                             (0, 0, 0, 0))
+            lab.draw()
+            w = float(getattr(lab, "width", 0) or 0)
+        except Exception:
+            w = float(len(text)) * self._cw
+        finally:
+            if lab is not None:
+                try:
+                    lab.delete()
+                except Exception:
+                    pass
+        self._label_cache_meta[key] = w
+        return w
 
     # ---------- text placement ----------
     def cols(self, pw):
@@ -1356,10 +1465,10 @@ class Menu:
                           self._choice_info("clock font")))
             lines.append(("ctl", "clock colon x",
                           ("bar", max(0.0, min(1.0,
-                              (cfg.get("colon_x", 0) + 20) / 40.0)))))
+                              (cfg.get("colon_x", 0) + 40) / 80.0)))))
             lines.append(("ctl", "clock colon y",
                           ("bar", max(0.0, min(1.0,
-                              (cfg.get("colon_y", 0) + 20) / 40.0)))))
+                              (cfg.get("colon_y", 0) + 40) / 80.0)))))
             lines.append(("ctl", "clock scale",
                           ("bar", max(0.0, min(1.0,
                               (cfg["scale"] - 0.25) / 1.47)))))
@@ -1394,9 +1503,10 @@ class Menu:
                           "clock.save_default"))
             lines.append(("btn", "load default clock",
                           "clock.load_default"))
-        lines.append(("text",
-                      "* additional fonts can be loaded at "
-                      "dazzle/assets/fonts/clock", None))
+        note = ("* additional fonts can be loaded at "
+                "%s" % USER_FONTS_DIR)
+        for ln in wrap_text(note, self._doc_wrap_width(), max_lines=3):
+            lines.append(("text", ln, None))
         return lines
 
     def _scene_set_decay(self, v):
@@ -1730,7 +1840,21 @@ class Menu:
         f = self.focus
         while True:
             nf = f + delta
-            if nf < 0 or nf >= n:
+            if nf >= n:
+                # Bottom of the list wraps to the FIRST focusable
+                # item (not the tabs — that made DOWN on the last row
+                # feel like a jump to the header). Top behavior is
+                # unchanged: UP past the first item still reaches the
+                # tab row.
+                for idx, ln in enumerate(lines):
+                    if self._focusable(ln):
+                        self.focus = idx
+                        self._focus_dirty = True
+                        self.touch()
+                        return
+                self.touch()
+                return
+            if nf < 0:
                 self.focus = -2 if has_subtab else -1
                 self._focus_dirty = True
                 self.touch()
@@ -1868,30 +1992,52 @@ class Menu:
         # ---- header row ----
         scene_name = str(self.app.vis.get("name", "?"))
         ver_text = "%s v%s" % (APP_NAME, APP_VERSION)
-        rcol = max(0, col_right(ncols, len(ver_text)))
+        # Right-anchor the version string with pyglet's own layout
+        # (anchor_x="right"): the text's right edge lands exactly at
+        # one cell (INSET_RIGHT) inside the right frame. No width
+        # measurement involved, so the tail can neither bleed over the
+        # frame nor be mis-positioned by a bad advance estimate.
+        ver_x = left + pw - wall - INSET_RIGHT * cw
+        ver_y = self._row_y(bottom, ph, wall, ch, HEADER_ROW)
+        # The scene name keeps column layout; constrain it so it can
+        # never run into the version text (reserve len+1 cells).
+        ver_cols = len(ver_text) + 1
         lcol = col_left()
-        avail = rcol - lcol - 2
+        avail = ncols - INSET_RIGHT - ver_cols - lcol - 2
         if len(scene_name) > avail:
             scene_name = scene_name[:max(1, avail - 1)] + "\u2026"
         self.put(scene_name, HEADER_ROW, lcol, (240, 234, 255),
                  left, wall, bottom, ph, wall, ch, bold=True)
-        self.put(ver_text, HEADER_ROW, rcol, (110, 106, 130),
-                 left, wall, bottom, ph, wall, ch)
+        _lab = pyglet.text.Label(
+            ver_text, font_size=self._font_size, x=ver_x, y=ver_y,
+            color=(110, 106, 130), dpi=96,
+            font_name="Sometype Mono",
+            anchor_x="right", anchor_y="center")
+        _lab.draw()
+        _lab.delete()
 
         # ---- tab row (fixed) ----
         self._tab_layout(left, bottom, pw, ph, wall)
         for (text, tx, ty, active) in self._tab_labels:
             if active:
                 shift = TAB_BAND_SHIFT * cw
+                # When the tab ROW itself has keyboard focus (LEFT/
+                # RIGHT moves between tabs, UP leaves the row), dim
+                # the active tab's band so focus location is obvious.
+                # Once focus moves into the content list, the band
+                # returns to its normal brightness.
+                band_col = (S.TAB_FOCUSED_BAND
+                            if self.focus == -1
+                            else S.STYLE_TAB_ACTIVE[1])
                 pyglet.shapes.Rectangle(
                     tx - TAB_BAND_PAD * cw + shift, ty - ch * 0.6,
                     len(text) * cw + 2 * TAB_BAND_PAD * cw,
                     ch * 1.2,
-                    S.STYLE_TAB_ACTIVE[1]).draw()
+                    band_col).draw()
+            tab_col = (S.STYLE_TAB_ACTIVE[0] if active
+                       else S.STYLE_TAB[0])
             self._cached_label(
-                text, self._font_size, tx, ty,
-                S.STYLE_TAB_ACTIVE[0] if active
-                else S.STYLE_TAB[0]).draw()
+                text, self._font_size, tx, ty, tab_col).draw()
 
         # ---- ABOUT: DAZZLE logo (fixed, above the container) ----
         container_top = CONTAINER_TOP_ROW
@@ -1936,17 +2082,20 @@ class Menu:
             for (name, text), wcols in zip(labels, widths):
                 active = name == self.subtab
                 if active:
+                    band_col = (S.TAB_FOCUSED_BAND
+                                if self.focus == -2
+                                else S.STYLE_TAB_ACTIVE[1])
                     pyglet.shapes.Rectangle(
                         x - SUBTAB_BAND_PAD * cw
                         + SUBTAB_BAND_SHIFT * cw,
                         row_y - ch * 0.6,
                         wcols + 2 * SUBTAB_BAND_PAD * cw,
                         ch * 1.2,
-                        S.STYLE_TAB_ACTIVE[1]).draw()
+                        band_col).draw()
+                tab_col = (S.STYLE_TAB_ACTIVE[0] if active
+                           else S.STYLE_TAB[0])
                 self._cached_label(
-                    text, self._font_size, x, row_y,
-                    S.STYLE_TAB_ACTIVE[0] if active
-                    else S.STYLE_TAB[0]).draw()
+                    text, self._font_size, x, row_y, tab_col).draw()
                 self._subtab_rects.append(
                     (name, x, row_y - ch * 0.6, wcols, ch * 1.2))
                 x += wcols + SUBTAB_GAP * cw
@@ -1980,10 +2129,13 @@ class Menu:
                 off = int(self.wheel_scroll)
         # ---- scrollbar: persistent rect pool (FIX: no per-frame
         #      Rectangle allocations; pool created once, mutated) ----
+        # Thumb geometry: FRACTIONAL mapping. off ranges 0..max_off,
+        # which can exceed the track's row count many times over, so
+        # absolute off*ch positioning pegged the thumb at the bottom
+        # long before the list ended. Map off/max_off onto the track
+        # instead; thumb height = view/n share of the track.
         if max_off > 0:
-            tpos = int(off * ch)
-            thumb_rows = max(SCROLLBAR_H,
-                             int(view * view / max(1, n)))
+            frac = off / float(max_off)
             if SB_ROW_GAP < 0.0:
                 seg_h = ch * (1.0 + abs(SB_ROW_GAP))
             elif SB_ROW_GAP > 0.0:
@@ -1998,13 +2150,17 @@ class Menu:
             sb_w = cw * SCROLLBAR_W
             track_top = top_row + SCROLLBAR_TOP_GAP
             n_rows = bot_row - track_top + 1
+            thumb_rows = max(SCROLLBAR_H,
+                             int(round(n_rows * view / float(n))))
+            travel = max(0, n_rows - thumb_rows)
+            thumb_start = track_top + int(round(frac * travel))
             while len(self._sb_pool) < n_rows:
                 self._sb_pool.append(pyglet.shapes.Rectangle(
                     sb_x, 0, sb_w, seg_h, SB_TRACK_COL))
             for r in range(n_rows):
                 rect = self._sb_pool[r]
-                i = r * int(ch)
-                is_thumb = tpos <= i < tpos + thumb_rows * int(ch)
+                is_thumb = thumb_start <= (track_top + r) \
+                    < thumb_start + thumb_rows
                 col = SB_THUMB_COL if is_thumb else SB_TRACK_COL
                 ry = self._row_y(bottom, ph, wall, ch, track_top + r)
                 rect.x = sb_x

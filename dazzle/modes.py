@@ -31,8 +31,10 @@ def sync_modes_to_vis(app):
         stored = app.vis.get("modes", {}) or {}
     mode_idx = stored.get("indices", [])
     overrides = stored.get("overrides", [])
+    locks = stored.get("locks", [])
     app.modes = []
     app.overrides = []
+    app.mode_locks = []
     for i, opt in enumerate(o):
         n = len(opt["values"])
         idx = mode_idx[i] if isinstance(mode_idx, list) and \
@@ -46,6 +48,9 @@ def sync_modes_to_vis(app):
             i < len(overrides) else None
         app.overrides.append(ov if isinstance(ov, (int, float))
                              else None)
+        lk = locks[i] if isinstance(locks, list) and \
+            i < len(locks) else False
+        app.mode_locks.append(bool(lk))
     app.sel_mode = 0
 
 
@@ -68,6 +73,8 @@ def modes_write(app):
         "indices": list(app.modes),
         "overrides": [round(x, 4) if isinstance(x, (int, float))
                       else None for x in app.overrides],
+        "locks": [bool(x) for x in getattr(app, "mode_locks", [])
+                  or [False] * len(app.modes)],
     }
     key = os.path.basename(app.current_path) if app.current_path else None
     if key:
@@ -126,6 +133,27 @@ def cycle_mode(app, slot, direction=1):
     modes_write(app)
 
 
+def toggle_lock(app, slot):
+    """CTRL+Q/W/E/R/T/Y: lock/unlock option `slot`. A locked slot is
+    pinned at its current index/override: the randomizer and the
+    auto-randomizer leave it untouched (both fill the UNLOCKED slots
+    around it). Locks are per-scene, persisted in the scene's
+    mode_config record, and never break auto-random."""
+    o = opts(app)
+    if slot >= len(o):
+        return False
+    while len(getattr(app, "mode_locks", [])) < len(o):
+        app.mode_locks.append(False)
+    app.mode_locks[slot] = not app.mode_locks[slot]
+    app.sel_mode = slot
+    modes_write(app)          # persists indices+overrides+locks
+    state = "LOCKED" if app.mode_locks[slot] else "UNLOCKED"
+    app.preset_toast("(%s) %s: %s"
+                     % ("QWERTY"[slot] if slot < 6 else str(slot + 1),
+                        o[slot].get("name", "?"), state))
+    return True
+
+
 def mode_adjust(app, sign):
     """UP/DOWN on the selected option: fine-tune if tunable.
     Returns True if the value changed (so the caller persists)."""
@@ -151,12 +179,22 @@ def mode_adjust(app, sign):
 def randomize_config(app):
     """` : random scene configuration — random preset per option
     slot (tunable slots get a random override within range), and
-    a random filter from the full list."""
+    a random filter from the full list. LOCKED slots (CTRL+QWERTY)
+    keep their current index/override; only unlocked slots roll."""
     import random as _random
     o = opts(app)
+    locks = getattr(app, "mode_locks", []) or []
+    old_modes = list(app.modes)
+    old_overrides = list(app.overrides)
     app.modes = []
     app.overrides = []
-    for opt in o:
+    for i, opt in enumerate(o):
+        if i < len(locks) and locks[i]:
+            # locked: pin current state (mode index AND override)
+            app.modes.append(old_modes[i] if i < len(old_modes) else 0)
+            app.overrides.append(old_overrides[i]
+                                 if i < len(old_overrides) else None)
+            continue
         app.modes.append(_random.randrange(max(len(opt["values"]), 1)))
         if opt.get("tunable"):
             lo = opt.get("lo", min(opt["values"]))
@@ -168,5 +206,7 @@ def randomize_config(app):
     app.settings["filter"] = app.filter_index
     modes_write(app)
     app.clear_canvas()
-    app.preset_toast("RANDOM CONFIG (%s)"
-                     % app.filters.filter_name(app.filter_index))
+    n_locked = sum(1 for i in range(len(o)) if i < len(locks) and locks[i])
+    app.preset_toast("RANDOM CONFIG (%s)%s"
+                     % (app.filters.filter_name(app.filter_index),
+                        "  [%d locked]" % n_locked if n_locked else ""))

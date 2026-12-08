@@ -655,33 +655,33 @@ def smoke_test():
 
 
 # --------------------------------------------------------------------
-# Zip for distribution (keeps +x bits; Finder-unzippable)
+# DMG for distribution (compressed disk image; preserves symlinks and
+# resource forks inside the filesystem, immune to unzip mangling)
 # --------------------------------------------------------------------
 
-def zip_app():
-    """Zip via `ditto`, preserving SYMLINKS and resource forks.
+def make_dmg():
+    """Package the .app as a compressed DMG via hdiutil.
 
-    The bundle contains symlinks (Python.framework/Versions/Current at
-    minimum) that are part of the codesigned seal. The previous
-    zipfile/os.walk implementation DROPPED every symlink (os.walk never
-    yields symlinks as files), so the distributed zip unzipped to an
-    app whose seal was broken — macOS reported "'dazzle.app' is
-    damaged and can't be opened" (codesign: 'a sealed resource is
-    missing or invalid: Versions/Current'). ditto stores symlinks as
-    symlinks and is the macOS-canonical way to archive .app bundles.
+    Replaces the ditto zip. Rationale: a zip is an *archive* format —
+    expansion (Finder, Archive Utility, non-macOS extractors) can drop
+    or flatten the symlinks that the codesigned seal depends on (the
+    Versions/Current incident on 2026-12-06). A DMG is a filesystem
+    *image*: the bundle is mounted verbatim, symlinks and xattrs
+    intact, so the seal cannot be broken by extraction. hdiutil is
+    stock macOS; no extra tooling.
     """
-    zpath = os.path.join(DIST, "dazzle-macos.zip")
-    if os.path.exists(zpath):
-        os.remove(zpath)
+    dpath = os.path.join(DIST, "dazzle-macos.dmg")
+    if os.path.exists(dpath):
+        os.remove(dpath)
     rc = subprocess.run(
-        ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent",
-         APP, zpath],
+        ["hdiutil", "create", "-volname", "Dazzle", "-srcfolder", APP,
+         "-ov", "-format", "UDZO", dpath],
         capture_output=True, text=True)
     if rc.returncode != 0:
-        raise RuntimeError("ditto zip failed: %s%s"
+        raise RuntimeError("hdiutil create failed: %s%s"
                            % (rc.stdout, rc.stderr))
-    print("OK: %s" % zpath)
-    return zpath
+    print("OK: %s" % dpath)
+    return dpath
 
 
 def reset_tcc_entries(bundle_ids=("net.dazzle.visualizer",
@@ -736,7 +736,7 @@ def main():
     if not ns.skip_smoke:
         smoke_test()
     if not ns.app_only:
-        zip_app()
+        make_dmg()
     print("done.")
 
 

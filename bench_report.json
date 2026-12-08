@@ -1,0 +1,220 @@
+{
+  "generated": "2026-12-08 09:08:19",
+  "resolution": "2560x979",
+  "perf_tier": "medium",
+  "fps_unlocked_during_run": true,
+  "dwell_s": 8.0,
+  "warmup_s": 2.0,
+  "fps_target": null,
+  "mode_test": {
+    "slot_letter": "Q",
+    "slot_index": 0,
+    "values": [
+      0.0,
+      1.0,
+      2.0,
+      3.0,
+      4.0
+    ]
+  },
+  "variation_period_s": 2.0,
+  "variation_plan": [
+    {
+      "mode_slot_indexes": [
+        4,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "filter_index": 0,
+      "hud": true,
+      "clock": false
+    },
+    {
+      "mode_slot_indexes": [
+        4,
+        0,
+        0,
+        1,
+        1,
+        5
+      ],
+      "filter_index": 1,
+      "hud": false,
+      "clock": true
+    },
+    {
+      "mode_slot_indexes": [
+        4,
+        1,
+        2,
+        0,
+        0,
+        1
+      ],
+      "filter_index": 2,
+      "hud": true,
+      "clock": false
+    },
+    {
+      "mode_slot_indexes": [
+        4,
+        1,
+        1,
+        1,
+        0,
+        3
+      ],
+      "filter_index": 3,
+      "hud": false,
+      "clock": true
+    },
+    {
+      "mode_slot_indexes": [
+        4,
+        1,
+        3,
+        1,
+        1,
+        3
+      ],
+      "filter_index": 4,
+      "hud": true,
+      "clock": false
+    }
+  ],
+  "frame_budget_ms": 16.67,
+  "audio": "music playing",
+  "note": "avg_frame_ms is the honest comparison metric; avg_fps saturates vsync. cpu_sim/bind/draw EMAs come from the app's own perf HUD.",
+  "results": [
+    {
+      "lib_name": "builtin05_pipe_dreams [Q=SPARSE]",
+      "vis_name": "builtin05_pipe_dreams [Q=SPARSE]",
+      "scene_id": "?",
+      "frames": 867,
+      "avg_frame_ms": 9.228,
+      "p95_frame_ms": 15.661,
+      "p99_frame_ms": 19.49,
+      "max_frame_ms": 118.0,
+      "min_frame_ms": 3.152,
+      "avg_fps": 108.4,
+      "ema_cpu_sim_ms": 0.13,
+      "ema_bind_ms": 2.465,
+      "ema_draw_ms": 0.071,
+      "ema_filter_ms": 0.111,
+      "ema_blit_ms": 0.034,
+      "frames_over_16ms": 0,
+      "frames_over_33ms": 0,
+      "resolution": "2560x979"
+    },
+    {
+      "lib_name": "builtin05_pipe_dreams [Q=AIRY]",
+      "vis_name": "builtin05_pipe_dreams [Q=AIRY]",
+      "scene_id": "?",
+      "frames": 881,
+      "avg_frame_ms": 9.085,
+      "p95_frame_ms": 14.669,
+      "p99_frame_ms": 20.163,
+      "max_frame_ms": 38.527,
+      "min_frame_ms": 3.261,
+      "avg_fps": 110.1,
+      "ema_cpu_sim_ms": 0.134,
+      "ema_bind_ms": 2.831,
+      "ema_draw_ms": 0.067,
+      "ema_filter_ms": 0.104,
+      "ema_blit_ms": 0.034,
+      "frames_over_16ms": 0,
+      "frames_over_33ms": 0,
+      "resolution": "2560x979"
+    },
+    {
+      "lib_name": "builtin05_pipe_dreams [Q=PACKED]",
+      "vis_name": "builtin05_pipe_dreams [Q=PACKED]",
+      "scene_id": "?",
+      "frames": 915,
+      "avg_frame_ms": 8.746,
+      "p95_frame_ms": 12.83,
+      "p99_frame_ms": 25.801,
+      "max_frame_ms": 95.193,
+      "min_frame_ms": 3.506,
+      "avg_fps": 114.3,
+      "ema_cpu_sim_ms": 0.084,
+      "ema_bind_ms": 3.031,
+      "ema_draw_ms": 0.064,
+      "ema_filter_ms": 0.101,
+      "ema_blit_ms": 0.031,
+      "frames_over_16ms": 0,
+      "frames_over_33ms": 0,
+      "resolution": "2560x979"
+    },
+    {
+      "lib_name": "builtin05_pipe_dreams [Q=MAZE]",
+      "vis_name": "builtin05_pipe_dreams [Q=MAZE]",
+      "scene_id": "?",
+      "frames": 913,
+      "avg_frame_ms": 8.763,
+      "p95_frame_ms": 12.854,
+      "p99_frame_ms": 22.035,
+      "max_frame_ms": 33.082,
+      "min_frame_ms": 3.875,
+      "avg_fps": 114.1,
+      "ema_cpu_sim_ms": 0.072,
+      "ema_bind_ms": 3.546,
+      "ema_draw_ms": 0.075,
+      "ema_filter_ms": 0.114,
+      "ema_blit_ms": 0.034,
+      "frames_over_16ms": 0,
+      "frames_over_33ms": 0,
+      "resolution": "2560x979"
+    },
+    {
+      "lib_name": "builtin05_pipe_dreams [Q=GARDEN]",
+      "vis_name": "builtin05_pipe_dreams [Q=GARDEN]",
+      "scene_id": "?",
+      "frames": 938,
+      "avg_frame_ms": 8.533,
+      "p95_frame_ms": 13.588,
+      "p99_frame_ms": 16.645,
+      "max_frame_ms": 59.828,
+      "min_frame_ms": 3.015,
+      "avg_fps": 117.2,
+      "ema_cpu_sim_ms": 0.069,
+      "ema_bind_ms": 2.404,
+      "ema_draw_ms": 0.071,
+      "ema_filter_ms": 0.11,
+      "ema_blit_ms": 0.033,
+      "frames_over_16ms": 0,
+      "frames_over_33ms": 0,
+      "resolution": "2560x979"
+    }
+  ],
+  "ranked_fastest_first": [
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=GARDEN]",
+      "avg_frame_ms": 8.533,
+      "avg_fps": 117.2
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=PACKED]",
+      "avg_frame_ms": 8.746,
+      "avg_fps": 114.3
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=MAZE]",
+      "avg_frame_ms": 8.763,
+      "avg_fps": 114.1
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=AIRY]",
+      "avg_frame_ms": 9.085,
+      "avg_fps": 110.1
+    },
+    {
+      "vis_name": "builtin05_pipe_dreams [Q=SPARSE]",
+      "avg_frame_ms": 9.228,
+      "avg_fps": 108.4
+    }
+  ]
+}

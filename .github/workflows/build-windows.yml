@@ -205,11 +205,14 @@ jobs:
         # code-seal verification still runs.
         run: python3 build_mac_bundle.py --clean --skip-smoke
 
+      - name: Rename DMG with release tag
+        run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos.dmg"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: dazzle-macos
-          path: dist/dazzle-*.zip
+          path: dazzle-*-macos.dmg
 
   linux:
     if: ${{ github.event_name == 'push' ||
@@ -374,7 +377,6 @@ jobs:
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'builds' }}
           files: |
-            artifacts/**/*.zip
-            artifacts/**/*.exe
+            artifacts/**/*.dmg            artifacts/**/*.exe
             artifacts/**/*.AppImage
           generate_release_notes: true

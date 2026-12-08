@@ -182,6 +182,148 @@ _MAC_PERMISSION_WAIT_S = 600.0     # re-probe interval while permission
                                    # 10 min until the user approves)
 _MAC_PERM_MSG_COOLDOWN = 600.0     # is ungranted (and between its notices)
 
+# ---- capture source selection ----
+# audio_source setting: "auto" (system output first, microphone as a
+# fallback), "output" (system output only), "input" (microphone only,
+# never silently switched). Stored in settings as the bare mode; the
+# menu displays "auto (output)" for "auto".
+SOURCE_MODES = ("auto", "output", "input")
+MIC_RETRY_DELAY = 2.0          # seconds between mic reconnect attempts
+MIC_FAST_FAIL_LIMIT = 3.0      # death faster than this = "fast fail"
+MIC_FAST_FAIL_RUN = 3          # consecutive fast fails -> RuntimeError
+SOURCE_SLOT = 15               # shared slot: 0 = output, 1 = input
+
+
+def _normalize_source(raw):
+    """Validate the audio_source setting. Accepts the bare mode or the
+    menu label "auto (output)". Anything unknown falls back to "auto".
+    Never raises."""
+    s = str(raw or "").strip().lower()
+    if s == "auto (output)":
+        s = "auto"
+    return s if s in SOURCE_MODES else "auto"
+
+
+# ---- microphone capture (soundcard, all platforms) ----
+
+def _resolve_mic():
+    """Pick the default microphone (auto-pick policy: no pinning).
+    Raises RuntimeError when no input device exists."""
+    import soundcard as sc
+    mics = [m for m in sc.all_microphones(include_loopback=False)]
+    if not mics:
+        raise RuntimeError("no microphone devices found")
+    try:
+        dflt = sc.default_microphone()
+    except Exception:
+        dflt = None
+    if dflt is not None:
+        for m in mics:
+            if m.name == dflt.name:
+                print("MIC RESOLVED: %r (system default)" % m.name,
+                      flush=True)
+                return m
+    print("MIC RESOLVED: %r (first available)" % mics[0].name,
+          flush=True)
+    return mics[0]
+
+
+def _mic_is_permission_error(exc):
+    """Best-effort classification of a mic-open/capture failure as an
+    OS permission denial. macOS soundcard surfaces TCC denial as an
+    OSError/IOError from CoreAudio (-67809 'connect failed' is the
+    typical kAudioUnitErr_CannotDoInCurrentContext flavor); the text
+    match keeps this honest without hardcoding a single exception
+    type. Windows usually doesn't have this failure mode; Linux depends
+    on the audio server. Never raises."""
+    if exc is None:
+        return False
+    msg = str(exc).lower()
+    keys = ("permission", "denied", "not allowed", "unauthorized",
+            "-67809", "cannotdo", "privacy")
+    return any(k in msg for k in keys)
+
+
+def _mic_capture_frames():
+    """Microphone capture backend (soundcard; Windows/macOS/Linux).
+    Yields mono float32 blocks of exactly BLOCK frames at SAMPLE_RATE
+    — the shared capture contract. Auto-picks the system default mic;
+    reconnects on failure; after MIC_FAST_FAIL_RUN consecutive fast
+    failures (device busy, none present, permission denied) raises
+    RuntimeError so the auto-mode source ladder can try the next
+    stage. Permission-classified denials raise _PermissionDenied (a
+    RuntimeError subclass) so callers can show the right guidance."""
+    fast = 0
+    perm = None            # last permission-classified error
+    zero_blocks = 0        # consecutive perfectly-digital-silent blocks
+    zero_warned = False    # one-shot TCC silent-denial hint
+    ZERO_WARN_AFTER = 300  # blocks (~3.2 s at BLOCK=512/48k) of pure zeros
+    while True:
+        started = time.monotonic()
+        try:
+            mic = _resolve_mic()
+            with mic.recorder(samplerate=SAMPLE_RATE) as rec:
+                print("Audio: microphone capture started.", flush=True)
+                zero_blocks = 0
+                while True:
+                    data = rec.record(numframes=BLOCK)
+                    mono = np.asarray(data, dtype=np.float32)
+                    if mono.ndim == 2:
+                        mono = np.sqrt(
+                            (mono.astype(np.float64) ** 2)
+                            .mean(axis=1)).astype(np.float32)
+                    # TCC SILENT-DENIAL HINT: a real mic never returns
+                    # mathematically perfect zeros (noise floor, hum,
+                    # quantization dither all show up). Long runs of
+                    # exact 0.0 mean the OS is feeding silence — the
+                    # macOS signature of an ungranted/unapproved
+                    # Microphone permission. Warn once per stream.
+                    if not zero_warned:
+                        if float(np.abs(mono).max()) == 0.0:
+                            zero_blocks += 1
+                            if zero_blocks >= ZERO_WARN_AFTER:
+                                zero_warned = True
+                                print("--- Audio: microphone returns "
+                                      "pure digital silence — this "
+                                      "usually means Microphone "
+                                      "permission has not been "
+                                      "granted. Approve the "
+                                      "LAUNCHING app (Terminal/iTerm,"
+                                      " etc.) under System Settings > "
+                                      "Privacy & Security > "
+                                      "Microphone, then restart "
+                                      "dazzle. (Run "
+                                      "tools/diagnostics/diag-mic.py "
+                                      "to test.)", flush=True)
+                        else:
+                            zero_blocks = 0
+                    yield mono
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except Exception as exc:
+            if _mic_is_permission_error(exc):
+                perm = exc
+            elapsed = time.monotonic() - started
+            if elapsed < MIC_FAST_FAIL_LIMIT:
+                fast += 1
+                print("AUDIO MIC: capture failed after %.1fs "
+                      "(%d/%d): %r" % (elapsed, fast,
+                                       MIC_FAST_FAIL_RUN, exc),
+                      flush=True)
+                if fast >= MIC_FAST_FAIL_RUN:
+                    if perm is not None:
+                        raise _PermissionDenied(
+                            "microphone permission denied: %r" % perm)
+                    raise RuntimeError(
+                        "microphone capture unavailable: %r" % exc)
+            else:
+                fast = 0
+                perm = None
+                print("AUDIO MIC: stream ended after %.1fs — "
+                      "reconnecting in %.1fs"
+                      % (elapsed, MIC_RETRY_DELAY), flush=True)
+            time.sleep(MIC_RETRY_DELAY)
+
 
 def _install_quiet_warnings():
     """Suppress ALL Python warnings inside this capture-worker process
@@ -299,7 +441,13 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     """Generator driving the macOS capture pipeline one block at a
     time; yields True while running, False when done. Structured this
     way so the thread body stays a trivial loop and the pipeline is a
-    resumable coroutine that checks stop_ev between blocks."""
+    resumable coroutine that checks stop_ev between blocks.
+
+    SOURCE LADDER: honours the audio_source setting. "auto" tries the
+    SCK system-output helper first, then falls back to the microphone;
+    "output" is output-only; "input" is mic-only (failure is reported
+    and honored, never silently switched). The active source is
+    published in shared slot SOURCE_SLOT for the menu status row."""
     ring = collections.deque(maxlen=FFT_SIZE * 2)
     groups = np.zeros(N_GROUPS, dtype=np.float32)
     beat = 0.0
@@ -309,6 +457,7 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     silent_since = None
     silent_reported = False
     silent_loud_run = 0
+    gated_run = 0             # consecutive gated blocks (hold counter)
     last_warn_time = 0.0
     dbg_last = 0.0
     # ---- appended stereo/spectral state (parallel to mono) ----
@@ -316,119 +465,287 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     prev_mag = None           # previous frame magnitude, flux
     l_rms = r_rms = corr = side_rms = 0.0
     centroid = flux = 0.0
+    source_is_mic = False     # published in slot SOURCE_SLOT
+    adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
+    floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
+    rel_med = 1.0               # anti-peg: recent typical rel level
+    peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
+    loud_env = 0.0              # slow loudness envelope (tier input)
     helper = _find_mac_helper()
-    if helper is None:
-        print("AUDIO-MACOS: bundled helper not found "
-              "(native/bin/%s) — no system-audio capture; thread "
-              "exits. Microphone fallback requires a restart in "
-              "worker mode (not available in single-process mode)."
-              % MAC_HELPER_NAME, flush=True)
-        yield False
-        return
     sample_rate = _mac_sample_rate(worker_settings)
-    try:
-        for data in _mac_capture_frames(helper, sample_rate,
-                                        device_substr):
-            if stop_ev.is_set():
-                break
-            # appended payload: (mono, stereo_frames) tuple
-            mono, st_frames = data if isinstance(data, tuple) \
-                else (data, None)
-            # ---- append-only stereo/spectral metrics ----
-            l_rms, r_rms, bal_raw, corr, side_rms = \
-                _stereo_metrics(st_frames)
-            bal_smooth += (bal_raw - bal_smooth) * 0.12
-            # ---- feed(): same block pipeline as _capture_worker ----
-            ring.extend(data)
-            buf = np.asarray(ring, dtype=np.float32)
-            if len(buf) < FFT_SIZE:
-                yield True
-                continue
-            chunk = buf[-FFT_SIZE:]
-            rms = float(np.sqrt((chunk ** 2).mean()))
-            now = time.monotonic()
-            if rms < SILENCE_RMS:
-                if silent_since is None:
-                    silent_since = now
-                    silent_reported = False
-                elif (not silent_reported
-                      and now - silent_since > SILENCE_REPORT_S
-                      and now - last_warn_time
-                      >= SILENCE_WARN_COOLDOWN):
-                    silent_reported = True
-                    last_warn_time = now
+
+    def _feed(mono, st_frames=None):
+        """Same per-block analysis pipeline as the worker's feed():
+        ring buffer -> FFT -> AGC -> groups/beat -> shared memory.
+        Nonlocal state is owned by this _run_pipeline invocation."""
+        nonlocal bal_smooth, prev_mag
+        nonlocal l_rms, r_rms, corr, side_rms, centroid, flux
+        nonlocal ring, groups, beat, bass_hist, gain, grp_avg
+        nonlocal silent_since, silent_reported, silent_loud_run
+        nonlocal last_warn_time, dbg_last, source_is_mic
+        nonlocal adaptive, floor, gated_run, rel_med, peg_pull, loud_env
+        ring.extend(mono)
+        buf = np.asarray(ring, dtype=np.float32)
+        if len(buf) < FFT_SIZE:
+            return
+        chunk = buf[-FFT_SIZE:]
+        rms = float(np.sqrt((chunk ** 2).mean()))
+        now = time.monotonic()
+        # adaptive gate: mic mode learns the room's ambient floor and
+        # gates relative to it; loopback keeps the fixed constant
+        # (feedback detection: any prior loud block re-arms the
+        # floor learner's bypass so speech never lifts the floor)
+        gate = floor.step(rms) if source_is_mic else SILENCE_RMS
+        if rms < gate:
+            if silent_since is None:
+                silent_since = now
+                silent_reported = False
+            elif (not silent_reported
+                  and now - silent_since > SILENCE_REPORT_S
+                  and now - last_warn_time >= SILENCE_WARN_COOLDOWN):
+                silent_reported = True
+                last_warn_time = now
+                if source_is_mic:
+                    print("--- Audio: no signal on microphone (mic "
+                          "silence is normal — mute or speak to "
+                          "test).", flush=True)
+                else:
                     print("--- Audio: no signal on loopback "
                           "source. Set \"audio_device\" in "
                           "settings.json if music plays elsewhere.",
                           flush=True)
+            gated_run += 1
+            if gated_run >= MIC_SILENCE_HOLD:
+                # sustained quiet: apply the full silence treatment
                 groups *= SILENCE_DECAY
                 beat *= BEAT_DECAY
-                silent_loud_run = 0
+            # brief dips (< MIC_SILENCE_HOLD blocks): hold the bars,
+            # letting hysteresis carry the sound across the gap
+            silent_loud_run = 0
+        else:
+            gated_run = 0
+            silent_loud_run += 1
+            if silent_loud_run >= SILENCE_CLEAR_BLOCKS:
+                silent_since = None
+                silent_reported = False
+            windowed = chunk * np.hanning(FFT_SIZE) \
+                .astype(np.float32)
+            spec = np.abs(np.fft.rfft(windowed))
+            freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+            l_rms, r_rms, bal_raw, corr, side_rms = \
+                _stereo_metrics(st_frames)
+            bal_smooth += (bal_raw - bal_smooth) * 0.12
+            centroid, flux, prev_mag = _spectral_metrics(
+                spec, freqs, prev_mag)
+            edges = np.geomspace(BAND_FLOOR_HZ, BAND_CEIL_HZ,
+                                 N_BANDS + 1)
+            bands = np.zeros(N_BANDS, dtype=np.float32)
+            bin_band = np.searchsorted(edges, freqs,
+                                       side="right") - 1
+            for i in range(N_BANDS):
+                idx = bin_band == i
+                idx[0] = False
+                if idx.any():
+                    bands[i] = spec[idx].mean() / 60.0
+            raw = np.zeros(N_GROUPS, dtype=np.float32)
+            for gi, (a, b) in enumerate(GROUP_SLICES):
+                raw[gi] = float(bands[a:b].mean())
+            if DEBUG_BANDS and (now - dbg_last > 2.0):
+                dbg_last = now
+                print("DBG bands rms=%.3f" % rms, flush=True)
+            for gi in range(N_GROUPS):
+                lv = float(raw[gi]) + 1e-6
+                if lv < TARGET_LEVEL:
+                    gain[gi] += GAIN_RISE
+                else:
+                    gain[gi] -= GAIN_FALL
+                gain[gi] = min(max(gain[gi], GAIN_MIN), GAIN_MAX)
+            # mic mode: louder AGC ceiling — room sources are much
+            # quieter than a mastered stream
+            g_eff = np.minimum(
+                gain,
+                MIC_GAIN_EFFECTIVE_MAX if source_is_mic
+                else GAIN_EFFECTIVE_MAX)
+            # adaptive supervisor: (scale, avg_alpha) per environment
+            a_scale, a_alpha = adaptive.step(
+                raw, float(np.median(g_eff)))
+            for gi in range(N_GROUPS):
+                lv = float(raw[gi]) + 1e-6
+                grp_avg[gi] += (lv - grp_avg[gi]) * a_alpha
+                grp_avg[gi] = max(grp_avg[gi], AVG_FLOOR)
+            rel = raw / grp_avg
+            # anti-peg: renormalize by recent typical rel so a loud
+            # dynamic source keeps its dynamics instead of pegging
+            rel_med += (float(np.median(rel)) - rel_med) \
+                * REL_PEG_MEDIAN_ALPHA
+            divisor = max(rel_med, 1.0) ** REL_PEG_EXP
+            adj = np.tanh((rel / divisor)
+                          * (REL_SCALAR * a_scale) * g_eff)
+            # ALL-BANDS-PEGGED pull-down: biased against the wall
+            # state. Ramp while every band is pegged; relax fast when
+            # any band shows variation.
+            if bool(np.all(adj >= PEG_PEG_THRESHOLD)):
+                peg_pull = min(peg_pull + PEG_PULL_RISE, PEG_PULL_MAX)
             else:
-                silent_loud_run += 1
-                if silent_loud_run >= SILENCE_CLEAR_BLOCKS:
-                    silent_since = None
-                    silent_reported = False
-                windowed = chunk * np.hanning(FFT_SIZE) \
-                    .astype(np.float32)
-                spec = np.abs(np.fft.rfft(windowed))
-                freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
-                # append-only spectral metrics (parallel to mono)
-                centroid, flux, prev_mag = _spectral_metrics(
-                    spec, freqs, prev_mag)
-                edges = np.geomspace(BAND_FLOOR_HZ, BAND_CEIL_HZ,
-                                     N_BANDS + 1)
-                bands = np.zeros(N_BANDS, dtype=np.float32)
-                bin_band = np.searchsorted(edges, freqs,
-                                           side="right") - 1
-                for i in range(N_BANDS):
-                    idx = bin_band == i
-                    idx[0] = False
-                    if idx.any():
-                        bands[i] = spec[idx].mean() / 60.0
-                raw = np.zeros(N_GROUPS, dtype=np.float32)
-                for gi, (a, b) in enumerate(GROUP_SLICES):
-                    raw[gi] = float(bands[a:b].mean())
-                if DEBUG_BANDS and (now - dbg_last > 2.0):
-                    dbg_last = now
-                    print("DBG bands rms=%.3f" % rms, flush=True)
-                for gi in range(N_GROUPS):
-                    lv = float(raw[gi]) + 1e-6
-                    if lv < TARGET_LEVEL:
-                        gain[gi] += GAIN_RISE
-                    else:
-                        gain[gi] -= GAIN_FALL
-                    gain[gi] = min(max(gain[gi], GAIN_MIN), GAIN_MAX)
-                    grp_avg[gi] += (lv - grp_avg[gi]) * AVG_ALPHA
-                    grp_avg[gi] = max(grp_avg[gi], AVG_FLOOR)
-                    rel = raw / grp_avg
-                    g_eff = np.minimum(gain, GAIN_EFFECTIVE_MAX)
-                    adj = np.tanh(rel * REL_SCALAR * g_eff)
-                prev = groups
-                groups = np.where(
-                    adj > prev,
-                    adj * ATTACK_BLEND + prev * (1.0 - ATTACK_BLEND),
-                    prev * (1.0 - RELEASE_BLEND)
-                    + adj * RELEASE_BLEND)
-                bass_hist.append(float(adj[0]))
-                avg = sum(bass_hist) / len(bass_hist)
-                beat = 1.0 if (adj[0] > avg * BEAT_RATIO
-                               and adj[0] > BEAT_FLOOR) \
-                    else beat * BEAT_DECAY
-            with shared.get_lock():
-                shared[0:5] = groups
-                shared[5] = rms
-                shared[6] = beat
-                shared[7] = shared[7] + 1
-                # appended slots — never read by legacy scenes
-                shared[8] = l_rms
-                shared[9] = r_rms
-                shared[10] = bal_smooth
-                shared[11] = corr
-                shared[12] = side_rms
-                shared[13] = centroid
-                shared[14] = flux
+                peg_pull += (PEG_PULL_MIN - peg_pull) * PEG_PULL_FALL
+                if peg_pull < 1.01:
+                    peg_pull = PEG_PULL_MIN
+            if peg_pull > 1.0:
+                adj = adj / peg_pull * (peg_pull ** 0.5)
+            # LOUDNESS-TIER MAPPING: the source's slow loudness picks
+            # how much of the bar range dynamics occupy. Loud sources
+            # (env -> 1) render in the upper 70% (base 0.30 + span);
+            # quiet sources keep the full range down to real silence.
+            loud_env += (rms - loud_env) * RESP_ENVELOPE_ALPHA
+            tier = max(0.0, min(1.0,
+                     (loud_env - RESP_LOW_RMS)
+                     / max(RESP_FULL_RMS - RESP_LOW_RMS, 1e-9)))
+            adj = adj * (1.0 - tier * RESP_TIER_SPAN) \
+                + tier * RESP_TIER_BASE
+            prev = groups
+            groups = np.where(
+                adj > prev,
+                adj * ATTACK_BLEND + prev * (1.0 - ATTACK_BLEND),
+                prev * (1.0 - RELEASE_BLEND)
+                + adj * RELEASE_BLEND)
+            bass_hist.append(float(adj[0]))
+            avg = sum(bass_hist) / len(bass_hist)
+            beat = 1.0 if (adj[0] > avg * BEAT_RATIO
+                           and adj[0] > BEAT_FLOOR) \
+                else beat * BEAT_DECAY
+        with shared.get_lock():
+            shared[0:5] = groups
+            shared[5] = rms
+            shared[6] = beat
+            shared[7] = shared[7] + 1
+            # appended slots — never read by legacy scenes
+            shared[8] = l_rms
+            shared[9] = r_rms
+            shared[10] = bal_smooth
+            shared[11] = corr
+            shared[12] = side_rms
+            shared[13] = centroid
+            shared[14] = flux
+            shared[SOURCE_SLOT] = 1.0 if source_is_mic else 0.0
+
+    def _run_mac_output_stage(allow_perm_fallback):
+        """Consume the SCK helper's frames, feeding the pipeline.
+        Yields True while running; returns when the helper stream
+        ends, stop_ev is set, or Screen Recording is denied in auto
+        mode (_PermissionDenied propagates so the ladder can fall
+        back to the mic)."""
+        for data in _mac_capture_frames(
+                helper, sample_rate, device_substr,
+                _fallback_on_permission=allow_perm_fallback):
+            if stop_ev.is_set():
+                return
+            mono, st_frames = data if isinstance(data, tuple) \
+                else (data, None)
+            _feed(mono, st_frames)
             yield True
+
+    def _run_mic_stage():
+        """Consume microphone frames, feeding the pipeline. Runs
+        until stop_ev is set or _mic_capture_frames raises
+        RuntimeError (fast-fail breaker tripped)."""
+        nonlocal stopped_on_perm
+        try:
+            for mono in _mic_capture_frames():
+                if stop_ev.is_set():
+                    return
+                _feed(mono, None)
+                yield True
+        except _PermissionDenied:
+            stopped_on_perm = True
+            return
+        except RuntimeError:
+            return
+
+    # ---- source ladder: output (SCK helper) -> mic (auto) ----
+    mode = _normalize_source(worker_settings.get("audio_source"))
+    stages = []
+    if mode in ("auto", "output"):
+        stages.append("output")
+    if mode in ("auto", "input"):
+        stages.append("mic")
+
+    try:
+        while not stop_ev.is_set() and stages:
+            stage = stages.pop(0)
+            if stage == "output":
+                if helper is None:
+                    if mode == "auto":
+                        print("AUDIO-MACOS: helper not found — "
+                              "falling back to microphone.",
+                              flush=True)
+                        continue
+                    print("AUDIO-MACOS: bundled helper not found "
+                          "(native/bin/%s) — no system-audio capture; "
+                          "thread exits."
+                          % MAC_HELPER_NAME, flush=True)
+                    yield False
+                    return
+                source_is_mic = False
+                fell_back = False
+                stage_iter = _run_mac_output_stage(
+                    allow_perm_fallback=(mode == "auto"))
+                while True:
+                    try:
+                        alive = next(stage_iter)
+                    except StopIteration:
+                        break
+                    except _PermissionDenied:
+                        if mode == "auto":
+                            print("AUDIO-MACOS: Screen Recording "
+                                  "denied — falling back to "
+                                  "microphone.", flush=True)
+                            fell_back = True
+                            break
+                        raise
+                    if not alive:
+                        fell_back = True
+                        break
+                    yield True
+                if fell_back and not stop_ev.is_set():
+                    # helper stream ended; try the next stage if any
+                    continue
+                if stop_ev.is_set():
+                    return
+                return
+            else:                                   # mic stage
+                source_is_mic = True
+                # warm-start AGC: room sources are quiet; starting at
+                # unity wastes the first ~20 s climbing
+                gain[:] = MIC_GAIN_START
+                mic_failed = False
+                stopped_on_perm = False
+                for alive in _run_mic_stage():
+                    if not alive:
+                        mic_failed = True
+                        break
+                    yield True
+                if mic_failed:
+                    if mode == "input":
+                        # manual mic mode with no working mic: report
+                        # and serve zeros (honor the setting; never
+                        # silently flip to output)
+                        print("AUDIO: input mode requested but the "
+                              "microphone is unavailable — serving "
+                              "silence. Switch Source to 'auto "
+                              "(output)' in Settings to restore "
+                              "audio.", flush=True)
+                    else:
+                        print("AUDIO: microphone also unavailable — "
+                              "serving flat zeros (no capture source "
+                              "works).", flush=True)
+                elif stopped_on_perm:
+                    print("AUDIO: Microphone permission denied — "
+                          "approve the LAUNCHING app (Terminal/"
+                          "iTerm, etc.) under System Settings > "
+                          "Privacy & Security > Microphone, then "
+                          "restart dazzle.", flush=True)
+                yield False
+                return
     except GeneratorExit:
         raise
     except Exception as exc:
@@ -687,6 +1004,178 @@ def _stereo_metrics(frames):
     return lrms, rrms, bal, c, s
 
 
+# ---- adaptive responsiveness supervisor (2026-12-07) ----
+# GOAL: the pipeline should "learn and settle into good behavior" —
+# a wide response band in intense/dynamic environments, and no staleness
+# in quiet/regular ones.
+#
+# MECHANISM: track recent per-band variation (stddev of each group's
+# raw level over a ~1 s window) and derive a single responsiveness
+# scale fed into the tanh drive:
+#   high variation  -> scale DOWN (fast)  = wide headroom, peaks breathe
+#   low variation   -> scale UP (slowly)  = fluctuations amplified
+# ASYMMETRIC (user-selected): relaxing is quick (dense music must not
+# peg out), re-amplifying is slow (a pause between songs must not cause
+# a jolt). Staleness: when variation stays low, the running-average
+# baseline re-centers faster (temporary AVG_ALPHA boost) so remaining
+# fluctuation spans more of the bar range instead of freezing at
+# rel ≈ 1.0.
+ADAPT_WINDOW = 93          # blocks in the variation window (~1 s)
+ADAPT_OPEN_ALPHA = 0.20    # fast relax when variation is high
+ADAPT_TIGHTEN_ALPHA = 0.006  # slow re-amplify when variation is low
+ADAPT_SCALE_MIN = 0.45     # widest headroom multiplier on REL_SCALAR
+ADAPT_SCALE_MAX = 2.2      # strongest amplification when very regular
+ADAPT_RECENTRE_FACTOR = 6  # AVG_ALPHA multiplier while stale-regular
+ADAPT_STALE_STD = 0.004    # raw-level stddev below this = "stale"
+
+
+class _AdaptiveNorm:
+    """Per-pipeline adaptive normalization state (one instance per
+    feed() pipeline). Tracks raw-group variation and produces the
+    responsiveness multiplier + effective AVG_ALPHA each block."""
+
+    def __init__(self):
+        self.hist = collections.deque(maxlen=ADAPT_WINDOW)
+        self.scale = 1.0
+
+    def step(self, raw, gain_eff_median):
+        """Feed one raw-group vector; returns (scale, avg_alpha).
+        gain_eff_median scales the variation measure so the thresholds
+        behave consistently across AGC regimes."""
+        arr = np.asarray(raw, dtype=np.float64)
+        std = float(arr.std()) / max(float(gain_eff_median), 0.5)
+        self.hist.append(std)
+        var = float(np.median(self.hist)) if self.hist else std
+        if var > ADAPT_STALE_STD:
+            # dynamic environment: relax quickly toward wide headroom
+            target = max(ADAPT_SCALE_MIN,
+                         min(1.0, ADAPT_STALE_STD / max(var, 1e-9)))
+            self.scale += (target - self.scale) * ADAPT_OPEN_ALPHA
+            avg_alpha = AVG_ALPHA
+        else:
+            # steady environment: re-amplify slowly, re-center baseline
+            target = min(ADAPT_SCALE_MAX,
+                         max(1.0, 1.0 + (ADAPT_STALE_STD - var) * 40.0))
+            self.scale += (target - self.scale) * ADAPT_TIGHTEN_ALPHA
+            boost = 1.0 + (ADAPT_RECENTRE_FACTOR - 1.0) * (
+                1.0 - var / ADAPT_STALE_STD)
+            avg_alpha = AVG_ALPHA * max(1.0, boost)
+        return self.scale, min(avg_alpha, AVG_ALPHA * ADAPT_RECENTRE_FACTOR)
+
+
+# ---- microphone noise-floor learner (2026-12-07) ----
+# A human-silent room is NOT digital silence: HVAC/PC/distant traffic
+# keep a real mic's RMS above the loopback-tuned SILENCE_RMS gate, so
+# the AGC + adaptive supervisor faithfully amplify room noise into
+# dancing bars. Fix: LEARN the mic's ambient floor over a slow rolling
+# window and gate relative to it. The floor estimate tracks quiet
+# blocks and ignores loud ones (asymmetricEMA: fast acceptance of
+# quieter readings, very slow drift upward), so a floor learned in a
+# quiet room survives someone walking in. Loopback mode never uses
+# this (paused streams are truly digital zero).
+MIC_FLOOR_WINDOW = 187          # blocks (~2 s) rolling floor window
+MIC_FLOOR_OVER = 4.0            # rms > floor*this = "real signal"
+MIC_FLOOR_MIN_RATIO = 2.0       # open-gate ratio: floor*this = "signal"
+MIC_FLOOR_HOLD_RATIO = 1.4      # hysteresis: while in-signal, the gate
+                                # DROPS to floor*this so sounds don't
+                                # flicker out mid-syllable
+MIC_GAIN_EFFECTIVE_MAX = 80.0   # mic mode AGC ceiling (loopback: 40) —
+                                # room sources are much quieter than a
+                                # mastered stream, so AGC pushes harder
+MIC_GAIN_START = 10.0           # initial per-group gain in mic mode so
+                                # the first seconds aren't near-silent
+                                # while AGC climbs from unity
+MIC_SILENCE_HOLD = 10           # consecutive gated blocks before the
+                                # full silence treatment kicks in (~0.1 s)
+                                # so one dipped block can't yank bars
+
+# ---- anti-peg (loud-source dynamics preservation) ----
+# tanh pegs at 1.0 once rel * REL_SCALAR * g_eff > ~2.5. On a loud
+# dynamic source, rel runs 5-20, so EVERY band rides the flat top and
+# dynamics vanish ("all bars at 100%"). Fix: normalize the tanh drive
+# by the RECENT typical rel level (per-pipeline EMA of the cross-band
+# median). High rel => divisor rises => only the VARIATION above the
+# recent norm drives the bars — intensity discarded, dynamics kept.
+# The exponent softens the effect (1.0 = full normalization).
+REL_PEG_MEDIAN_ALPHA = 0.02     # EMA speed of the rel level tracker
+REL_PEG_EXP = 0.5               # divisor = rel_median^EXP
+
+# ---- all-bands-peaked pull-down ----
+# If ALL 5 groups are pegged at once (the solid peaked-out wall
+# state), the drive is pulled down ACTIVELY until variation returns:
+# each all-pegged block raises peg_pull (PEG_PULL_RISE, capped at
+# PEG_PULL_MAX); the moment any band shows variation it relaxes fast
+# (PEG_PULL_FALL). All-pegged is treated as a bug state.
+PEG_PEG_THRESHOLD = 0.96        # adj above this = pegged
+PEG_PULL_RISE = 0.05            # divisor growth per all-pegged block
+PEG_PULL_MAX = 2.5              # deepest pull — kept shallow: deep
+                                # pulls crushed steady-loud listening
+                                # to near-zero between peaks
+PEG_PULL_FALL = 0.35            # relax speed once variation shows
+PEG_PULL_MIN = 1.0              # neutral
+
+# ---- loudness-tier response mapping (wired 2026-12-07) ----
+# User spec: at steady listening volume the baseline should stay HIGH
+# and peaks show variation across the UPPER ~70% of the bar range —
+# not the full 0..1 swing. The source's slow loudness envelope picks
+# the tier: quiet sources use the full range (silence still means
+# silence), loud sources are mapped into RESP_TIER_BASE..1.0 so the
+# meter idles high and dynamics paint on top of it.
+RESP_TIER_BASE = 0.30           # loud-source bar floor (upper 70% band)
+RESP_TIER_SPAN = 0.70           # variation span above that floor
+
+
+class _NoiseFloor:
+    """Rolling ambient-floor estimator for microphone input."""
+
+    def __init__(self):
+        self.hist = collections.deque(maxlen=MIC_FLOOR_WINDOW)
+        self.floor = None        # None until enough quiet samples
+        self.hold = 0            # consecutive in-signal blocks
+
+    def _percentile(self, q):
+        if len(self.hist) < 20:
+            return None
+        a = np.asarray(self.hist, dtype=np.float64)
+        return float(np.percentile(a, q))
+
+    def step(self, rms):
+        """Feed one block's RMS. Returns the effective silence gate
+        for this block. Learning is self-regulating: only blocks
+        BELOW the current signal threshold enter the history, so
+        speech/music never drags the floor estimate up."""
+        sig = (self.floor * MIC_FLOOR_OVER) if self.floor is not None \
+            else None
+        if sig is None or rms < sig:
+            self.hist.append(rms)
+        est = self._percentile(20)     # 20th pct: representative floor
+        if est is not None:
+            if self.floor is None:
+                self.floor = est
+            elif est < self.floor:
+                # environment got quieter: follow quickly
+                self.floor += (est - self.floor) * 0.30
+            else:
+                # louder ambient (fan spun up): drift up very slowly
+                self.floor += (est - self.floor) * 0.005
+        if self.floor is None:
+            return SILENCE_RMS         # not learned yet: legacy gate
+        # HYSTERESIS: opening the gate needs floor*MIC_FLOOR_MIN_RATIO,
+        # but once open it STAYS open until the signal falls below
+        # floor*MIC_FLOOR_HOLD_RATIO — mid-syllable dips must not
+        # trigger the silence treatment (the "barely registers" bug).
+        open_gate = max(self.floor * MIC_FLOOR_MIN_RATIO,
+                        SILENCE_RMS * 0.5)
+        hold_gate = max(self.floor * MIC_FLOOR_HOLD_RATIO,
+                        SILENCE_RMS * 0.5)
+        if rms >= open_gate:
+            self.hold = min(self.hold + 1, 10 ** 6)
+        elif rms < hold_gate:
+            self.hold = 0
+        # else: between thresholds — keep current state
+        return hold_gate if self.hold > 0 else open_gate
+
+
 def _spectral_metrics(spec, freqs, prev_mag):
     """Append-only spectral descriptors off the FFT the pipeline
     already computes. Returns (centroid_0_1, flux_0_1, prev_mag).
@@ -728,14 +1217,24 @@ def _mac_is_permission_denied(returncode):
     return returncode == 2
 
 
-def _mac_capture_frames(helper_path, sample_rate, device_substr):
+class _PermissionDenied(RuntimeError):
+    """Raised by a capture stage when the OS denies the required
+    permission (macOS Screen Recording / Microphone). The source
+    ladder treats this as a definite 'this stage is unavailable'
+    rather than a transient device failure."""
+
+
+def _mac_capture_frames(helper_path, sample_rate, device_substr,
+                        _fallback_on_permission=False):
     """Run the bundled ScreenCaptureKit helper and yield mono float32
     blocks of shape (BLOCK,) at sample_rate Hz — the same contract as
     audio_linux.capture_frames. Re-spawns the helper if it exits;
     waits quietly when the exit code says permission is not granted,
     so nothing is captured until the user approves Screen Recording
-    (then restarts dazzle). RuntimeError exits bubble up so audio.py's
-    worker-restart path handles them."""
+    (then restarts dazzle) — UNLESS _fallback_on_permission is set
+    (auto-mode ladder): in that case a denial raises _PermissionDenied
+    immediately so the mic stage can take over. RuntimeError exits
+    bubble up so audio.py's worker-restart path handles them."""
     argv = [helper_path, "--rate", str(sample_rate), "--app-only"]
     while True:
         proc = None
@@ -767,6 +1266,14 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr):
                             "up immediately)."
                             % int(_MAC_PERMISSION_WAIT_S / 60),
                             flush=True)
+                        # AUTO mode: don't sit in the 10-minute
+                        # re-probe loop — surface permission denial
+                        # so the caller's ladder can fall back to
+                        # the microphone now. Output/input-only
+                        # modes keep the old patient wait.
+                        if _fallback_on_permission:
+                            raise _PermissionDenied(
+                                "Screen Recording not granted")
                         time.sleep(_MAC_PERMISSION_WAIT_S)
                         break          # respawn helper, re-probe
                     if rc == 3:
@@ -850,6 +1357,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
         silent_since = None        # monotonic time silence began
         silent_reported = False    # warned for the current episode?
         silent_loud_run = 0        # consecutive non-silent blocks
+        gated_run = 0              # consecutive gated blocks (hold)
         last_warn_time = 0.0       # last warning emit time (cooldown)
         dbg_last = 0.0
 
@@ -858,6 +1366,11 @@ def _capture_worker(device_substr, shared, worker_settings=None):
         prev_mag = None
         l_rms = r_rms = corr = side_rms = 0.0
         centroid = flux = 0.0
+        adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
+        floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
+        rel_med = 1.0               # anti-peg: recent typical rel level
+        peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
+        loud_env = 0.0              # slow loudness envelope (tier input)
 
         # ---- per-block pipeline (shared by every backend) ----
         def feed(mono, st_frames=None):
@@ -871,6 +1384,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             nonlocal last_warn_time, dbg_last
             nonlocal bal_smooth, prev_mag
             nonlocal l_rms, r_rms, corr, side_rms, centroid, flux
+            nonlocal adaptive, floor, rel_med, peg_pull, loud_env
 
             ring.extend(mono)
 
@@ -880,6 +1394,9 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             chunk = buf[-FFT_SIZE:]
             rms = float(np.sqrt((chunk ** 2).mean()))
 
+            # adaptive gate (mic mode learns the room's ambient floor;
+            # loopback keeps the fixed SILENCE_RMS constant)
+            gate = floor.step(rms) if worker_on_mic else SILENCE_RMS
             # silence gate: decay, never amplify noise.
             # The warning fires ONCE per silence episode;
             # a lone loud block does not re-arm it — signal
@@ -897,15 +1414,26 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                       >= SILENCE_WARN_COOLDOWN):
                     silent_reported = True
                     last_warn_time = now
-                    print("--- Audio: no signal on "
-                          "loopback source. Set "
-                          "\"audio_device\" in "
-                          "settings.json if music plays "
-                          "elsewhere.", flush=True)
-                groups *= SILENCE_DECAY
-                beat *= BEAT_DECAY
+                    if worker_on_mic:
+                        print("--- Audio: no signal on "
+                              "microphone (mic silence is normal "
+                              "— mute or speak to test).",
+                              flush=True)
+                    else:
+                        print("--- Audio: no signal on "
+                              "loopback source. Set "
+                              "\"audio_device\" in "
+                              "settings.json if music plays "
+                              "elsewhere.", flush=True)
+                gated_run += 1
+                if gated_run >= MIC_SILENCE_HOLD:
+                    # sustained quiet: full silence treatment
+                    groups *= SILENCE_DECAY
+                    beat *= BEAT_DECAY
+                # brief dips: hold the bars (hysteresis carries sound)
                 silent_loud_run = 0
             else:
+                gated_run = 0
                 silent_loud_run += 1
                 if silent_loud_run >= SILENCE_CLEAR_BLOCKS:
                     silent_since = None
@@ -966,19 +1494,57 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                         gain[gi] -= GAIN_FALL
                     gain[gi] = min(max(gain[gi],
                                        GAIN_MIN), GAIN_MAX)
-                    grp_avg[gi] += (
-                        lv - grp_avg[gi]) * AVG_ALPHA
-                    grp_avg[gi] = max(grp_avg[gi],
-                                      AVG_FLOOR)
+                    g_eff_arr = np.minimum(
+                        gain,
+                        MIC_GAIN_EFFECTIVE_MAX if worker_on_mic
+                        else GAIN_EFFECTIVE_MAX)
+                    # cap the EFFECTIVE gain fed to tanh: the
+                    # AGC itself may climb to GAIN_MAX chasing
+                    # an unreachable target on very quiet
+                    # sources, but tanh needs the multiplier
+                    # bounded or every fluctuation snaps to 1.0
+                    # (the "builds up then pegs out" failure).
+                    # adaptive supervisor: (scale, avg_alpha) per
+                    # environment — wide headroom when dynamic,
+                    # slow re-amplification + baseline re-centering
+                    # when stale-regular.
+                    a_scale, a_alpha = adaptive.step(
+                        raw, float(np.median(g_eff_arr)))
+                    for gj in range(N_GROUPS):
+                        lvj = float(raw[gj]) + 1e-6
+                        grp_avg[gj] += (lvj - grp_avg[gj]) \
+                            * a_alpha
+                        grp_avg[gj] = max(grp_avg[gj],
+                                          AVG_FLOOR)
                     rel = raw / grp_avg
-                            # cap the EFFECTIVE gain fed to tanh: the
-                            # AGC itself may climb to GAIN_MAX chasing
-                            # an unreachable target on very quiet
-                            # sources, but tanh needs the multiplier
-                            # bounded or every fluctuation snaps to 1.0
-                            # (the "builds up then pegs out" failure).
-                    g_eff = np.minimum(gain, GAIN_EFFECTIVE_MAX)
-                    adj = np.tanh(rel * REL_SCALAR * g_eff)
+                    # anti-peg (see thread-mode note)
+                    rel_med += (float(np.median(rel)) - rel_med) \
+                        * REL_PEG_MEDIAN_ALPHA
+                    divisor = max(rel_med, 1.0) ** REL_PEG_EXP
+                    adj = np.tanh((rel / divisor)
+                                  * (REL_SCALAR * a_scale)
+                                  * g_eff_arr)
+                    # ALL-BANDS-PEGGED pull-down (see thread-mode note)
+                    if bool(np.all(adj >= PEG_PEG_THRESHOLD)):
+                        peg_pull = min(peg_pull + PEG_PULL_RISE,
+                                       PEG_PULL_MAX)
+                    else:
+                        peg_pull += (PEG_PULL_MIN - peg_pull) \
+                            * PEG_PULL_FALL
+                        if peg_pull < 1.01:
+                            peg_pull = PEG_PULL_MIN
+                    if peg_pull > 1.0:
+                        adj = adj / peg_pull \
+                            * (peg_pull ** 0.5)
+                    # LOUDNESS-TIER MAPPING (see thread-mode note)
+                    loud_env += (rms - loud_env) \
+                        * RESP_ENVELOPE_ALPHA
+                    tier = max(0.0, min(1.0,
+                                (loud_env - RESP_LOW_RMS)
+                                / max(RESP_FULL_RMS - RESP_LOW_RMS,
+                                      1e-9)))
+                    adj = adj * (1.0 - tier * RESP_TIER_SPAN) \
+                        + tier * RESP_TIER_BASE
 
                 prev = groups
                 groups = np.where(
@@ -1008,6 +1574,10 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 shared[14] = flux
 
         # ---- platform dispatch: where the samples come from ----
+        # active capture source for warning wording (flipped when
+        # the ladder lands on the mic stage)
+        worker_on_mic = False
+
         use_linux = False
         try:
             from .audio_linux import is_linux
@@ -1015,55 +1585,144 @@ def _capture_worker(device_substr, shared, worker_settings=None):
         except Exception:
             use_linux = False
 
-        if use_linux:
-            # ---- Linux backend: subprocess monitor capture ----
-            from .audio_linux import capture_frames
-            try:
-                print("Audio: Linux loopback capture started "
-                      "(worker process).", flush=True)
-                for data in capture_frames(device_substr):
-                    # generator already yields mono float32 blocks
-                    feed(data)
-            except KeyboardInterrupt:
-                raise
-            except SystemExit:
-                raise
-            except Exception as exc:
-                print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
-                if DEBUG_AUDIO_WORKER:
-                    traceback.print_exc()
-            return        # worker exits; main process restarts it
+        mode = _normalize_source(worker_settings.get("audio_source"))
 
-        if _macos_ok():
-            # ---- macOS backend: ScreenCaptureKit helper ----
-            helper = _find_mac_helper()
-            if helper is None:
-                print("AUDIO-MACOS: bundled helper not found "
-                      "(native/bin/%s) — no system-audio capture. "
-                      "Falling back to microphone input."
-                      % MAC_HELPER_NAME, flush=True)
-            else:
-                sample_rate = _mac_sample_rate(worker_settings)
+        # source ladder for this worker: "auto" tries output first,
+        # then mic; "output"/"input" are single-stage
+        stages = []
+        if mode in ("auto", "output"):
+            stages.append("output")
+        if mode in ("auto", "input"):
+            stages.append("mic")
+
+        while stages:
+            stage = stages.pop(0)
+            ran = False
+            if stage == "output":
+                if use_linux:
+                    ran = _stage_linux(device_substr, feed)
+                elif _macos_ok():
+                    helper = _find_mac_helper()
+                    if helper is None:
+                        print("AUDIO-MACOS: bundled helper not found "
+                              "(native/bin/%s) — no system-audio "
+                              "capture." % MAC_HELPER_NAME, flush=True)
+                        if mode == "auto":
+                            continue          # try the mic stage
+                        break                 # output-only: give up
+                    try:
+                        ran = _stage_mac_output(
+                            helper, worker_settings, device_substr,
+                            feed, allow_perm_fallback=(mode == "auto"))
+                    except _PermissionDenied:
+                        if mode == "auto":
+                            print("AUDIO-MACOS: Screen Recording "
+                                  "denied — falling back to "
+                                  "microphone.", flush=True)
+                            continue
+                        raise
+                else:
+                    ran = _stage_windows_loopback(device_substr, feed)
+            else:                               # mic stage
+                worker_on_mic = True
+                # warm-start AGC (see thread-mode mic stage note)
+                gain[:] = MIC_GAIN_START
+                with shared.get_lock():
+                    shared[SOURCE_SLOT] = 1.0
                 try:
-                    print("Audio: macOS ScreenCaptureKit capture "
-                          "started (worker process).", flush=True)
-                    for data in _mac_capture_frames(
-                            helper, sample_rate, device_substr):
-                        mono, st_frames = data \
-                            if isinstance(data, tuple) else (data, None)
-                        feed(mono, st_frames)
-                except KeyboardInterrupt:
-                    raise
-                except SystemExit:
-                    raise
-                except Exception as exc:
-                    print("AUDIO CAPTURE FAILED: %r" % exc,
-                          flush=True)
-                    if DEBUG_AUDIO_WORKER:
-                        traceback.print_exc()
-                return
-        # ---- Windows backend: soundcard loopback ----
-        # ---- outer device-retry loop: survives endpoint loss ----
+                    for mono in _mic_capture_frames():
+                        feed(mono)
+                except _PermissionDenied:
+                    print("AUDIO: Microphone permission denied — "
+                          "approve the LAUNCHING app (Terminal/"
+                          "iTerm, etc.) under System Settings > "
+                          "Privacy & Security > Microphone, then "
+                          "restart dazzle.", flush=True)
+                    if mode == "input":
+                        print("AUDIO: input mode requested but the "
+                              "microphone is unavailable — serving "
+                              "silence.", flush=True)
+                    else:
+                        print("AUDIO: microphone also unavailable — "
+                              "serving flat zeros (no capture source "
+                              "works).", flush=True)
+                    break
+                except RuntimeError as exc:
+                    print("AUDIO MIC: %s" % exc, flush=True)
+                    if mode == "input":
+                        # honor the manual choice; never flip
+                        print("AUDIO: input mode requested but the "
+                              "microphone is unavailable — serving "
+                              "silence. Switch Source to 'auto "
+                              "(output)' in Settings to restore "
+                              "audio.", flush=True)
+                    else:
+                        print("AUDIO: microphone also unavailable — "
+                              "serving flat zeros (no capture source "
+                              "works).", flush=True)
+                    break
+                # _mic_capture_frames only exits via RuntimeError or
+                # GeneratorExit; reaching here means teardown
+                break
+            if mode == "auto" and not ran:
+                continue          # output stage failed: try the mic
+            if not stages:
+                break
+        return        # worker exits; main process restarts it
+
+    except (KeyboardInterrupt, SystemExit):
+        # daemon teardown: exit silently, no traceback
+        pass
+    except BrokenPipeError:
+        # parent already gone: exit silently
+        pass
+
+    def _stage_linux(device_substr, feed):
+        """Linux backend: subprocess monitor capture. Returns False on
+        unrecoverable failure so the auto ladder can try the mic."""
+        from .audio_linux import capture_frames
+        try:
+            print("Audio: Linux loopback capture started "
+                  "(worker process).", flush=True)
+            for data in capture_frames(device_substr):
+                # generator already yields mono float32 blocks
+                feed(data)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except Exception as exc:
+            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
+            if DEBUG_AUDIO_WORKER:
+                traceback.print_exc()
+        return False
+
+    def _stage_mac_output(helper, worker_settings, device_substr, feed,
+                          allow_perm_fallback=False):
+        """macOS backend: ScreenCaptureKit helper via subprocess.
+        With allow_perm_fallback (auto mode), Screen Recording denial
+        raises _PermissionDenied so the ladder can try the mic."""
+        sample_rate = _mac_sample_rate(worker_settings)
+        try:
+            print("Audio: macOS ScreenCaptureKit capture "
+                  "started (worker process).", flush=True)
+            for data in _mac_capture_frames(
+                    helper, sample_rate, device_substr,
+                    _fallback_on_permission=allow_perm_fallback):
+                mono, st_frames = data \
+                    if isinstance(data, tuple) else (data, None)
+                feed(mono, st_frames)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except Exception as exc:
+            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
+            if DEBUG_AUDIO_WORKER:
+                traceback.print_exc()
+        return False
+
+    def _stage_windows_loopback(device_substr, feed):
+        """Windows backend: soundcard loopback with the existing
+        device-retry loop (survives endpoint loss indefinitely)."""
+        with shared.get_lock():
+            shared[SOURCE_SLOT] = 0.0
         while True:
             try:
                 mic, dev_name = _resolve_loopback(device_substr)
@@ -1089,9 +1748,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                                 .mean(axis=1)).astype(np.float32)
                         feed(mono, st)
 
-            except KeyboardInterrupt:
-                raise
-            except SystemExit:
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
                 raise
             except Exception as exc:
                 if _is_device_invalidation(exc):
@@ -1111,12 +1768,6 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 time.sleep(_RETRY_DELAY)
                 continue
 
-    except (KeyboardInterrupt, SystemExit):
-        # daemon teardown: exit silently, no traceback
-        pass
-    except BrokenPipeError:
-        # parent already gone: exit silently
-        pass
 
 # ------------------------------------------------------------------
 # auto-detect active playback source
@@ -1362,14 +2013,33 @@ class AudioTap:
         reap_orphan_workers()
         # startup visibility: make it obvious WHEN system audio is not
         # going to work, instead of the user discovering flat visuals.
+        # Source-aware: in input mode the mic is the headline; in
+        # auto mode a missing helper is informational (the mic ladder
+        # covers it) rather than a defect.
+        src_mode = _normalize_source(self.settings.get("audio_source"))
         if sys.platform.startswith("darwin") and _macos_ok():
-            if _find_mac_helper() is None:
+            if src_mode == "input":
+                print("AUDIO SOURCE: input — microphone capture "
+                      "only (approves via the launching app under "
+                      "System Settings > Privacy & Security > "
+                      "Microphone).", flush=True)
+            elif _find_mac_helper() is None:
                 print("=" * 62, flush=True)
-                print("SYSTEM AUDIO: OFF — microphone fallback only.", flush=True)
-                print("The macOS audio helper (dazzle_audio) was not found.", flush=True)
-                print("Build it with:  ./install.sh   (or, for a rebuild,", flush=True)
-                print("./refresh-mac-audio.sh). If a build failed, see", flush=True)
-                print("dazzle/native/bin/build.log for the compiler errors.", flush=True)
+                if src_mode == "output":
+                    print("SYSTEM AUDIO: OFF — no capture source.",
+                          flush=True)
+                else:
+                    print("SYSTEM AUDIO: helper missing — auto mode "
+                          "will use the microphone instead.",
+                          flush=True)
+                print("The macOS audio helper (dazzle_audio) was not found.",
+                      flush=True)
+                print("Build it with:  ./install.sh   (or, for a rebuild,",
+                      flush=True)
+                print("./refresh-mac-audio.sh). If a build failed, see",
+                      flush=True)
+                print("dazzle/native/bin/build.log for the compiler errors.",
+                      flush=True)
                 print("=" * 62, flush=True)
             else:
                 print("SYSTEM AUDIO: helper found — macOS system-audio "
@@ -1450,6 +2120,13 @@ class AudioTap:
             if t is not None and t.is_alive():
                 self._thread_stop.set()
                 t.join(timeout=2.0)
+            # CoreAudio teardown race mitigation: the HAL realtime
+            # thread may still be inside soundcard's converter
+            # callback against a half-disposed _Resampler ("no
+            # attribute 'todo'" spam). Detach our references so the
+            # interpreter never tries to finalize the recorder during
+            # shutdown; the hard exit in app.run() ends the process
+            # before anything can wedge.
             self.shared = None
             reap_orphan_workers(timeout=3.0)
             return
@@ -1461,7 +2138,7 @@ class AudioTap:
     @staticmethod
     def _zero_data():
         return {"groups": np.zeros(N_GROUPS, dtype=np.float32),
-                "rms": 0.0, "beat": 0.0,
+                "rms": 0.0, "beat": 0.0, "source": "output",
                 "l_rms": 0.0, "r_rms": 0.0, "balance": 0.0,
                 "corr": 0.0, "side": 0.0,
                 "centroid": 0.0, "flux": 0.0}
@@ -1474,6 +2151,12 @@ class AudioTap:
         with self.shared.get_lock():
             vals = list(self.shared)
         seq = vals[7]
+        if len(vals) > SOURCE_SLOT:
+            # slot SOURCE_SLOT: 0 = system output, 1 = microphone
+            source_is_mic = vals[SOURCE_SLOT] >= 0.5
+        else:
+            source_is_mic = False
+        source = "mic" if source_is_mic else "output"
         if seq != self._seq:
             self._seq = seq
             self._last_update = time.monotonic()
@@ -1483,6 +2166,7 @@ class AudioTap:
             # appended keys — additive, legacy consumers ignore them
             return {"groups": np.array(vals[0:5], dtype=np.float32),
                     "rms": vals[5], "beat": vals[6],
+                    "source": source,
                     "l_rms": vals[8] if len(vals) > 8 else 0.0,
                     "r_rms": vals[9] if len(vals) > 9 else 0.0,
                     "balance": vals[10] if len(vals) > 10 else 0.0,
@@ -1530,6 +2214,13 @@ class AudioTap:
         follows the OS default output again. Never fires when no device
         is pinned or media isn't confirmed playing. Returns True when
         the setting was cleared (caller should persist)."""
+        # SOURCE-AWARE: in input (microphone) mode the media-playing
+        # heuristic says nothing about mic health — intentional silence
+        # (no one speaking) must never clear anything.
+        if _normalize_source(
+                self.settings.get("audio_source")) == "input":
+            self._stale_since = None
+            return False
         if not self.settings.get("audio_device"):
             self._stale_since = None
             return False

@@ -51,6 +51,21 @@ VHS_ROLL_HZ = 7.0       # how often a jitter burst fires (per second)
 VHS_BLEED = 0.0025      # chroma bleed sample offset
 VHS_NOISE = 0.05        # static speckle strength
 VHS_TRACK_WOBBLE = 0.0015  # slow constant wobble of every line
+# CRT MONO / CRT ARCADE variants
+CRT_MONO_TINT = (0.0, 0.22, 0.0)   # strong phosphor green push
+CRT_MONO_SCAN_MIX = 0.30   # heavier scanlines
+CRT_MONO_VIGNETTE = 0.55   # deep corner falloff
+CRT_ARC_MASK_P = 3.0       # slot-mask period in pixels (aperture grille)
+CRT_ARC_TINT = (0.10, 0.0, 0.10)  # slight magenta push to mimic triad
+CRT_ARC_SCAN_MIX = 0.22
+# VHS DMG / VHS LINE variants
+VHS_DMG_NOISE = 0.14       # much heavier static
+VHS_DMG_TEAR_HZ = 2.5      # how often a tracking tear fires
+VHS_DMG_TEAR_AMP = 0.09    # max sideways shove of a torn row block
+VHS_LINE_NOISE = 0.03      # base static under the band
+VHS_LINE_BAR_HZ = 0.13     # band rolls up the frame this many times/sec
+VHS_LINE_BAR_H = 0.05      # band height as a fraction of the frame
+VHS_LINE_BAR_NOISE = 0.35  # speckle inside the band
 # THRESHOLD
 THRESH_POINT = 0.5      # luminance cut: above = white, below = black
 # POSTERIZE
@@ -86,6 +101,7 @@ HALF_DOT_PITCH = 7.0    # pixels between halftone dot centres
 HALF_ANGLE = 0.4363     # screen angle in radians (~25 degrees)
 HALF_INK = (0.05, 0.04, 0.08)  # ink colour of the printed dots
 HALF_PAPER = (0.97, 0.95, 0.90)  # paper colour behind the dots
+HALF_MIX = 0.70    # 1.0 = full print, 0.0 = original colour shows through
 # GLOW
 GLOW_RADIUS = 4.0       # radial blur ring distance, in pixels
 GLOW_THRESH = 0.55      # luma above which a sample contributes bloom
@@ -107,9 +123,28 @@ EDGE_FADE = 0.045       # how fast the outline colour fades toward black
 HATCH_PITCH = 8.0       # pixels between hatch lines
 HATCH_INK = (0.04, 0.03, 0.06)    # line colour
 HATCH_PAPER = (0.96, 0.94, 0.88)  # background colour
+HATCH_MIX = 0.70    # 1.0 = full print, 0.0 = original colour shows through
+HATCH_SOFT = 0.20   # line edge softness (smoothstep half-width)
 
 
-def _crt_frag():
+def _crt_family_frag(tint, scan_mix, vignette, slot_mask=False,
+                     mask_period=None):
+    """Shared CRT generator. tint = additive green-ish push multiplier,
+    scan_mix = scanline depth, vignette = corner falloff.
+    slot_mask=True adds a procedural RGB aperture grille."""
+    if slot_mask:
+        mask_block = """
+    // procedural RGB aperture grille (no extra samples)
+    float px = floor(gl_FragCoord.x / %(MASKP).2f);
+    float phase = fract(gl_FragCoord.x / %(MASKP).2f);
+    vec3 mask = vec3(1.0);
+    mask.r *= 1.0 - %(MASKD).3f * step(1.0/3.0, phase) * step(phase, 2.0/3.0);
+    mask.g *= 1.0 - %(MASKD).3f * step(2.0/3.0, phase);
+    mask.b *= 1.0 - %(MASKD).3f * step(phase, 1.0/3.0);
+    col *= mask;
+""" % {"MASKP": mask_period, "MASKD": 0.45}
+    else:
+        mask_block = ""
     return """#version 330
 """ + _HEADER + """
 void main() {
@@ -130,19 +165,54 @@ void main() {
     // scanlines
     float scan = 0.5 + 0.5 * sin(uv.y * u_res.y * 6.2831853
                                  / %(CRT_SCAN_PERIOD).2f);
-    col *= 1.0 - %(CRT_SCAN_MIX).4f * (1.0 - scan);
+    col *= 1.0 - %(SCANMIX).4f * (1.0 - scan);
     // phosphor tint + vignette
-    col.g += %(CRT_GREEN_TINT).4f * col.g;
-    col *= 1.0 - %(CRT_VIGNETTE).4f * r2 * 2.2;
+    col += %(TR).4f * col.r + %(TG).4f * col.g + %(TB).4f * col.b;
+    col *= 1.0 - %(VIGN).4f * r2 * 2.2;
+%(MASK)s
     frag = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """ % {"CRT_BOW": CRT_BOW, "CRT_ABERR": CRT_ABERR,
-       "CRT_SCAN_PERIOD": CRT_SCAN_PERIOD, "CRT_SCAN_MIX": CRT_SCAN_MIX,
-       "CRT_GREEN_TINT": CRT_GREEN_TINT, "CRT_VIGNETTE": CRT_VIGNETTE}
+       "CRT_SCAN_PERIOD": CRT_SCAN_PERIOD, "SCANMIX": scan_mix,
+       "TR": tint[0], "TG": tint[1], "TB": tint[2], "VIGN": vignette,
+       "MASK": mask_block}
 
 
-def _vhs_frag():
-    return """#version 330
+def _crt_frag():
+    """Original CRT look, unchanged behaviour."""
+    return _crt_family_frag((0.0, CRT_GREEN_TINT, 0.0), CRT_SCAN_MIX,
+                            CRT_VIGNETTE)
+
+
+def _crt_mono_frag():
+    return _crt_family_frag(CRT_MONO_TINT, CRT_MONO_SCAN_MIX,
+                            CRT_MONO_VIGNETTE)
+
+
+def _crt_arcade_frag():
+    return _crt_family_frag(CRT_ARC_TINT, CRT_ARC_SCAN_MIX, CRT_VIGNETTE,
+                            slot_mask=True, mask_period=CRT_ARC_MASK_P)
+
+
+def _vhs_family_frag(noise, extra="", tear_params=None):
+    """Shared VHS generator. extra = GLSL injected inside main() before
+    the final scanline stage; tear_params = (hz, amp) adds tracking tears."""
+    tear_block = ""
+    tear_consts = {}
+    if tear_params is not None:
+        hz, amp = tear_params
+        tear_consts = {"TEAR_HZ": hz, "TEAR_AMP": amp}
+        tear_block = """
+    // tracking tear: a band of lines shoves sideways and gains noise
+    float tear_t = step(0.90, fhash(floor(u_time * %(TEAR_HZ).2f)));
+    float tear_y = fhash(floor(u_time * %(TEAR_HZ).2f) * 3.71);
+    float in_tear = smoothstep(0.03, 0.0, abs(v_uv.y - tear_y)) * tear_t;
+    float tear_jit = (fhash(line * 5.13 + u_time * 11.0) - 0.5)
+                   * %(TEAR_AMP).4f * in_tear;
+""" % tear_consts
+    else:
+        tear_block = "    float tear_jit = 0.0;\n"
+    return ("""#version 330
 """ + _HEADER + """
 void main() {
     float line = floor(v_uv.y * u_res.y);
@@ -151,7 +221,8 @@ void main() {
     float jitter = (fhash(line * 1.37 + floor(u_time * 24.0)) - 0.5)
                  * %(VHS_JITTER).5f * burst
                  + (fhash(line * 7.91) - 0.5) * %(VHS_TRACK_WOBBLE).5f;
-    vec2 uv = v_uv + vec2(jitter, 0.0);
+%(TEAR)s
+    vec2 uv = v_uv + vec2(jitter + tear_jit, 0.0);
     // chroma bleed: color channels sampled with a lag
     vec3 col;
     col.r = texture(u_tex, uv + vec2(%(VHS_BLEED).5f, 0.0)).r;
@@ -160,15 +231,42 @@ void main() {
     // tape noise
     float n = fhash(line * 13.7 + v_uv.x * 91.0
                     + floor(u_time * 60.0) * 7.3);
-    col += (n - 0.5) * %(VHS_NOISE).4f;
+    col += (n - 0.5) * %(NOISE).4f;
+%(EXTRA)s
     // faint scanlines + slightly lifted blacks
     float scan = 0.5 + 0.5 * sin(v_uv.y * u_res.y * 3.14159);
     col = col * (0.92 + 0.08 * scan) + 0.02;
     frag = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
-""" % {"VHS_ROLL_HZ": VHS_ROLL_HZ, "VHS_JITTER": VHS_JITTER,
-       "VHS_TRACK_WOBBLE": VHS_TRACK_WOBBLE, "VHS_BLEED": VHS_BLEED,
-       "VHS_NOISE": VHS_NOISE}
+""" % dict(VHS_ROLL_HZ=VHS_ROLL_HZ, VHS_JITTER=VHS_JITTER,
+           VHS_TRACK_WOBBLE=VHS_TRACK_WOBBLE, VHS_BLEED=VHS_BLEED,
+           NOISE=noise, TEAR=tear_block, EXTRA=extra, **tear_consts))
+
+
+def _vhs_frag():
+    """Original VHS look, unchanged behaviour."""
+    return _vhs_family_frag(VHS_NOISE)
+
+
+def _vhs_dmg_frag():
+    """Chewed-up tape: heavier noise plus periodic tracking tears."""
+    return _vhs_family_frag(VHS_DMG_NOISE,
+                            tear_params=(VHS_DMG_TEAR_HZ, VHS_DMG_TEAR_AMP))
+
+
+def _vhs_line_frag():
+    """Bright head-switch noise band slowly rolling up the frame."""
+    bar = """
+    // rolling head-switch noise band
+    float band_pos = fract(u_time * %(BARHZ).4f);
+    float band = smoothstep(%(BARH).4f, 0.0, abs(v_uv.y - band_pos));
+    float bn = fhash(line * 31.7 + v_uv.x * 57.0
+                     + floor(u_time * 60.0) * 9.1);
+    col += bn * %(BARNOISE).4f * band;
+"""
+    return _vhs_family_frag(VHS_LINE_NOISE, extra=bar % {
+        "BARHZ": VHS_LINE_BAR_HZ, "BARH": VHS_LINE_BAR_H,
+        "BARNOISE": VHS_LINE_BAR_NOISE})
 
 
 def _grayscale_frag():
@@ -431,14 +529,16 @@ void main() {
     float d = length(local);
     // dot radius from luminance: dark = big dot
     float radius = sqrt(1.0 - l) * 0.5;
-    float dot_mask = 1.0 - smoothstep(radius - 0.06, radius + 0.06, d);
+    float dot_mask = 1.0 - smoothstep(radius - 0.18, radius + 0.18, d);
     vec3 printed = mix(vec3(%(PPR).4f, %(PPG).4f, %(PPB).4f),
                        vec3(%(IR).4f, %(IG).4f, %(IB).4f), dot_mask);
-    frag = vec4(printed, 1.0);
+    // blend over the original frame so colour shows through
+    frag = vec4(mix(col, printed, %(MIX).4f), 1.0);
 }
 """ % {"ANG": HALF_ANGLE, "PITCH": HALF_DOT_PITCH,
        "IR": HALF_INK[0], "IG": HALF_INK[1], "IB": HALF_INK[2],
-       "PPR": HALF_PAPER[0], "PPG": HALF_PAPER[1], "PPB": HALF_PAPER[2]}
+       "PPR": HALF_PAPER[0], "PPG": HALF_PAPER[1], "PPB": HALF_PAPER[2],
+       "MIX": HALF_MIX}
 
 
 # ---- GLOW --------------------------------------------------------------
@@ -626,9 +726,10 @@ def _crosshatch_frag():
     def line_test(coord_expr):
         # pitch pre-baked as a GLSL literal; coord stays scalar so the
         # result feeds scalar max() cleanly
-        return ("(1.0 - smoothstep(0.06, 0.14, "
-                "abs(fract((%s) * u_res.x / %.2f) - 0.5)))"
-                % (coord_expr, HATCH_PITCH))
+        band = ("smoothstep(%.4f, %.4f, abs(fract(%s * u_res.x / %.2f) - 0.5))"
+                % (0.10 - (0.04 + HATCH_SOFT), 0.10 + (0.04 + HATCH_SOFT),
+                   coord_expr, HATCH_PITCH))
+        return "(1.0 - %s)" % band
 
     l1 = line_test("ruv.x")
     l2 = line_test("ruv.y")
@@ -651,12 +752,14 @@ void main() {
     if (l < 0.30) ink = max(ink, %(L4)s);
     vec3 printed = mix(vec3(%(PPR).4f, %(PPG).4f, %(PPB).4f),
                        vec3(%(IR).4f, %(IG).4f, %(IB).4f), ink);
-    frag = vec4(printed, 1.0);
+    // blend over the original frame so colour shows through
+    frag = vec4(mix(col, printed, %(MIX).4f), 1.0);
 }
 """ % {"ANG": HALF_ANGLE, "PITCH": HATCH_PITCH,
        "L1": l1, "L2": l2, "L3": l3, "L4": l4,
        "IR": HATCH_INK[0], "IG": HATCH_INK[1], "IB": HATCH_INK[2],
-       "PPR": HATCH_PAPER[0], "PPG": HATCH_PAPER[1], "PPB": HATCH_PAPER[2]}
+       "PPR": HATCH_PAPER[0], "PPG": HATCH_PAPER[1], "PPB": HATCH_PAPER[2],
+       "MIX": HATCH_MIX}
 
 
 # (name, fragment source). Index 0 MUST be the passthrough sentinel —
@@ -664,7 +767,11 @@ void main() {
 FILTERS = [
     ("NONE",         None),
     ("CRT",          _crt_frag()),
+    ("CRT MONO",     _crt_mono_frag()),
+    ("CRT ARCADE",   _crt_arcade_frag()),
     ("VHS",          _vhs_frag()),
+    ("VHS DMG",      _vhs_dmg_frag()),
+    ("VHS LINE",     _vhs_line_frag()),
     ("GRAYSCALE",    _grayscale_frag()),
     ("SEPIA",        _sepia_frag()),
     ("THRESHOLD",    _threshold_frag()),
@@ -702,6 +809,22 @@ FILTERS = [
                                    (0.35, 0.05, 0.65),
                                    (1.00, 0.30, 0.05),
                                    (1.00, 0.95, 0.60))),
+    ("TRI ICE",      _tritone_frag("ICE", (0.01, 0.03, 0.08),
+                                   (0.05, 0.25, 0.45),
+                                   (0.30, 0.75, 1.00),
+                                   (0.90, 0.98, 1.00))),
+    ("TRI GOLD",     _tritone_frag("GOLD", (0.08, 0.04, 0.01),
+                                   (0.55, 0.30, 0.05),
+                                   (1.00, 0.65, 0.10),
+                                   (1.00, 0.92, 0.60))),
+    ("TRI POISON",   _tritone_frag("POISON", (0.02, 0.05, 0.02),
+                                   (0.00, 0.35, 0.20),
+                                   (0.40, 0.90, 0.15),
+                                   (0.90, 1.00, 0.80))),
+    ("TRI EMBER",    _tritone_frag("EMBER", (0.06, 0.01, 0.01),
+                                   (0.55, 0.05, 0.05),
+                                   (1.00, 0.40, 0.05),
+                                   (1.00, 0.85, 0.30))),
     ("SOLARIZE",     _solarize_frag()),
     ("THERMAL",      _thermal_frag()),
     ("NEON EDGE",    _neon_edge_frag((0.20, 1.0, 0.85))),

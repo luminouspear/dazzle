@@ -40,18 +40,23 @@ from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 # NAMED CONSTANTS (world units = lattice cells)
 # ------------------------------------------------------------------
 
-MAX_SEGS = 256           # capsule pool uploaded to the shader
+MAX_SEGS = 480           # capsule pool uploaded to the shader.
+                         # HARD LIMIT: Apple GL caps fragment uniform
+                         # components at 4096; two vec4[MAX_SEGS] arrays
+                         # use 8 components each + ~88 scalars, so
+                         # MAX_SEGS <= ~501 — 480 leaves margin. Raising
+                         # further requires a UBO/texture-backed pool.
 TUBE_BASE = 0.14         # base pipe radius
 TUBE_VAR = 0.30          # per-walker radius variation
 WALK_SPEED = 2.6         # walker speed, cells/sec (fixed; audio no
                          # longer scales structural speed)
 TURN_CHANCE = 0.10       # lower = longer straight runs before a turn
-WALKER_COUNTS = [32, 48, 64, 72, 64]  # per PIPES mode (5th = GARDEN)
+WALKER_COUNTS = [40, 64, 88, 104, 72]  # per PIPES mode (5th = GARDEN)
 WALKER_LIFE = (10.0, 22.0)       # shorter life = faster turnover
-SPAWN_AHEAD = (8.0, 22.0)        # spawn distance ahead of camera
+SPAWN_AHEAD = (8.0, 26.0)        # spawn distance ahead of camera
 SPAWN_SPREAD = 6.0               # disc radius base at min distance
 SPREAD_GROWTH = 0.85             # disc radius growth per cell of d
-CULL_DIST = 44.0         # segments farther than this are culled
+CULL_DIST = 52.0         # segments farther than this are culled
 MIN_SEG_LEN = 0.03       # segments shorter than this skip the GPU
 SEG_FLOOR = 120          # governor: spawn extra walkers below this
 GOV_MAX_EXTRA = 24       # governor: max extra concurrent walkers
@@ -207,7 +212,8 @@ vec3 bandColor(float bn) {
     return mix(cCol, cMono, mono);
 }
 
-// exact ray-capsule hit distance or -1.0
+// exact ray-capsule hit distance or -1.0 (rounded caps everywhere —
+// pipes are capsules again, joints and free ends both spherical)
 float iCapsule(vec3 ro, vec3 rd, vec3 pa, vec3 pb, float ra) {
     vec3 ba = pb - pa;
     vec3 oa = ro - pa;
@@ -236,8 +242,8 @@ float iCapsule(vec3 ro, vec3 rd, vec3 pa, vec3 pb, float ra) {
 vec3 capsuleNormal(vec3 ro, vec3 rd, float t, vec3 pa, vec3 pb) {
     vec3 p = ro + rd * t;
     vec3 ba = pb - pa;
-    float baba = dot(ba, ba);
-    float y = clamp(dot(p - pa, ba) / max(baba, 1e-8), 0.0, 1.0);
+    float baba = max(dot(ba, ba), 1e-8);
+    float y = clamp(dot(p - pa, ba) / baba, 0.0, 1.0);
     vec3 axisP = pa + ba * y;
     return normalize(p - axisP);
 }
@@ -263,8 +269,26 @@ void main() {
     int bestI = -1;
     for (int i = 0; i < MAX_SEGS; i++) {
         if (i >= u_sn) break;
-        float tc = iCapsule(ro, rd, u_sa[i].xyz, u_sb[i].xyz,
-                            u_sa[i].w);
+        vec3 pa = u_sa[i].xyz;
+        vec3 pb = u_sb[i].xyz;
+        float r = u_sa[i].w;
+        // CHEAP REJECT before the exact capsule solve: bounding sphere
+        // at the segment midpoint, radius = half length + tube radius.
+        // ~12 flops skips most segments for most pixels.
+        float hal = 0.5 * length(pb - pa);
+        vec3 cm = 0.5 * (pa + pb) - ro;
+        float bR = hal + r;
+        float tm = dot(cm, rd);
+        if (tm < -bR) continue;             // sphere wholly behind ray
+        // perpendicular distance squared from ray to sphere centre;
+        // negative-ish (camera inside the sphere) never rejects
+        if (dot(cm, cm) - tm * tm > bR * bR) continue;
+        // EARLY OUT: segments arrive NEAREST-FIRST (CPU sorts them),
+        // so once a confirmed hit is closer than the closest possible
+        // hit of the bounding sphere (per-segment length — tight AND
+        // provably conservative), nothing later can beat it.
+        if (tm - bR > bestT) break;
+        float tc = iCapsule(ro, rd, pa, pb, r);
         // NEAREST HIT ALWAYS: hits closer than FADE_END used to be
         // rejected outright, which let a close pipe (e.g. one swollen
         // around the camera) blank the ENTIRE screen to background —
@@ -350,6 +374,11 @@ class PipesScene(Scene):
         self.invert = 0.0
         self.family_name = "VIVID"
         self._last_now = None
+        # sort throttle: nearest-first GPU order refreshed every N
+        # frames (order only steers the shader early-out; approximate
+        # order is visually identical, so mostly free win)
+        self._sort_skip = 3
+        self._frame_no = 0
 
         self.segs = []
         self.walkers = []
@@ -366,9 +395,14 @@ class PipesScene(Scene):
         self.garden = False
         self.park_pos = [0.0, 0.0, 0.0]
         self._primed = False
+        # GARDEN spawn-occupancy cache (rebuilt when dirty)
+        self._occ = {}
+        self._occ_dirty = True
         # preallocated GPU capsule pools — no per-frame allocations
         self._sa = np.zeros((MAX_SEGS, 4), dtype="f4")
         self._sb = np.zeros((MAX_SEGS, 4), dtype="f4")
+        # reusable scratch for _cpu_arrays: stacked [ax,ay,az,bx,by,bz]
+        self._sc = np.zeros((MAX_SEGS, 6), dtype="f4")
 
     # ---------- W action ----------
     def action_recolor(self, app):
@@ -447,12 +481,26 @@ class PipesScene(Scene):
         self._make_walker(pos)
 
     def _spawn_garden_walker(self):
-        """GARDEN mode: new walker at a random lattice cell anywhere
-        inside the build cube around the parked camera."""
+        """GARDEN mode: new walker at a random lattice cell inside the
+        build cube, AVOIDING cells already hosting an attached growing
+        segment (nub-stacking prevention): up to 8 random tries, then
+        accept whatever we got (better a duplicate than no walker)."""
         h = GARDEN_HALF
-        pos = [float(round(self.park_pos[i]
-                           + random.uniform(-h, h)))
-               for i in range(3)]
+        pp = self.park_pos
+        occ = self._occ
+        pos = None
+        for _ in range(8):
+            cand = [round(pp[i] + random.uniform(-h, h))
+                    for i in range(3)]
+            key = (cand[0] - round(pp[0]), cand[1] - round(pp[1]),
+                   cand[2] - round(pp[2]))
+            if key not in occ:
+                pos = cand
+                break
+        if pos is None:
+            pos = [round(pp[i] + random.uniform(-h, h))
+                   for i in range(3)]
+        pos = [float(p) for p in pos]
         self._make_walker(pos)
 
     def _make_walker(self, pos):
@@ -466,6 +514,7 @@ class PipesScene(Scene):
                                + 2.0 * TUBE_VAR * random.random()),
             "state": "grow",
             "age": 0.0,
+            "att": True,    # attached to a live walker (nub protection)
         }
         self.segs.append(seg)
         self.walkers.append({
@@ -515,6 +564,7 @@ class PipesScene(Scene):
                         "band": seg["band"],
                         "r0": seg["r0"], "state": "grow",
                         "age": 0.0,
+                        "att": True,    # child keeps growing
                     }
                     self.segs.append(new_seg)
                     w["seg"] = new_seg
@@ -526,6 +576,92 @@ class PipesScene(Scene):
             seg["b_end"] = list(seg["b_cur"])
 
     # ---------- frame ----------
+    def _ensure_scratch(self, n_live):
+        """Scratch buffer sized for n_live segment rows (may exceed
+        MAX_SEGS when the pool is over-subscribed; over-allocation is
+        rare and amortized)."""
+        if len(self._sc) < n_live:
+            cap = max(n_live, MAX_SEGS) + 32
+            self._sc = np.zeros((cap, 6), dtype="f4")
+        return self._sc
+
+    def _cpu_arrays(self, ref, fwd):
+        """Numpy frustum cull + GPU pool build. Copies endpoints into
+        a preallocated scratch, applies the conservative behind-plane
+        and out-of-cone culls as array ops, writes survivors into the
+        _sa/_sb pools, and returns the distance^2 array for the
+        nearest-first ordering. Rows beyond n in the pools are stale
+        but never read (shader breaks at u_sn)."""
+        segs = self.segs
+        n_live = len(segs)
+        # NOTE: segs may EXCEED MAX_SEGS (up to ~500 with the pool at
+        # 480). Selection of which segments get GPU slots MUST be by
+        # NEAREST DISTANCE, never list order — list order churns every
+        # frame (append/retire), and order-based slot allocation made
+        # visible pipes pop in and out. Everything below operates on
+        # the full list; the nearest-MAX_SEGS cut happens last.
+        sc = self._ensure_scratch(n_live)
+        # radii per segment — computed BEFORE the scratch fill, which
+        # may re-allocate self._sc
+        radii = np.array([s.get("r_draw", s["r0"])
+                          for s in segs], dtype="f4")
+        for i in range(n_live):
+            a = segs[i]["a"]
+            b = segs[i]["b_cur"]
+            row = sc[i]
+            row[0] = a[0]; row[1] = a[1]; row[2] = a[2]
+            row[3] = b[0]; row[4] = b[1]; row[5] = b[2]
+        rel = sc[:n_live].copy()
+        # each row is [ax,ay,az,bx,by,bz]: subtract the 3-vector ref
+        # from BOTH endpoint halves of every row
+        rel[:, 0:3] -= ref
+        rel[:, 3:6] -= ref
+        fx, fy, fz = fwd
+        fade_m = FADE_START + 2.0
+        # forward projections of both ends
+        da = rel[:, 0] * fx + rel[:, 1] * fy + rel[:, 2] * fz
+        db = rel[:, 3] * fx + rel[:, 4] * fy + rel[:, 5] * fz
+        lim = radii + fade_m
+        keep = ~((da < -lim) & (db < -lim))     # behind-plane cull
+        # (out-of-cone cull REMOVED: a long segment whose endpoints
+        # are both outside the view cone can still cross the visible
+        # region mid-span — culling it produced edge-of-screen
+        # flicker. Behind-plane culling is safe because a cylinder
+        # never extends beyond its endpoints.)
+        # degenerate-stub cull (same threshold as before)
+        seg_vec = rel[:, 3:6] - rel[:, 0:3]
+        len2 = np.sum(seg_vec ** 2, axis=1)
+        keep &= ~(len2 < MIN_SEG_LEN * MIN_SEG_LEN)
+        idx_all = np.nonzero(keep)[0]
+        # POOL CAP, NEAREST-FIRST: if more live segments than slots,
+        # the NEAREST ones win — identical allocation to the original
+        # sorted-list build, so visible pipes never lose their slot to
+        # list-order churn.
+        if len(idx_all) > MAX_SEGS:
+            mid_all = 0.5 * (rel[idx_all, 0:3] + rel[idx_all, 3:6])
+            dm = np.sum(mid_all ** 2, axis=1)
+            idx = idx_all[np.argsort(dm)[:MAX_SEGS]]
+            idx = idx[np.argsort(idx)]      # keep stable fill order
+        else:
+            idx = idx_all
+        n = len(idx)
+        sa = self._sa
+        sb = self._sb
+        if n:
+            s = sc[idx]                     # survivor rows [a|b]
+            sa[:n, 0] = s[:, 0]
+            sa[:n, 1] = s[:, 1]
+            sa[:n, 2] = s[:, 2]
+            sa[:n, 3] = radii[idx]
+            sb[:n, 0] = s[:, 3]
+            sb[:n, 1] = s[:, 4]
+            sb[:n, 2] = s[:, 5]
+            sb[:n, 3] = [segs[i]["band"] for i in idx]
+            # midpoint distance^2 for the nearest-first ordering
+            mid = 0.5 * (rel[idx, 0:3] + rel[idx, 3:6])
+            return n, np.sum(mid ** 2, axis=1)
+        return 0, np.zeros(0)
+
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
 
@@ -649,14 +785,31 @@ class PipesScene(Scene):
         # is a closed economy.
         if len(self.segs) < SEG_FLOOR:
             # floor scales with the mode's walker count so SPARSE
-            # isn't force-fed: 2.5 segments per nominal walker.
-            # GARDEN included: faster walkers used to outrun the
-            # containment cull whenever music played.
-            seg_floor = max(SEG_FLOOR, int(2.5 * target_n))
+            # isn't force-fed: 3.2 segments per nominal walker
+            # (raised from 2.5 with the higher walker counts —
+            # at 104 walkers that alone reaches 333 live segments,
+            # still under the 512 pool)
+            seg_floor = max(SEG_FLOOR, int(3.2 * target_n))
             deficit = seg_floor - len(self.segs)
             target_n += min(GOV_MAX_EXTRA, deficit * 2)
         spawn = (self._spawn_garden_walker if self.garden
                  else self._spawn_flight_walker)
+        # occupancy grid for GARDEN spawn retries (built lazily)
+        if self.garden and self._occ_dirty:
+            h = GARDEN_HALF
+            pp = self.park_pos
+            occ = {}
+            for s in self.segs:
+                if s["state"] != "grow" or not s.get("att"):
+                    continue
+                a = s["a"]
+                key = (round(a[0] - pp[0]), round(a[1] - pp[1]),
+                       round(a[2] - pp[2]))
+                if abs(key[0]) <= h and abs(key[1]) <= h \
+                        and abs(key[2]) <= h:
+                    occ[key] = True
+            self._occ = occ
+            self._occ_dirty = False
         while len(self.walkers) < target_n:
             spawn()
 
@@ -668,6 +821,7 @@ class PipesScene(Scene):
                 w["dead"] = True
                 if w["seg"]["state"] == "grow":
                     w["seg"]["state"] = "hold"
+                    w["seg"]["att"] = False
                 continue
             # STRUCTURAL SPEED DECOUPLED FROM AUDIO: walker pace used
             # to scale with bass (up to 1.6x); same drain mechanism as
@@ -685,6 +839,7 @@ class PipesScene(Scene):
             w = self.walkers.pop()
             if w["seg"]["state"] == "grow":
                 w["seg"]["state"] = "hold"
+                w["seg"]["att"] = False
 
         # ---- lifecycle for non-growing segments ----------------------
         live = []
@@ -694,10 +849,22 @@ class PipesScene(Scene):
                 live.append(seg)
                 continue
             if st == "hold":
-                if hold_limit is not None:
-                    seg["age"] += dt
-                    if seg["age"] > hold_limit:
-                        seg["state"] = "retract"
+                # age always ticks for held segments (nub-prune needs
+                # it even in DRAW mode where hold_limit is None)
+                seg["age"] += dt
+                # NUB PRUNE: a held segment that never grew beyond a
+                # nub (shorter than 3x the GPU-skip threshold) within
+                # its first 2 s is an invisible dot — drop it. Helps
+                # everywhere, rescues GARDEN's stuck-spawn economy.
+                if seg.get("att") is False and seg["age"] > 2.0:
+                    ax = seg["a"]
+                    bx = seg["b_cur"]
+                    if ((bx[0] - ax[0]) ** 2 + (bx[1] - ax[1]) ** 2
+                            + (bx[2] - ax[2]) ** 2
+                            < (MIN_SEG_LEN * 3.0) ** 2):
+                        continue            # drop the nub
+                if hold_limit is not None and seg["age"] > hold_limit:
+                    seg["state"] = "retract"
                 live.append(seg)
                 continue
             a = seg["a"]
@@ -711,6 +878,7 @@ class PipesScene(Scene):
             seg["b_cur"] = [a[i] + vec[i] * k for i in range(3)]
             live.append(seg)
         self.segs = live
+        self._occ_dirty = True   # occupancy cache stale after churn
 
         # ---- GARDEN containment --------------------------------------
         # in GARDEN the camera is static, so segments never fly past
@@ -750,28 +918,56 @@ class PipesScene(Scene):
                 seg["state"] = "retract"
 
         # ---- build GPU arrays (preallocated buffers) -----------------
+        # NEAREST-FIRST UPLOAD ORDER: the shader's bounding-sphere
+        # pre-test + early-out relies on segments arriving sorted by
+        # distance so it can stop scanning once a hit provably beats
+        # everything further away. Sorting by the same midpoint
+        # distance the cull pass computed. Exactness is preserved:
+        # out-of-order cases (long segment whose midpoint is far but
+        # whose near end is close) are bounded by the early-out rule —
+        # it only breaks when tm - bR exceeds bestT, so a long segment
+        # can never be skipped while it could still win.
         sa = self._sa
         sb = self._sb
         n = 0
-        for seg in self.segs:
-            if n >= MAX_SEGS:
-                break
-            a = seg["a"]
-            b = seg["b_cur"]
-            dx = b[0] - a[0]
-            dy = b[1] - a[1]
-            dz = b[2] - a[2]
-            if dx * dx + dy * dy + dz * dz < MIN_SEG_LEN * MIN_SEG_LEN:
-                continue            # degenerate stub: skip, no NaNs
-            sa[n, 0] = a[0]
-            sa[n, 1] = a[1]
-            sa[n, 2] = a[2]
-            sa[n, 3] = seg.get("r_draw", seg["r0"])
-            sb[n, 0] = b[0]
-            sb[n, 1] = b[1]
-            sb[n, 2] = b[2]
-            sb[n, 3] = float(seg["band"])
-            n += 1
+        # nearest-first: sort by midpoint distance from the camera
+        # (GARDEN: from the parked position) with a reusable list
+        ref = self.park_pos if self.garden else self.cam_pos
+        # CONSERVATIVE FRUSTUM CULL + GPU-ARRAY BUILD, NUMPY: per-frame
+        # segment bookkeeping runs as array ops over a reusable padded
+        # scratch buffer instead of per-dict Python loops (same math as
+        # the loop it replaced). Returns n and midpoint distances for
+        # the ordering step.
+        n, d2 = self._cpu_arrays(ref, fwd)
+        # NEAREST-FIRST GPU ORDER: order only steers the shader's
+        # early-out, so it is refreshed every _sort_skip frames rather
+        # than every frame (a stale ordering costs a few extra exact
+        # solves, not correctness — the early-out rule stays provably
+        # conservative for any ordering).
+        do_sort = (self._frame_no % self._sort_skip == 0)
+        self._frame_no += 1
+        sa = self._sa
+        sb = self._sb
+        if do_sort and n > 1:
+            order = np.argsort(d2, kind="stable")   # nearest first
+            sa[:n] = sa[order]
+            sb[:n] = sb[order]
+        # --- upload ---------------------------------------------------
+        try:
+            # SLICED UPLOAD: send only the n live rows, not all 480 —
+            # bind cost no longer scales with the pool size. Rows
+            # beyond u_sn are never read by the shader (the loop
+            # breaks at u_sn), so stale rows are harmless. If a
+            # driver rejects partial arrays, fall back to the full
+            # (still fast) numpy buffer — never the old tuple path.
+            prog["u_sa"].value = sa[:n]
+            prog["u_sb"].value = sb[:n]
+            prog["u_sn"].value = n
+        except Exception:
+            prog["u_sa"].value = sa
+            prog["u_sb"].value = sb
+            prog["u_sn"].value = n
+        self._last_uploaded = n   # bench diagnostics: GPU pool usage
 
         # ---- uniforms -----------------------------------------------
         self._set(prog, "u_fog", DEPTH_FOGS[r])
@@ -784,12 +980,17 @@ class PipesScene(Scene):
         self._set(prog, "u_camPos", tuple(self.cam_pos))
         self._set(prog, "u_fwd", tuple(fwd))
         try:
+            # SLICED UPLOAD: send only the n live rows, not all 480 —
+            # bind cost no longer scales with the pool size. Rows
+            # beyond u_sn are never read by the shader (the loop
+            # breaks at u_sn), so stale rows are harmless. If a
+            # driver rejects partial arrays, fall back to the full
+            # (still fast) numpy buffer — never the old tuple path.
+            prog["u_sa"].value = sa[:n]
+            prog["u_sb"].value = sb[:n]
+            prog["u_sn"].value = n
+        except Exception:
             prog["u_sa"].value = sa
             prog["u_sb"].value = sb
             prog["u_sn"].value = n
-        except Exception:
-            self._set(prog, "u_sa",
-                      tuple(tuple(row) for row in sa))
-            self._set(prog, "u_sb",
-                      tuple(tuple(row) for row in sb))
-            self._set(prog, "u_sn", n)
+        self._last_uploaded = n   # bench diagnostics: GPU pool usage

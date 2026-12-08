@@ -95,8 +95,9 @@ GAME_LAYOUTS = ["KLONDIKE", "FREECELL", "PYRAMID", "FLOWER"]
 # E collision set (DRIFT)
 DRIFT_MODES = ["NO COLLISION", "CARDS", "WALL", "BOTH"]
 
-# klondike layout (GAME) — deck top-left, foundations top-right,
-# 7 EQ columns centered vertically, cards stacking upward
+# klondike layout (GAME) — deck between the first two EQ columns,
+# foundations top-right, 7 EQ columns along the bottom, cards
+# stacking upward
 TAB_X0 = -0.72
 TAB_DX = 0.24
 TAB_BASE = -0.10           # EQ baseline (vertical center-ish)
@@ -108,7 +109,7 @@ EQ_HEIGHT = 0.55            # max stack rise above baseline at lvl=1
 def _eq_cols():
     """X positions of the 7 EQ columns (aspect-corrected roughly)."""
     return set(TAB_X0 + i * TAB_DX for i in range(7))
-STOCK_POS = (-0.85, 0.36)
+STOCK_POS = (-0.60, 0.36)   # centered between EQ columns 1 and 2
 FOUND_X0 = 0.38
 FOUND_DX = 0.145
 TOP_ROW_Y = 0.36

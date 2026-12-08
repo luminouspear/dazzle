@@ -8,7 +8,7 @@ dazzle listens to whatever is currently playing on your machine via audio loopba
 
 ## Features
 
-- **Over 30 built-in visualizations** — a synthwave drive, an oscilloscope sound wave, tunnels, a hypertube and a black hole, plasma fields (swirl, warp, tide), comets and nebula ribbons, a fractal flight, pipe dreams, starfields, an aurora, a laser rave, a vortex storm, etch-a-sketch, the matrix, digital fire, the storm, color bars, dots, parametric beats, mystify, kaleidoscope, big brother, and more
+- **Over 30 built-in visualizations** — a synthwave drive, an oscilloscope sound wave, tunnels, a hypertube and a black hole, plasma fields (swirl, warp, tide), comets and nebula ribbons, a fractal flight, pipe dreams, starfields, an aurora, a laser rave, a vortex storm, etch-a-sketch, the matrix, digital fire, the storm, color bars, dots, parametric beats, the signature Dazzle effect, kaleidoscope, big brother, and more
 - **Real-time audio reactivity** — captures system loopback audio, splits it into five frequency groups (sub/bass → treble), and drives every scene from smoothed band levels, RMS, and beat detection; running-average normalization keeps scenes lively at any volume
 - **Customizable** — Use `Q W E R T Y` to select six per-scene option slots (each scene decides what they mean: look, density, arm count, sun intensity, hue-shift…); arrows adjust and cycle; fine-tunable slots accept continuous values; selections persist per scene
 - **Full-frame post-filters** — a global filter chain (cycled with `F`/`D`, cleared with `S`) applied over any scene, with the rendered frame kept out of feedback history so feedback scenes stay clean
@@ -40,7 +40,7 @@ All platforms render identically; only the audio-capture backend differs per OS.
 Prebuilt releases are on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases) — no Python needed:
 
 - **Windows** — two options: `dazzle-setup.exe` (installs to your user folder, adds Start Menu/desktop shortcuts; per-user, no admin) or the `.zip` (portable, unzip and run `dazzle.exe`).
-- **macOS** — `dazzle-vX.Y.Z-macos.zip`: unzip and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.
+- **macOS** — `dazzle-vX.Y.Z-macos.dmg`: open the DMG and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.
 - **Linux** — `dazzle-vX.Y.Z-x86_64.AppImage`: `chmod +x` it and run. No install, works on any recent distro.
 
 The AppImage, Windows zip/installer, and macOS zip all bundle Python — nothing to install beforehand.
@@ -82,7 +82,7 @@ py -3.14 -m venv .venv
 
 ### macOS (release)
 
-Grab `dazzle-vX.Y.Z-macos.zip` from the Releases page — no Python, no command-line tools, no install script needed.
+Grab `dazzle-vX.Y.Z-macos.dmg` from the Releases page — no Python, no command-line tools, no install script needed.
 
 1. Unzip it.
 2. Drag `dazzle.app` to `/Applications` (or anywhere you like).

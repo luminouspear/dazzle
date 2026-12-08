@@ -42,7 +42,10 @@ from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
 # ------------------------------------------------------------------
 
-MAXE = 150                # segment capacity per frame (bolt + rain)
+MAXE = 128                # segment capacity per frame (bolt + rain)
+                          # budget at TEMPEST: 5 bolts x 14 = 70 +
+                          # rain up to ~40 = ~110, fits with margin.
+                          # (was 150: register pressure hurt occupancy)
 RAIN_CAP = 64             # max simultaneous raindrops
 RIP_SLOTS = 20            # splash slots (rain + bolt groundings)
 SPK_SLOTS = 24            # impact spark slots
@@ -84,6 +87,7 @@ CLD_N = 5
 CLD_TOP = 1.10
 CLD_BASE_FAR = 0.90
 CLD_BASE_NEAR = 1.00
+CLD_REGION_LO = 0.84     # lowest y clouds can reach (region guard)
 CLD_AMP_FAR = 0.010
 CLD_AMP_NEAR = 0.028
 CLD_FREQ = 2.6
@@ -112,6 +116,7 @@ SEA_CNT_N = 3
 SEA_CNT_DECAY = 0.5
 SEA_AMP_PULSE = 0.8
 SEA_ROLL = 1.6
+SEA_CREST_MARGIN = 0.10   # sky-side margin for the highest sea crest
 SEA_GHOST_SMEAR = 4
 SEA_GHOST_GAIN = 0.25
 SEA_ACCENT = 0.45         # complementary accent mix on contours
@@ -126,7 +131,9 @@ BOLT_WOBBLE_MAX = 0.020
 BOLT_LEAN = 0.005
 BOLT_DEPTH_DIM = 0.55
 BOLT_SCALE_MIN = 0.35
-MAX_BOLTS =189             # hard ceiling at TEMPEST
+BOLT_SEGS = 14            # was 26: 5 bolts x 26 blew past MAXE (96);
+                          # 14 keeps bolts whole inside the budget
+MAX_BOLTS = 5              # hard ceiling at TEMPEST (per header: 1..5)
 STRIKE_LIFE = 0.55
 STRIKE_PULSE = 1.2
 STRIKE_RATE_BASE = 4.2
@@ -261,6 +268,7 @@ _GLSL_DEFS = """
 #define CLD_BASE_NEAR    %.4f
 #define CLD_AMP_FAR      %.4f
 #define CLD_AMP_NEAR     %.4f
+#define CLD_REGION_LO    %.4f
 #define CLD_FREQ         %.4f
 #define CLD_SPEED        %.4f
 #define CLD_VAL          %.4f
@@ -284,6 +292,20 @@ _GLSL_DEFS = """
 #define SEA_CNT_DECAY    %.4f
 #define SEA_AMP_PULSE    %.4f
 #define SEA_ROLL         %.4f
+#define SEA_CREST_MARGIN %.4f
+
+// 2-octave fbm: sea/cloud shaping only needs broad forms; dropping
+// the 3rd octave saves 8 hash evaluations per call and the sea +
+// cloud loops together run this 10x per pixel.
+float fbm2(vec3 p) {
+    float v = 0.5 * noise(p);
+    p *= 2.03;
+    v += 0.25 * noise(p);
+    return v * 1.3333;      // renormalize to the fbm(3-oct) range
+}
+// 3-octave = base fbm, kept under its own name for clouds so the
+// silhouette stays as rich as before
+float fbm3(vec3 p) { return fbm(p); }
 #define SEA_ALPHA        %.4f
 #define SEA_GHOST_SMEAR  %d
 #define SEA_GHOST_GAIN   %.4f
@@ -302,12 +324,14 @@ _GLSL_DEFS = """
        RAY_FREQ, RAY_WOBBLE, RAY_REACH, RAY_GAIN,
        SKY_GRAD, STAR_DENSITY, STAR_SIZE, STAR_GRID,
        CLD_N, CLD_TOP, CLD_BASE_FAR, CLD_BASE_NEAR, CLD_AMP_FAR,
-       CLD_AMP_NEAR, CLD_FREQ, CLD_SPEED, CLD_VAL, CLD_SAT, CLD_ALPHA,
+       CLD_AMP_NEAR, CLD_REGION_LO, CLD_FREQ, CLD_SPEED, CLD_VAL,
+       CLD_SAT, CLD_ALPHA,
        SEA_N, SEA_FREQ_FAR, SEA_FREQ_NEAR, SEA_SPD_FAR, SEA_SPD_NEAR,
        SEA_PHASE_STEP, SEA_DRIFT_PARALLAX, SEA_BODY_FAR, SEA_BODY_NEAR,
        SEA_TONE_STEP, SEA_HUE_STEP, SEA_PULSE_HUE, SEA_SAT,
        SEA_CNT_GAP, SEA_CNT_N, SEA_CNT_DECAY, SEA_AMP_PULSE,
-       SEA_ROLL, SEA_ALPHA, SEA_GHOST_SMEAR, SEA_GHOST_GAIN,
+       SEA_ROLL, SEA_CREST_MARGIN, SEA_ALPHA, SEA_GHOST_SMEAR,
+       SEA_GHOST_GAIN,
        SEA_ACCENT,
        POOL_ELLIPSE_NEAR, POOL_ELLIPSE_FAR, POOL_RING, POOL_FILL,
        TRAIL_FLOOR, SHOULDER_GAIN, CAP_VALUE)
@@ -465,7 +489,13 @@ void main() {
     // EQ band. Vertical heave always responds to audio x RESPONSE;
     // lateral drift = slewed wind x intensity (parallax). Wide
     // color rules on W with a complementary accent on contours. ----
+    // PERF: sea is computed ONLY below the horizon + a margin for
+    // the highest possible crest (wave heave can rise above the
+    // nominal horizon line). Above that, sea contribution is zero,
+    // so skipping the 5 fbm evaluations halves the per-pixel cost
+    // for sky pixels.
     float below = step(uv.y, HORIZON);
+    if (uv.y < HORIZON + SEA_CREST_MARGIN) {
     for (int i = 0; i < SEA_N; i++) {
         float fi = float(i);
         float di = fi / float(SEA_N - 1);
@@ -475,10 +505,10 @@ void main() {
         float amp = mix(0.016, 0.055, di) * SEA_ROLL
                   * (1.0 + SEA_AMP_PULSE * band + 0.4 * bp);
         float crestBase = mix(HORIZON * 0.98, SEA_FLOOR, di);
-        float rg = fbm(vec3(xn.x * fr + t * sp + fi * SEA_PHASE_STEP
-                            + u_drift * t
-                              * mix(0.10, 0.10 * SEA_DRIFT_PLX, di),
-                            fi * 7.3, t * 0.06));
+        float rg = fbm2(vec3(xn.x * fr + t * sp + fi * SEA_PHASE_STEP
+                             + u_drift * t
+                               * mix(0.10, 0.10 * SEA_DRIFT_PLX, di),
+                             fi * 7.3, t * 0.06));
         float crest = crestBase - (rg - 0.5) * 2.0 * amp;
         float inWater = step(uv.y, crest);
 
@@ -506,6 +536,7 @@ void main() {
                        cel * g * (0.5 + 0.5 * band + 0.3 * bp));
         }
     }
+    }   // end sea region guard (below horizon + crest margin)
 
     // ---- impact sparks: bright sizzle dots where drops hit ----
     for (int i = 0; i < SPK_SLOTS; i++) {
@@ -564,18 +595,20 @@ void main() {
     // ---- clouds: DARK COMPLEMENTARY SILHOUETTES. Shapes drift
     // with the raw wind; the tint sits opposite the sea hue so the
     // water pops against them; translucent so sky modes show. ----
+    // PERF: banks live in the top band only; skip the 5 fbm
+    // evaluations everywhere outside it (plus rim-light margin).
+    if (uv.y > CLD_REGION_LO) {
     for (int j = 0; j < CLD_N; j++) {
         float fj = float(j);
         float dj = fj / float(CLD_N - 1);
         float edgeBase = mix(CLD_BASE_FAR, CLD_BASE_NEAR, dj);
         float ampJ = mix(CLD_AMP_FAR, CLD_AMP_NEAR, dj)
                    * (1.0 + 0.4 * resp * u_ch[j] * u_amt[j]);
-        float rg = fbm(vec3(xn.x * CLD_FREQ
+        float rg = fbm3(vec3(xn.x * CLD_FREQ
                             + t * CLD_SPEED * (0.8 + 1.6 * dj)
                             + u_wind * t
                               * mix(0.05, 0.05 * SEA_DRIFT_PLX, dj),
-                            fj * 11.1 + dj * 4.0, t * 0.04));
-        float edge = edgeBase - (rg - 0.5) * 2.0 * ampJ;
+                            fj * 11.1 + dj * 4.0, t * 0.04));        float edge = edgeBase - (rg - 0.5) * 2.0 * ampJ;
         float inCld = step(edge, uv.y) * step(uv.y, CLD_TOP);
         // each bank steps slightly lighter toward the viewer so the
         // group reads as layered depth rather than a flat bar
@@ -586,10 +619,10 @@ void main() {
         col += hsv(comp, 0.3, 1.0)
              * rim * 0.08 * inCld * u_dim;    // faint cool rim light
     }
+    }   // end cloud region guard
 
     // ---- bolt composited LAST: flat opacity over everything ----
     col = max(col, boltAcc);
-
     // ---- cel posterization: flat colour bands ----
     col = floor(col * CEL_STEPS + 0.5) / CEL_STEPS;
 
@@ -896,14 +929,28 @@ class StormScene(Scene):
 
         segs, ebris, ehues = [], [], []
 
-        # rain runs in RAIN and RAIN+BOLTS weather
-        if weather >= WX_RAIN - 0.01:
-            self._rain_step(segs, ebris, ehues, dt, wind, intensity,
-                            lowmid, mid, resp)
-        # bolts only in RAIN+BOLTS weather
+        # ---- segment packing priority: bolts first, rain after.
+        # MAXE holds 96; at TEMPEST+full rain demand can exceed it,
+        # so bolts (bright, rare) must never be starved by rain. ----
+        bolt_segs, bolt_bri, bolt_hue = [], [], []
         if weather >= WX_BOLTS - 0.01:
-            self._strike_step(segs, ebris, ehues, dt, now, intensity,
-                              bass, beat, resp)
+            self._strike_step(bolt_segs, bolt_bri, bolt_hue, dt, now,
+                              intensity, bass, beat, resp)
+            segs.extend(bolt_segs[:MAXE])
+            ebris.extend(bolt_bri[:MAXE])
+            ehues.extend(bolt_hue[:MAXE])
+        room = MAXE - len(segs)
+        rain_segs, rain_bri, rain_hue = [], [], []
+        if room < 0:
+            room = 0
+
+        # rain runs in RAIN and RAIN+BOLTS weather
+        if weather >= WX_RAIN - 0.01 and room > 0:
+            self._rain_step(rain_segs, rain_bri, rain_hue, dt, wind,
+                            intensity, lowmid, mid, resp)
+            segs.extend(rain_segs[:room])
+            ebris.extend(rain_bri[:room])
+            ehues.extend(rain_hue[:room])
 
         n = len(segs)
         while len(segs) < MAXE:
@@ -930,29 +977,34 @@ class StormScene(Scene):
         except Exception as exc:
             print("[storm] segment uniform upload failed: %r" % (exc,),
                   flush=True)
-        # ---- splash slots ----
+        # ---- splash slots: batch numpy arrays (single upload per
+        # array instead of 100 individual _set calls per frame) ----
+        rip_arr = np.zeros((RIP_SLOTS, 4), dtype="f4")
+        rip_hue_arr = np.zeros(RIP_SLOTS, dtype="f4")
+        rip_str_arr = np.zeros(RIP_SLOTS, dtype="f4")
+        spk_arr = np.zeros((SPK_SLOTS, 4), dtype="f4")
         for i, rp in enumerate(self.rips):
             rp[3] += dt
             if rp[3] <= RIP_LIFE:
-                self._set(prog, "u_rip[%d]" % i,
-                          (rp[0], rp[1], rp[2], rp[3] / RIP_LIFE))
-                self._set(prog, "u_ripHue[%d]" % i, rp[4])
-                self._set(prog, "u_ripStr[%d]" % i, rp[5])
+                rip_arr[i] = (rp[0], rp[1], rp[2], rp[3] / RIP_LIFE)
+                rip_hue_arr[i] = rp[4]
+                rip_str_arr[i] = rp[5]
             else:
-                self._set(prog, "u_rip[%d]" % i,
-                          (0.0, 0.0, 0.0, -1.0))
-                self._set(prog, "u_ripHue[%d]" % i, 0.0)
-                self._set(prog, "u_ripStr[%d]" % i, 0.0)
-
-        # ---- spark slots ----
+                rip_arr[i] = (0.0, 0.0, 0.0, -1.0)
         for i, sp in enumerate(self.spks):
             sp[2] += dt
             if sp[2] <= SPK_LIFE:
-                self._set(prog, "u_spk[%d]" % i,
-                          (sp[0], sp[1], sp[2] / SPK_LIFE, sp[3]))
+                spk_arr[i] = (sp[0], sp[1], sp[2] / SPK_LIFE, sp[3])
             else:
-                self._set(prog, "u_spk[%d]" % i,
-                          (0.0, 0.0, -1.0, 0.0))
+                spk_arr[i] = (0.0, 0.0, -1.0, 0.0)
+        try:
+            prog["u_rip"].value = rip_arr
+            prog["u_ripHue"].value = rip_hue_arr
+            prog["u_ripStr"].value = rip_str_arr
+            prog["u_spk"].value = spk_arr
+        except Exception as exc:
+            print("[storm] splash/spark upload failed: %r" % (exc,),
+                  flush=True)
 
         # ---- beat detonation: Missile-Command splash on a recent
         # landing point ----

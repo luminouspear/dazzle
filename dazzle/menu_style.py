@@ -64,6 +64,12 @@ STYLE_BUTTON = ((240, 234, 255), (62, 52, 118), False)
 STYLE_BUTTON_FOCUS = ((255, 255, 255), (96, 82, 180), False)
 STYLE_TAB        = ((150, 146, 170), None, False)
 STYLE_TAB_ACTIVE = ((240, 234, 255), (62, 52, 118), False)
+# Active tab band while the tab ROW itself has keyboard focus
+# (LEFT/RIGHT switches tabs): a darker shade of the band so focus
+# location reads clearly; returns to STYLE_TAB_ACTIVE[1] once focus
+# moves into the content list.
+TAB_FOCUSED_BAND = (44, 37, 86)
+TAB_FOCUSED      = (105, 100, 135)   # (unused; kept for potential reuse)
 STYLE_BORDER = ((196, 188, 230), None, False)
 STYLE_FOCUS_BAND_BG = (52, 48, 74)          # row highlight behind content
 STYLE_FOCUS_BAND_HI = (66, 60, 96)

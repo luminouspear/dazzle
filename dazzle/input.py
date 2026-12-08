@@ -225,6 +225,16 @@ def on_key(app, symbol, modifiers):
         else:
             app.perf_hud = not getattr(app, "perf_hud", False)
     else:
+        # ---- CTRL+QWERTY: lock/unlock option slot (per-scene) ----
+        if (modifiers & K.MOD_CTRL) and not (modifiers & K.MOD_SHIFT) \
+                and symbol in MODE_KEYS \
+                and scene_obj is not None \
+                and getattr(scene_obj, "OPTS", None):
+            slot = MODE_KEYS[symbol]
+            if slot < len(scene_obj.OPTS):
+                from . import modes as modes_mod
+                modes_mod.toggle_lock(app, slot)
+            return EVENT_HANDLED
         # ---- registry-driven actions ----
         action = lookup(app, symbol, modifiers & 0xF)
         if action == "filter_next":

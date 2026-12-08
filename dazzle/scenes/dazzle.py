@@ -1,5 +1,5 @@
-# dazzle/scenes/mystify.py
-# MYSTIFY — neon shape systems over a dynamic grid, feedback-buffer
+# dazzle/scenes/dazzle.py
+# DAZZLE — the app's signature effect. Neon shape systems over a dynamic grid, feedback-buffer
 # ghosts (cheap: <= 64 segments per frame; history lives in the buf).
 #
 # CONTROLS:
@@ -313,9 +313,9 @@ class _Agent:
         self.bounceAge = 1.0
         self.spinPhase = rng.uniform(0, 2 * math.pi)
 
-class MystifyScene(Scene):
-    scene_id = "mystify"
-    display_name = "Mystify"
+class DazzleScene(Scene):
+    scene_id = "dazzle"
+    display_name = "Dazzle"
     default_params = (1.0, 0.6, 0.5, 1.1)
     needs_feedback = True
     OPTS = OPTS
@@ -565,7 +565,7 @@ class MystifyScene(Scene):
             prog["u_ebri"].value = bri_arr      # float[64]: needs (64,) shape
             prog["u_ehue"].value = hue_arr
         except Exception as exc:
-            print("[mystify] segment uniform upload failed: %r" % (exc,),
+            print("[dazzle] segment uniform upload failed: %r" % (exc,),
                   flush=True)
         self._set(prog, "u_decay", TRAIL_DECAY[ti])
         self._set(prog, "u_ghost", float(gi))

@@ -54,14 +54,14 @@ TWANG_BRIGHT = (0.8, 1.0, 1.25, 0.95)
 OPTS = standard_opts(
     MODE("ENERGY", ["SLEEPY", "GROOVE", "SURGE", "FRENZY"],
          [0.0, 1.0, 2.0, 3.0]),
-    COLOR(),
-    BACKGROUND("BACKDROP", ["VOID", "HAZE", "BARS", "ECHO"],
-               [0.0, 1.0, 2.0, 3.0]),
-    RESPONSIVENESS(),
-    contextual("TWANG", ["NYLON", "STEEL", "BASS", "SITAR"],
-               [0.0, 1.0, 2.0, 3.0]),
-    contextual("FX", ["CLEAN", "GLOW", "HARMONICS", "STARBURST"],
-               [0.0, 1.0, 2.0, 3.0]),
+    color=COLOR(),
+    background=BACKGROUND("BACKDROP", ["VOID", "HAZE", "BARS", "ECHO"],
+                          [0.0, 1.0, 2.0, 3.0]),
+    responsiveness=RESPONSIVENESS(),
+    extra4=contextual("TWANG", ["NYLON", "STEEL", "BASS", "SITAR"],
+                      [0.0, 1.0, 2.0, 3.0]),
+    extra5=contextual("FX", ["CLEAN", "GLOW", "HARMONICS", "STARBURST"],
+                      [0.0, 1.0, 2.0, 3.0]),
 )
 
 _GLSL_DEFS = """

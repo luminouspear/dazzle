@@ -32,7 +32,8 @@ LEGEND_GLOBAL = "(A/Shift+A) Auto-random: %s      (TAB) Editor    " \
                 "(H) Hide Overlay"
 LEGEND_MODE = ("(A/SHIFT+A) Auto-random: %s   (`) Random   "
                "(SHIFT+`) Random scene   "
-               "(SHIFT+Q/W/E/R/T/Y) Cycle backwards")
+               "(SHIFT+Q/W/E/R/T/Y) Cycle backwards   "
+               "(CTRL+Q/W/E/R/T/Y) Lock")
 LEGEND_CHANNEL = ("Q-W-E-R-T-Y select channel   UP/DOWN amount   "
                   "LEFT/RIGHT cycle")
 
@@ -192,9 +193,14 @@ class Overlays:
             if callable(hook):
                 label = hook(slot)
         cursor = "> " if app.sel_mode == slot else "  "
+        locks = getattr(app, "mode_locks", []) or []
+        locked = slot < len(locks) and locks[slot]
+        letter = letters[slot] if slot < len(letters) else "?"
+        if locked:
+            letter = "*" + letter
         return "%s(%s) %s %-11s [ %s ]" % (
             counter.ljust(7) if counter else " " * 7,
-            letters[slot] if slot < len(letters) else "?",
+            letter,
             cursor.strip(), name, label)
 
     def draw_clock(self, app):
@@ -661,7 +667,12 @@ class Overlays:
             pos = min(range(len(values)),
                       key=lambda j: abs(values[j] - val))
         label = labels[pos] if pos < len(labels) else "%.2f" % val
-        return "(%s) %s [ %s ]" % (letters.get(slot, "?"), name, label)
+        locks = getattr(app, "mode_locks", []) or []
+        locked = slot < len(locks) and locks[slot]
+        letter = letters.get(slot, "?")
+        if locked:
+            letter = "*" + letter
+        return "(%s) %s [ %s ]" % (letter, name, label)
 
     # ------------- visualization list -------------
     def draw_list(self, app):

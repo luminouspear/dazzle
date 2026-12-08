@@ -50,6 +50,7 @@ else:
     DATA_DIR = os.path.join(_xdg, "dazzle")
 
 VIS_DIR = os.path.join(DATA_DIR, "visualizations")
+USER_FONTS_DIR = os.path.join(DATA_DIR, "user_fonts")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 SCENE_SETTINGS_PATH = os.path.join(DATA_DIR, "scene_settings.json")
 
@@ -113,6 +114,10 @@ BUILTINS = [
      "stem": "hyper_tunnel",
      "params": {"speed": 1.0, "hue": 0.55, "complexity": 0.5, "glow": 0.8}},
     {"name": "Comet Lines", "scene": "comets",
+     "params": {"speed": 1.0, "hue": 0.60, "complexity": 0.5, "glow": 1.2}},
+    {"name": "Laser Show", "scene": "laser_show",
+     "params": {"speed": 1.0, "hue": 0.60, "complexity": 0.5, "glow": 1.2}},
+    {"name": "Spectral Lamp", "scene": "spectral_lamp",
      "params": {"speed": 1.0, "hue": 0.60, "complexity": 0.5, "glow": 1.2}},
     {"name": "Pipe Dreams", "scene": "pipes",
      "stem": "pipe_dreams",
@@ -201,7 +206,7 @@ BUILTINS = [
      "params": {"speed": 0.8, "hue": 0.62, "complexity": 0.5, "glow": 1.0}},
     {"name": "Matrix", "scene": "matrix",
      "params": {"speed": 1.0, "hue": 0.33, "complexity": 0.5, "glow": 1.1}},
-    {"name": "Mystify", "scene": "mystify",
+    {"name": "Dazzle", "scene": "dazzle",
      "params": {"speed": 1.0, "hue": 0.60, "complexity": 0.5, "glow": 1.1}},
     {"name": "Parametric Beats", "scene": "parametric",
      "params": {"speed": 1.0, "hue": 0.55, "complexity": 0.5, "glow": 1.2}},

@@ -347,6 +347,7 @@ _SETTINGS_TRUE_DEFAULTS = {
 _SETTINGS_STR_DEFAULTS = {
     "monitor": "",
     "audio_device": "",
+    "audio_source": "auto",
     "gpu_device": "",
     "last_visualization": "",
     "auto_random_mode": "off",

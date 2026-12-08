@@ -77,10 +77,19 @@ def snapshot_config(app, with_scene=False):
     return snap
 
 
-def apply_config(app, snap):
+def apply_config(app, snap, respect_locks=False):
     """Apply a config snapshot (dict), or scene defaults if None.
-    Falls back to per-item defaults for malformed entries."""
+    Falls back to per-item defaults for malformed entries.
+
+    respect_locks: when True (auto-randomizer path only), slots the
+    user locked with CTRL+QWERTY keep their LIVE index/override
+    instead of the snapshot's — the snapshot fills everything else.
+    Manual preset loads (digit keys, favorites) always apply fully,
+    locks included, so saving/loading stays deterministic."""
     o = app._opts()
+    locks = getattr(app, "mode_locks", []) or []
+    live_modes = list(app.modes)
+    live_ov = list(app.overrides)
     if snap is None or not isinstance(snap, dict):
         app.modes = [0] * len(o)
         app.overrides = [None] * len(o)
@@ -91,6 +100,10 @@ def apply_config(app, snap):
         app.modes = []
         app.overrides = []
         for i, opt in enumerate(o):
+            if respect_locks and i < len(locks) and locks[i]:
+                app.modes.append(live_modes[i] if i < len(live_modes) else 0)
+                app.overrides.append(live_ov[i] if i < len(live_ov) else None)
+                continue
             n = max(len(opt["values"]), 1)
             v = idx_in[i] if isinstance(idx_in, list) and \
                 i < len(idx_in) else 0

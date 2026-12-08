@@ -598,7 +598,11 @@ class SpectralLampScene(Scene):
         scheme_idx = int(round(app.mode_value(1))) % N_SCHEME
         w, h = app.win.get_framebuffer_size()
 
-        if self._spr_prog is None:
+        if self._spr_prog is None or self._glow_size is None:
+            # _glow_size is the LAST thing _gl_init sets; checking it
+            # too means a partially-failed init (exception mid-_gl_init)
+            # is retried wholesale next frame instead of leaving
+            # _glow_size None while _spr_prog looks initialized.
             self._gl_init(prog.ctx, w, h)
         gw, gh = self._glow_size
         if abs(gw - w // GLOW_DIV) > 2 or abs(gh - h // GLOW_DIV) > 2:

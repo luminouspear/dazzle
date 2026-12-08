@@ -759,14 +759,18 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
 # orphan-worker reaping (good-citizen cleanup)
 # ------------------------------------------------------------------
 _PS_REAP = (
-    "$me=$PID;"
     "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" |"
     " Where-Object { $_.CommandLine -like '*--multiprocessing-fork*' } |"
     " ForEach-Object {"
     "  $p=$_;"
     "  $par=Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\";"
-    "  if (-not $par) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue;"
-    "                    Write-Output $p.ProcessId }"
+    "  $bad = $false;"
+    "  if (-not $par) { $bad = $true };"
+    "  elseif ($par.CommandLine -notmatch 'dazzle|main\\.py|multiprocessing')"
+    "           { $bad = $true };"
+    "  if ($bad) { Stop-Process -Id $p.ProcessId -Force"
+    "                      -ErrorAction SilentlyContinue;"
+    "              Write-Output $p.ProcessId }"
     " }"
 )
 
@@ -1346,6 +1350,32 @@ def _capture_worker(device_substr, shared, worker_settings=None):
     # is deliberately NOT a requirement (unbuildable on CLT 3.9 /
     # Homebrew 3.14 as of 2026-12) — absence is normal, not an error.
 
+    ring = collections.deque(maxlen=FFT_SIZE * 2)
+    groups = np.zeros(N_GROUPS, dtype=np.float32)
+    beat = 0.0
+    bass_hist = collections.deque(maxlen=64)
+    gain = np.ones(N_GROUPS, dtype=np.float32)
+    grp_avg = np.full(N_GROUPS, 0.02, dtype=np.float32)
+
+    # ---- silence-gate state ----
+    silent_since = None        # monotonic time silence began
+    silent_reported = False    # warned for the current episode?
+    silent_loud_run = 0        # consecutive non-silent blocks
+    gated_run = 0              # consecutive gated blocks (hold)
+    last_warn_time = 0.0       # last warning emit time (cooldown)
+    dbg_last = 0.0
+
+    # ---- appended stereo/spectral state (parallel to mono) ----
+    bal_smooth = 0.0
+    prev_mag = None
+    l_rms = r_rms = corr = side_rms = 0.0
+    centroid = flux = 0.0
+    adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
+    floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
+    rel_med = 1.0               # anti-peg: recent typical rel level
+    peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
+    loud_env = 0.0              # slow loudness envelope (tier input)
+
     def _stage_linux(device_substr, feed):
         """Linux backend: subprocess monitor capture. Returns False on
         unrecoverable failure so the auto ladder can try the mic."""
@@ -1438,32 +1468,6 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 continue
 
     try:
-        ring = collections.deque(maxlen=FFT_SIZE * 2)
-        groups = np.zeros(N_GROUPS, dtype=np.float32)
-        beat = 0.0
-        bass_hist = collections.deque(maxlen=64)
-        gain = np.ones(N_GROUPS, dtype=np.float32)
-        grp_avg = np.full(N_GROUPS, 0.02, dtype=np.float32)
-
-        # ---- silence-gate state ----
-        silent_since = None        # monotonic time silence began
-        silent_reported = False    # warned for the current episode?
-        silent_loud_run = 0        # consecutive non-silent blocks
-        gated_run = 0              # consecutive gated blocks (hold)
-        last_warn_time = 0.0       # last warning emit time (cooldown)
-        dbg_last = 0.0
-
-        # ---- appended stereo/spectral state (parallel to mono) ----
-        bal_smooth = 0.0
-        prev_mag = None
-        l_rms = r_rms = corr = side_rms = 0.0
-        centroid = flux = 0.0
-        adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
-        floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
-        rel_med = 1.0               # anti-peg: recent typical rel level
-        peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
-        loud_env = 0.0              # slow loudness envelope (tier input)
-
         # ---- per-block pipeline (shared by every backend) ----
         def feed(mono, st_frames=None):
             """Extend the ring with one mono block, run the FFT +
@@ -1473,6 +1477,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             metrics — legacy callers pass nothing."""
             nonlocal ring, groups, beat, bass_hist, gain, grp_avg
             nonlocal silent_since, silent_reported, silent_loud_run
+            nonlocal gated_run
             nonlocal last_warn_time, dbg_last
             nonlocal bal_smooth, prev_mag
             nonlocal l_rms, r_rms, corr, side_rms, centroid, flux

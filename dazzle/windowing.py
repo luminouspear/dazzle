@@ -1282,6 +1282,17 @@ def fullscreen_on_current(app):
                 lambda dt: _diag_geometry(app, "fs t+0.2s"), 0.2)
             pyglet.clock.schedule_once(
                 lambda dt: _diag_geometry(app, "fs t+2s"), 2.0)
+            # Refresh-rate driven pacing decision AFTER the monitor
+            # transition: apply_fps_limit() re-reads the real refresh
+            # rate of the monitor we just moved to and re-issues the
+            # vsync/pacer split. Without this a stale pre-transition
+            # decision sticks (observed: vsync ON at readback=1 on a
+            # 180Hz panel, main thread wedged in flip()'s swap).
+            try:
+                app.apply_fps_limit()
+            except Exception as e:
+                print("[diag] post-fullscreen apply_fps_limit "
+                      "failed: %r" % (e,), flush=True)
         else:
             # win32 unavailable: pyglet fallback
             win.set_fullscreen(True)
@@ -1308,6 +1319,14 @@ def fullscreen_on_current(app):
                 _restore_windowed(app, hwnd, st)
                 w, h = st["size"]
                 _sync_pyglet_size(win, max(320, int(w)), max(240, int(h)))
+                # pacing decision is per-geometry: re-apply after the
+                # windowed restore (window may be back on a monitor
+                # with a different refresh rate).
+                try:
+                    app.apply_fps_limit()
+                except Exception as e:
+                    print("[diag] post-unfullscreen apply_fps_limit "
+                          "failed: %r" % (e,), flush=True)
                 print("[diag] exited manual fullscreen")
             pyglet.clock.schedule_once(_unfullscreen, 0.1)
         else:

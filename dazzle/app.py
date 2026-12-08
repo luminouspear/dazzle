@@ -125,8 +125,7 @@ def _interrupt_watchdog(fd):
         if _interrupt_deadline is None:
             _interrupt_deadline = _t.monotonic() + FORCE_EXIT_AFTER_S
             print("Interrupted — shutting down. (press Ctrl+C again "
-                  "to force-exit immediately)", flush=True)
-            # keep draining: one more SIGINT before the deadline
+                  "to force-exit immediately)", flush=True)            # keep draining: one more SIGINT before the deadline
             # = force exit now (non-blocking fd: EAGAIN just means
             # no second press yet — NOT a reason to abandon countdown)
             dl = _interrupt_deadline
@@ -145,6 +144,14 @@ def _interrupt_watchdog(fd):
                   "forcing exit.", flush=True)
         else:
             print("[exit] force exit requested.", flush=True)
+        # last-chance worker cleanup: os._exit skips daemon teardown,
+        # so explicitly kill the capture worker and reap orphans here,
+        # exactly as the normal shutdown path does.
+        try:
+            from .audio import reap_orphan_workers
+            reap_orphan_workers(timeout=3.0)
+        except Exception:
+            pass
         try:
             _sys.stdout.flush()
             _sys.stderr.flush()
@@ -1333,6 +1340,32 @@ def run():
                           "dumping all thread stacks:" % stale,
                           flush=True)
                     faulthandler.dump_traceback(file=sys.stderr)
+                # sustained stall: wedged in a native swap with no
+                # recovery in sight. Bail out hard (and clean up the
+                # audio worker) instead of hanging until a manual
+                # Ctrl+C — critical for unattended --bench runs.
+                if stale > 15.0:
+                    print("[watchdog] stall exceeded 15s — forcing "
+                          "exit (audio worker cleanup).", flush=True)
+                    try:
+                        app.tap.shutdown()
+                    except Exception:
+                        pass
+                    try:
+                        from .audio import reap_orphan_workers
+                        reap_orphan_workers(timeout=3.0)
+                    except Exception:
+                        pass
+                    try:
+                        persist_state(app, final=True)
+                    except Exception:
+                        pass
+                    try:
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                    os._exit(1)
 
         _threading.Thread(target=_watchdog, daemon=True).start()
         print("[fps] pump loop alive: cap=%s unlocked=%s" % (

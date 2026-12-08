@@ -49,8 +49,8 @@ COUNTS = [16, 32, 64, 96]                 # Y presets
 N_MAX = COUNTS[-1]
 PUFFS = 12                                # sprite puffs per comet trail
 HIST_MAX = 128                            # history samples per comet
-INST_FLOATS = 11                          # x,y,len,halfw,angle,bend,
-                                          # r,g,b,a,kind
+INST_FLOATS = 10                          # x,y,len,halfw,angle,bend,
+                                          # r,g,b,a
 
 # ---------------- look ----------------
 # Missile-Command-with-comet-energy tuning: crisp energetic heads,
@@ -145,7 +145,6 @@ _SPRITE_VERT = """
 #version 330
 in vec2  in_corner;      // per-vertex quad corner (-1..1)
 in vec2  in_center;      // per-instance ndc centre
-in float in_pad;         // stride padding (unused)
 in float in_len;         // streak half-length (ndc-y)
 in float in_halfw;       // half width (ndc-y)
 in float in_angle;       // streak direction, radians
@@ -163,7 +162,7 @@ void main() {
     float ca = cos(in_angle), sa = sin(in_angle);
     // local frame: u along the streak, v across (both ndc-y units)
     float lu = in_corner.x * in_len;
-    float lv = in_corner.y * in_halfw + 0.0 * in_pad;  // pad: keep attr live
+    float lv = in_corner.y * in_halfw;
     // SPINE BENDING (vertex stage): displace the ribbon sideways
     // along a parabola anchored at both ends, peaking at in_bend
     // widths at the midpoint — the quad itself follows the path.
@@ -349,8 +348,8 @@ class LaserShowScene(Scene):
              # /i per buffer entry and the divisor applies to the whole
              # buffer — which is what we want: every attribute here is
              # per-instance. /i goes on the LAST attribute only.
-             (self._inst_buf, "2f 3f 1f 1f 1f 1f 1f 1f/i",
-              "in_center", "in_pad", "in_len", "in_halfw",
+             (self._inst_buf, "2f 1f 1f 1f 1f 1f 1f 1f/i",
+              "in_center", "in_len", "in_halfw",
               "in_angle", "in_bend", "in_color", "in_alpha")])
         gw, gh = max(w // GLOW_DIV, 8), max(h // GLOW_DIV, 8)
         self._glow_tex = ctx.texture((gw, gh), 4, dtype="f2")
@@ -686,7 +685,11 @@ class LaserShowScene(Scene):
         scheme_idx = int(round(app.mode_value(1))) % N_SCHEME
         w, h = app.win.get_framebuffer_size()
 
-        if self._spr_prog is None:
+        if self._spr_prog is None or self._glow_size is None:
+            # _glow_size is the LAST thing _gl_init sets; checking it
+            # too means a partially-failed init (exception mid-_gl_init)
+            # is retried wholesale next frame instead of leaving
+            # _glow_size None while _spr_prog looks initialized.
             self._gl_init(prog.ctx, w, h)
         gw, gh = self._glow_size
         if abs(gw - w // GLOW_DIV) > 2 or abs(gh - h // GLOW_DIV) > 2:
@@ -811,17 +814,15 @@ class LaserShowScene(Scene):
         inst[:, 1] = (hy + sy_) * 0.5            # head↔tail MIDPOINT,
                                                  # so the quad spans
                                                  # exactly head→tail
-        inst[:, 2] = 0.0                         # pad
-        inst[:, 3] = np.maximum(seg, 1e-3)       # half-length
-        inst[:, 4] = np.maximum(TAIL_R * self.szvar[:n] * hero_sz,
+        inst[:, 2] = np.maximum(seg, 1e-3)       # half-length
+        inst[:, 3] = np.maximum(TAIL_R * self.szvar[:n] * hero_sz,
                                 0.005)
-        inst[:, 5] = angle
-        inst[:, 6] = bend
-        inst[:, 7] = hr
-        inst[:, 8] = hg
-        inst[:, 9] = hb
-        inst[:, 10] = head_a
-        # kind = 0 (comet body) stays zero
+        inst[:, 4] = angle
+        inst[:, 5] = bend
+        inst[:, 6] = hr
+        inst[:, 7] = hg
+        inst[:, 8] = hb
+        inst[:, 9] = head_a
 
         # ---- render into the glow buffer ----
         ctx = prog.ctx

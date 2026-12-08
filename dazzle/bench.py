@@ -284,6 +284,14 @@ class BenchRunner:
                 except Exception as e:
                     print("[bench] fullscreen failed (%r) — continuing "
                           "windowed" % (e,), flush=True)
+                # pacing must reflect post-fullscreen geometry:
+                # fullscreen_on_current re-applies it internally, but
+                # re-issue here in case it short-circuited (win32 entry
+                # unavailable, exception, fallback path).
+                try:
+                    self.app.apply_fps_limit()
+                except Exception:
+                    pass
             if now - self.t0 >= FS_GRACE_S + 1.5:
                 self._begin_scene(0)
             return

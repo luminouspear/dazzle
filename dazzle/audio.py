@@ -1345,6 +1345,98 @@ def _capture_worker(device_substr, shared, worker_settings=None):
     # the Accessory policy structurally forbids Dock presence. Pyobjc
     # is deliberately NOT a requirement (unbuildable on CLT 3.9 /
     # Homebrew 3.14 as of 2026-12) — absence is normal, not an error.
+
+    def _stage_linux(device_substr, feed):
+        """Linux backend: subprocess monitor capture. Returns False on
+        unrecoverable failure so the auto ladder can try the mic."""
+        from .audio_linux import capture_frames
+        try:
+            print("Audio: Linux loopback capture started "
+                  "(worker process).", flush=True)
+            for data in capture_frames(device_substr):
+                # generator already yields mono float32 blocks
+                feed(data)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except Exception as exc:
+            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
+            if DEBUG_AUDIO_WORKER:
+                traceback.print_exc()
+        return False
+
+    def _stage_mac_output(helper, worker_settings, device_substr, feed,
+                          allow_perm_fallback=False):
+        """macOS backend: ScreenCaptureKit helper via subprocess.
+        With allow_perm_fallback (auto mode), Screen Recording denial
+        raises _PermissionDenied so the ladder can try the mic."""
+        sample_rate = _mac_sample_rate(worker_settings)
+        try:
+            print("Audio: macOS ScreenCaptureKit capture "
+                  "started (worker process).", flush=True)
+            for data in _mac_capture_frames(
+                    helper, sample_rate, device_substr,
+                    _fallback_on_permission=allow_perm_fallback):
+                mono, st_frames = data \
+                    if isinstance(data, tuple) else (data, None)
+                feed(mono, st_frames)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit):
+            raise
+        except Exception as exc:
+            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
+            if DEBUG_AUDIO_WORKER:
+                traceback.print_exc()
+        return False
+
+    def _stage_windows_loopback(device_substr, feed):
+        """Windows backend: soundcard loopback with the existing
+        device-retry loop (survives endpoint loss indefinitely)."""
+        with shared.get_lock():
+            shared[SOURCE_SLOT] = 0.0
+        while True:
+            try:
+                mic, dev_name = _resolve_loopback(device_substr)
+                print("Audio: loopback target '%s'" % dev_name,
+                      flush=True)
+                with mic.recorder(samplerate=SAMPLE_RATE) as rec:
+                    print("Audio: loopback capture started (worker "
+                          "process).", flush=True)
+                    # reconnected: reset gate, keep cooldown running
+                    silent_since = None
+                    silent_reported = False
+                    silent_loud_run = 0
+                    while True:
+                        data = rec.record(numframes=BLOCK)
+                        st = data if (isinstance(data, np.ndarray)
+                                      and data.ndim == 2
+                                      and data.shape[1] >= 2) \
+                            else None
+                        mono = np.asarray(data, dtype=np.float32)
+                        if mono.ndim == 2:
+                            mono = np.sqrt(
+                                (mono.astype(np.float64) ** 2)
+                                .mean(axis=1)).astype(np.float32)
+                        feed(mono, st)
+
+            except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                raise
+            except Exception as exc:
+                if _is_device_invalidation(exc):
+                    # endpoint vanished (sleep/wake/replug/reset):
+                    # wait, then rebuild with a fresh device lookup
+                    print("Audio: capture device invalidated — "
+                          "reconnecting in %.1fs..." % _RETRY_DELAY,
+                          flush=True)
+                    if DEBUG_AUDIO_WORKER:
+                        traceback.print_exc()
+                    time.sleep(_RETRY_DELAY)
+                    continue
+                # unknown failure: report once per cycle and retry
+                print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
+                if DEBUG_AUDIO_WORKER:
+                    traceback.print_exc()
+                time.sleep(_RETRY_DELAY)
+                continue
+
     try:
         ring = collections.deque(maxlen=FFT_SIZE * 2)
         groups = np.zeros(N_GROUPS, dtype=np.float32)
@@ -1676,98 +1768,6 @@ def _capture_worker(device_substr, shared, worker_settings=None):
     except BrokenPipeError:
         # parent already gone: exit silently
         pass
-
-    def _stage_linux(device_substr, feed):
-        """Linux backend: subprocess monitor capture. Returns False on
-        unrecoverable failure so the auto ladder can try the mic."""
-        from .audio_linux import capture_frames
-        try:
-            print("Audio: Linux loopback capture started "
-                  "(worker process).", flush=True)
-            for data in capture_frames(device_substr):
-                # generator already yields mono float32 blocks
-                feed(data)
-        except (KeyboardInterrupt, SystemExit, GeneratorExit):
-            raise
-        except Exception as exc:
-            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
-            if DEBUG_AUDIO_WORKER:
-                traceback.print_exc()
-        return False
-
-    def _stage_mac_output(helper, worker_settings, device_substr, feed,
-                          allow_perm_fallback=False):
-        """macOS backend: ScreenCaptureKit helper via subprocess.
-        With allow_perm_fallback (auto mode), Screen Recording denial
-        raises _PermissionDenied so the ladder can try the mic."""
-        sample_rate = _mac_sample_rate(worker_settings)
-        try:
-            print("Audio: macOS ScreenCaptureKit capture "
-                  "started (worker process).", flush=True)
-            for data in _mac_capture_frames(
-                    helper, sample_rate, device_substr,
-                    _fallback_on_permission=allow_perm_fallback):
-                mono, st_frames = data \
-                    if isinstance(data, tuple) else (data, None)
-                feed(mono, st_frames)
-        except (KeyboardInterrupt, SystemExit, GeneratorExit):
-            raise
-        except Exception as exc:
-            print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
-            if DEBUG_AUDIO_WORKER:
-                traceback.print_exc()
-        return False
-
-    def _stage_windows_loopback(device_substr, feed):
-        """Windows backend: soundcard loopback with the existing
-        device-retry loop (survives endpoint loss indefinitely)."""
-        with shared.get_lock():
-            shared[SOURCE_SLOT] = 0.0
-        while True:
-            try:
-                mic, dev_name = _resolve_loopback(device_substr)
-                print("Audio: loopback target '%s'" % dev_name,
-                      flush=True)
-                with mic.recorder(samplerate=SAMPLE_RATE) as rec:
-                    print("Audio: loopback capture started (worker "
-                          "process).", flush=True)
-                    # reconnected: reset gate, keep cooldown running
-                    silent_since = None
-                    silent_reported = False
-                    silent_loud_run = 0
-                    while True:
-                        data = rec.record(numframes=BLOCK)
-                        st = data if (isinstance(data, np.ndarray)
-                                      and data.ndim == 2
-                                      and data.shape[1] >= 2) \
-                            else None
-                        mono = np.asarray(data, dtype=np.float32)
-                        if mono.ndim == 2:
-                            mono = np.sqrt(
-                                (mono.astype(np.float64) ** 2)
-                                .mean(axis=1)).astype(np.float32)
-                        feed(mono, st)
-
-            except (KeyboardInterrupt, SystemExit, GeneratorExit):
-                raise
-            except Exception as exc:
-                if _is_device_invalidation(exc):
-                    # endpoint vanished (sleep/wake/replug/reset):
-                    # wait, then rebuild with a fresh device lookup
-                    print("Audio: capture device invalidated — "
-                          "reconnecting in %.1fs..." % _RETRY_DELAY,
-                          flush=True)
-                    if DEBUG_AUDIO_WORKER:
-                        traceback.print_exc()
-                    time.sleep(_RETRY_DELAY)
-                    continue
-                # unknown failure: report once per cycle and retry
-                print("AUDIO CAPTURE FAILED: %r" % exc, flush=True)
-                if DEBUG_AUDIO_WORKER:
-                    traceback.print_exc()
-                time.sleep(_RETRY_DELAY)
-                continue
-
 
 # ------------------------------------------------------------------
 # auto-detect active playback source

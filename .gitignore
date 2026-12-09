@@ -88,3 +88,7 @@ tools/**/*.sha256
 # local-only docs and media
 *.png
 *.gif
+
+# Stray shell redirects: pw-record/parec "- >" accidents land here
+/-
+*- 

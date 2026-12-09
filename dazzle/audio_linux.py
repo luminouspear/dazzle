@@ -33,13 +33,15 @@
 # etc.) expose NO monitor nodes by name at all, so even
 # <sink>.monitor and @DEFAULT_MONITOR@ fail with "no target node
 # available". Resolution order therefore is:
-#   1. user's pinned substring -> monitor/sink node id (pw-dump match);
-#   2. default sink's NUMERIC node id via pw-dump (recording a sink
-#      node taps its monitor ports — works even with no monitor
-#      names in the graph);
-#   3. "<default-sink>.monitor" name;
-#   4. @DEFAULT_MONITOR@ token;
-#   5. bare invocation (last resort).
+#   1. user's pinned substring -> monitor/sink node (pw-dump match);
+#   2. default sink's OBJECT SERIAL via pw-dump — newer pw-record
+#      builds resolve --target against the object serial, NOT the
+#      legacy numeric node id; passing the node id fails with
+#      "no target node available";
+#   3. default sink's legacy numeric node id (older builds);
+#   4. "<default-sink>.monitor" name;
+#   5. @DEFAULT_MONITOR@ token;
+#   6. bare invocation (last resort).
 # The target is re-resolved on every reconnect, so sink changes and
 # device swaps are picked up.
 #
@@ -125,6 +127,7 @@ def _pw_dump_nodes():
                 continue
             nodes.append({
                 "id": obj.get("id"),
+                "serial": props.get("object.serial"),
                 "name": props.get("node.name") or "",
                 "media_class": media,
             })
@@ -332,13 +335,20 @@ def _resolve_pw_target(device_substr):
         if matched is not None:
             return matched
 
-    # Explicit numeric node id for the default sink — the form that
-    # works even when the graph exposes no monitor node names.
+    # Default sink resolved via pw-dump. Newer pw-record builds
+    # resolve --target against the OBJECT SERIAL, not the legacy
+    # numeric node id — passing the id fails with "no target node
+    # available" on those builds. Serial first, node id as the
+    # fallback for older builds. Recording a sink node taps its
+    # monitor ports — works even with no monitor node names in
+    # the graph.
     sink_name = _pw_default_sink()
     if sink_name:
         for node in _pw_dump_nodes():
             if node["name"] == sink_name and \
                     node["media_class"] == "Audio/Sink":
+                if node.get("serial"):
+                    return str(node["serial"])
                 return str(node["id"])
 
     # Named monitor form.
@@ -370,11 +380,20 @@ def _match_pipe_target(device_substr):
         low = node["name"].lower()
         if want in low and (".monitor" in low
                             or node["media_class"] == "Audio/Sink"):
-            return str(node["id"])
+            return _node_target_str(node)
     for node in nodes:
         if want in node["name"].lower():
-            return str(node["id"])
+            return _node_target_str(node)
     return None
+
+
+def _node_target_str(node):
+    """Best --target string for a pw-dump node: object.serial when
+    available (what modern pw-record resolves), else the numeric
+    node id."""
+    if node.get("serial"):
+        return str(node["serial"])
+    return str(node["id"])
 
 
 def _match_pa_source(device_substr):

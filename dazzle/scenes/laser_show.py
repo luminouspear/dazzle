@@ -162,11 +162,7 @@ void main() {
     float ca = cos(in_angle), sa = sin(in_angle);
     // local frame: u along the streak, v across (both ndc-y units)
     float lu = in_corner.x * in_len;
-<<<<<<< HEAD
     float lv = in_corner.y * in_halfw;
-=======
-    float lv = in_corner.y * in_halfw ;  // pad: keep attr live
->>>>>>> 0338525 (Performance sweep across scenes.)
     // SPINE BENDING (vertex stage): displace the ribbon sideways
     // along a parabola anchored at both ends, peaking at in_bend
     // widths at the midpoint — the quad itself follows the path.
@@ -352,11 +348,7 @@ class LaserShowScene(Scene):
              # /i per buffer entry and the divisor applies to the whole
              # buffer — which is what we want: every attribute here is
              # per-instance. /i goes on the LAST attribute only.
-<<<<<<< HEAD
-             (self._inst_buf, "2f 1f 1f 1f 1f 1f 1f 1f/i",
-=======
              (self._inst_buf, "2f 1f 1f 1f 1f 3f 1f/i",
->>>>>>> 0338525 (Performance sweep across scenes.)
               "in_center", "in_len", "in_halfw",
               "in_angle", "in_bend", "in_color", "in_alpha")])
         gw, gh = max(w // GLOW_DIV, 8), max(h // GLOW_DIV, 8)
@@ -831,10 +823,7 @@ class LaserShowScene(Scene):
         inst[:, 7] = hg
         inst[:, 8] = hb
         inst[:, 9] = head_a
-<<<<<<< HEAD
-=======
         # kind = 0 (comet body) stays zero
->>>>>>> 0338525 (Performance sweep across scenes.)
 
         # ---- render into the glow buffer ----
         ctx = prog.ctx

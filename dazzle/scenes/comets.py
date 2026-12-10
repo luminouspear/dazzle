@@ -67,6 +67,10 @@ ORBIT_R_MAX_FRAC = 0.95
 ORBIT_RESP_SWING = 0.35   # rms-driven GM swing factor at R=1.0
 ORBIT_RESP_PHASE = 0.30   # per-comet sinusoidal desync amplitude
 ORBIT_ESCAPE_R = 1.8      # slingshot recycle radius (x half-heights)
+# EXAGGERATION: high R (HOT/HAIRTRIGGER) widens the whole swing range
+# — the gravity well surges on loud passages, comets plunge inward
+# and slingshot out on wild elliptical arcs. Zero at GENTLE/NORMAL.
+ORBIT_RESP_EXAG = 0.9     # extra GM swing multiplier at R=HAIRTRIGGER
 
 # FOUNTAIN mode
 FOUNT_NOZZLE_Y = 1.25     # nozzle Y below the screen (x half-heights)
@@ -80,6 +84,14 @@ FW_BURST_N = 24           # sparks per beat volley
 FW_BURST_V = 0.85         # radial spark speed at detonation
 FW_BURST_G = 0.35         # spark gravity (lighter than fountain shells)
 FW_DRAG = 1.4             # per-second spark velocity damping
+FW_PAD_SPREAD = 0.85      # launch-pad x spread across the baseline
+                           # (fraction of half-width; was +-0.06 centre)
+FW_CHAIN_P = 0.20         # chance a detonation spawns a SECONDARY
+                           # firework at the burst point (which rolls
+                           # the same chance again — recursive chains)
+FW_CHAIN_MAXDEPTH = 4    # hard cap: generation depth of chains
+FW_CHAIN_V = 1.1          # secondary ascent speed (fraction of the
+                           # parent burst's spark speed)
 
 # VORTEX mode
 VORT_W = 1.4              # base angular speed (rad/s)
@@ -535,8 +547,12 @@ class CometsScene(Scene):
             for p in self.agents:
                 dx, dy = p.x, p.y
                 r = max(math.hypot(dx, dy), 1e-5)
+                # EXAGGERATION: the R response widens the whole GM
+                # swing range so high-R orbits plunge and slingshot on
+                # wild ellipses instead of gently breathing circles
+                exag = 1.0 + ORBIT_RESP_EXAG * (resp - 1.0)
                 gm = ORBIT_GM * breathe \
-                    * (1.0 + ORBIT_RESP_PHASE * resp * rms
+                    * (1.0 + ORBIT_RESP_PHASE * resp * exag * rms
                        * math.sin(now * 2.1 + p.phase))
                 acc = -gm / (r * r * r)
                 ax, ay = dx * acc, dy * acc
@@ -573,6 +589,7 @@ class CometsScene(Scene):
                 # comets burst this frame
                 asc = sorted((q for q in self.agents if q.state == 0),
                              key=lambda q: -q.y)[:FW_BURST_N]
+                chains = []          # queued secondary detonations
                 for q in asc:
                     q.state = 1
                     a0 = random.uniform(0.0, 6.2831853)
@@ -581,6 +598,12 @@ class CometsScene(Scene):
                     q.vy = math.sin(a0) * v
                     q.lx = None
                     q.hist.clear()
+                    # CHAIN: a burst has a chance to spawn a secondary
+                    # firework at the detonation point (which rolls the
+                    # same chance for ITS burst, recursively, bounded)
+                    if random.random() < FW_CHAIN_P:
+                        chains.append((q.x, q.y, 1))
+                self._fw_chains = chains
             pad_y = -hh * FOUNT_NOZZLE_Y
             for p in self.agents:
                 if p.state == 0:
@@ -597,6 +620,9 @@ class CometsScene(Scene):
                         p.vy = math.sin(a0) * v
                         p.lx = None
                         p.hist.clear()
+                        # apogee bursts roll the chain chance too
+                        if random.random() < FW_CHAIN_P:
+                            self._fw_chains.append((p.x, p.y, 1))
                 else:
                     # spark: radial coast with drag and light gravity
                     p.vx *= math.exp(-FW_DRAG * dt)
@@ -604,11 +630,29 @@ class CometsScene(Scene):
                         - FW_BURST_G * dt
                     p.x += p.vx * spdMul * dt
                     p.y += p.vy * spdMul * dt
-                    # dead spark: recycle to the launch pad
+                    # dead spark: recruit into a queued chain burst if
+                    # one is waiting (secondary firework), else recycle
+                    # to the launch pad
                     if p.y < pad_y:
-                        p.state = 0
-                        p.x = random.uniform(-0.06, 0.06)
-                        p.y = pad_y
+                        if getattr(self, "_fw_chains", None):
+                            cx, cy, depth = self._fw_chains.pop(0)
+                            p.state = 1      # burst in place, mid-air
+                            p.x = cx
+                            p.y = cy
+                            a0 = random.uniform(0.0, 6.2831853)
+                            v = FW_BURST_V * FW_CHAIN_V \
+                                * random.uniform(0.7, 1.3)
+                            p.vx = math.cos(a0) * v
+                            p.vy = math.sin(a0) * v
+                            if random.random() < FW_CHAIN_P \
+                                    and depth < FW_CHAIN_MAXDEPTH:
+                                self._fw_chains.append(
+                                    (cx, cy, depth + 1))
+                        else:
+                            p.state = 0
+                            p.x = random.uniform(-hw, hw) \
+                                * FW_PAD_SPREAD
+                            p.y = pad_y
                         p.lx = None
                         p.hist.clear()
                 p.hist.append((now, p.x, p.y))
@@ -824,10 +868,11 @@ class CometsScene(Scene):
         pad_y = -hh * FOUNT_NOZZLE_Y
         for p in self.agents:
             p.state = 0
-            p.x = random.uniform(-0.06, 0.06)
+            p.x = random.uniform(-hw, hw) * FW_PAD_SPREAD
             p.y = pad_y + random.uniform(0.0, 0.8) * hh
             p.lx = None
             p.hist.clear()
+        self._fw_chains = []
 
     # ---------------- GL resources -----------------------------------
     def _ensure_gl(self, ctx, w, h):

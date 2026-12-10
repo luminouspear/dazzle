@@ -13,13 +13,12 @@
 # it can never flash to white.
 #
 # CONTROLS:
-#   Q LOOK      — REFLECTIVE / SUN DISC / RIM-FIRE / PRISM SHATTER /
-#                 HAL-9000 / PHOSPHOR-SCOPE / CHROMA-SPLIT / ANGRY SUN /
-#                 FLUID ORB
-#   W           — action: RECOLOR — cycle SOLID <-> GRADIENT color
-#                 mode, choosing randomly within the target mode
-#                 (radial or angular), with a fresh hue, applied to
-#                 every look
+#   Q LOOK      — HAL / REFLECTIVE / RIM-FIRE / PRISM SHATTER /
+#                 PHOSPHOR-SCOPE / CHROMA-SPLIT / ANGRY SUN / FLUID ORB
+#                 (HAL is the base look)
+#   W COLOR     — action: cycle SOLID -> RADIAL -> ANGULAR color scheme,
+#                 fresh hue each press, applied to every look (incl.
+#                 phosphor-scope's trace)
 #   E INTENSITY — DIM / NORMAL / BRIGHT / SEARING
 #   R REACT     — FLAT / SUBTLE / LIVE / PUNCHY (scales energy response)
 #   T GAZE      — CENTER / DRIFT / FOLLOW-RHYTHM (HAL + CHROMA lock center)
@@ -36,20 +35,20 @@ import time
 import pyglet
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL
+from ..base import Scene, COMMON_GLSL
 
 OPTS = [
     {"name": "LOOK",
-     "labels": ["REFLECTIVE", "SUN DISC", "RIM-FIRE", "PRISM SHATTER",
-                "HAL-9000", "PHOSPHOR-SCOPE", "CHROMA-SPLIT", "ANGRY SUN",
+     "labels": ["HAL", "REFLECTIVE", "RIM-FIRE", "PRISM SHATTER",
+                "PHOSPHOR-SCOPE", "CHROMA-SPLIT", "ANGRY SUN",
                 "FLUID ORB"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]},  # slot 0 (Q)
-    {"name": "RECOLOR",                                    # slot 1 (W = action)
-     "labels": ["RECOLOR"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]},  # slot 0 (Q)
+    {"name": "COLOR",                                      # slot 1 (W = action)
+     "labels": ["-"],
      "values": [0.0]},
     {"name": "INTENSITY",
      "labels": ["DIM", "NORMAL", "BRIGHT", "SEARING"],
-     "values": [0.16, 0.24, 0.34, 0.44]},                    # slot 2 (E)
+     "values": [0.28, 0.42, 0.58, 0.75]},                    # slot 2 (E)
     {"name": "REACT", "labels": ["FLAT", "SUBTLE", "LIVE", "PUNCHY"],
      "values": [0.1, 0.23, .46, .58]},                      # slot 3 (R)
     {"name": "GAZE", "labels": ["CENTER", "DRIFT", "FOLLOW-RHYTHM"],
@@ -185,48 +184,13 @@ vec3 lookReflective(vec2 uv, float energy, float pupilR, float flare) {
     vec3 amb = schemeColor(0.5, r, ang, 0.0) * skirt;
 
     vec3 raw = kept + ink + rings + amb;
-    vec3 col = raw / (1.0 + raw * 0.75);
+    vec3 col = raw / (1.0 + raw * 0.45);
     float pupil = smoothstep(pupilR, pupilR - 0.006, r);
     col = mix(col, vec3(0.004), pupil);
     return col;
 }
 
-// ---------- LOOK 1: SUN DISC (slow-breathing giant star) ----------
-vec3 lookSunDisc(vec2 uv, float energy, float pupilR, float flare) {
-    vec2 ep = uv - u_gaze;
-    float r = length(ep);
-
-    float bass = bandLevel(0, u_react);
-
-    float breathe = 0.04 * sin(u_time * 0.5) * (0.5 + energy);
-    float surfR = pupilR * (3.2 + 0.6 * energy) + breathe * pupilR;
-
-    float t = u_time * 0.30 + u_seed;
-    float turb = turbulence(ep * (2.2 + 0.8 * energy), t) * 0.7
-               + turbulence(ep * 5.5, t * 1.7) * 0.3;
-    float gran = 1.0 + 0.20 * turb * (0.5 + 0.5 * bass + energy * 0.4);
-
-    float disc = smoothstep(surfR, surfR * 0.55, r);
-    float limb = smoothstep(surfR, surfR * 0.75, r);
-    float temp = clamp(0.45 + 0.25 * energy + 0.30 * turb
-                       - 0.35 * (1.0 - limb), 0.0, 1.0);
-    vec3 col = fireColor(temp) * disc * gran
-             * (0.30 + 0.45 * energy) * u_intensity;
-
-    float prom = exp(-abs(r - surfR * 1.06) * 18.0)
-               * (0.5 + 0.5 * turb)
-               * (0.10 + 0.30 * energy + 0.2 * flare) * u_intensity;
-    col += fireColor(0.55) * prom;
-
-    float corona = exp(-r * (2.6 - 0.5 * energy))
-                 * (0.04 + 0.10 * energy) * u_intensity;
-    col += fireColor(0.35) * corona;
-
-    col = col / (1.0 + col * 0.8);
-    return col;
-}
-
-// ---------- LOOK 2: RIM-FIRE (flares erupting around the rim) ----------
+// ---------- LOOK 1: RIM-FIRE (flares erupting around the rim) ----------
 vec3 lookRimFire(vec2 uv, float energy, float pupilR, float flare) {
     vec2 ep = uv - u_gaze;
     float r = length(ep);
@@ -265,7 +229,7 @@ vec3 lookRimFire(vec2 uv, float energy, float pupilR, float flare) {
     float glow = exp(-r * (2.4 - 0.5 * energy)) * (0.04 + 0.08 * energy);
     col += fireColor(0.35) * glow * u_intensity;
 
-    col = col / (1.0 + col * 0.8);
+    col = col / (1.0 + col * 0.55);
     return col;
 }
 
@@ -371,24 +335,27 @@ vec3 lookPhosphor(vec2 uv, float energy, float pupilR, float flare) {
     float irisR = pupilR * 2.4 + wave * amp + energy * 0.015;
     float trace = exp(-abs(r - irisR) * 120.0)
                 * (0.35 + 0.9 * energy + 0.3 * flare) * u_intensity;
-    vec3 green = vec3(0.25, 1.0, 0.45);
-    vec3 col = kept * green;
-    col += green * trace * 0.55;
-    col += green * trace * trace * 0.6;
+    // phosphor colour now flows through the W scheme (fresh hue per
+    // press) instead of the hardcoded green; sat boosted slightly to
+    // keep the CRT-trace feel with a bright, near-white core
+    vec3 phos = hsv(fract(u_hue), 0.85, 1.0);
+    vec3 col = kept * phos;
+    col += phos * trace * 0.55;
+    col += phos * trace * trace * 0.6;
 
     float scan = 0.94 + 0.06 * sin(v_uv.y * u_res.y * 3.14159);
     col *= scan;
 
     float ph = fract(u_time * 0.07);
     float sweep = exp(-abs(v_uv.y - ph) * 180.0) * 0.10 * u_intensity;
-    col += green * sweep;
+    col += phos * sweep;
 
-    col += vec3(0.02, 0.06, 0.03) * exp(-r * 2.5) * u_intensity;
+    col += phos * 0.10 * exp(-r * 2.5) * u_intensity;
 
     float face = smoothstep(0.55, 0.45, r);
     col *= face;
 
-    col = col / (1.0 + col * 0.8);
+    col = col / (1.0 + col * 0.55);
     return col;
 }
 
@@ -633,20 +600,18 @@ void main() {
 
     vec3 col;
     if (u_look < 0.5) {
-        col = lookReflective(uv, u_energy, pupilR, flare);
+        col = lookHal(uv, u_energy, flare);                 // base look
     } else if (u_look < 1.5) {
-        col = lookSunDisc(uv, u_energy, pupilR, flare);
+        col = lookReflective(uv, u_energy, pupilR, flare);
     } else if (u_look < 2.5) {
         col = lookRimFire(uv, u_energy, pupilR, flare);
     } else if (u_look < 3.5) {
         col = lookPrism(uv, u_energy, pupilR, flare);
     } else if (u_look < 4.5) {
-        col = lookHal(uv, u_energy, flare);
-    } else if (u_look < 5.5) {
         col = lookPhosphor(uv, u_energy, pupilR, flare);
-    } else if (u_look < 6.5) {
+    } else if (u_look < 5.5) {
         col = lookChroma(uv, u_energy, pupilR, flare);
-    } else if (u_look < 7.5) {
+    } else if (u_look < 6.5) {
         col = lookAngrySun(uv, u_energy, pupilR, flare);
     } else {
         col = lookFluidOrb(uv, u_energy, pupilR, flare);
@@ -684,19 +649,19 @@ class BigBrotherScene(Scene):
         self.recolor_flash = 0.0     # brief W-press feedback pulse
         self._drift_seed = random.uniform(0.0, 100.0)
 
-    # ---- action: cycle SOLID <-> GRADIENT color mode, choosing
-    # randomly within the target mode, with a fresh hue ----
+    # ---- action: cycle SOLID -> RADIAL -> ANGULAR, fresh hue ----
     def action_recolor(self, app):
-        if self.scheme < 0.5:
-            # currently solid -> jump to a random gradient flavor
-            self.scheme = float(random.randint(1, 2))
-        else:
-            # currently gradient -> back to solid
-            self.scheme = 0.0
+        self.scheme = (self.scheme + 1.0) % 3.0
         self.hue = random.random()
         # brief pulse so the press is visible even on silent audio;
         # injected via the beat envelope (already flash-smoothed)
         self.recolor_flash = 1.0
+
+    def action_slot_label(self, slot):
+        if slot == 1:
+            return ("SOLID" if self.scheme < 0.5 else
+                    "RADIAL" if self.scheme < 1.5 else "ANGULAR")
+        return "-"
 
     def update_cpu(self, app, vals, dt, now):
         react = app.mode_value(3)
@@ -726,8 +691,8 @@ class BigBrotherScene(Scene):
                 self.beat_env += (self.recolor_flash - self.beat_env) \
                     * min(1.0, dt * 10.0)
 
-        # HAL (4) and CHROMA-SPLIT (6): gaze locked dead center, hue parked
-        if 1.5 < look < 2.5 or 3.5 < look < 4.5 or 5.5 < look < 6.5:
+        # HAL (0) and CHROMA-SPLIT (5): gaze locked dead center, hue parked
+        if look < 0.5 or 4.5 < look < 5.5:
             self.prev_gx, self.prev_gy = self.gaze_x, self.gaze_y
             self.gaze_x += (0.0 - self.gaze_x) * min(1.0, dt * 3.0)
             self.gaze_y += (0.0 - self.gaze_y) * min(1.0, dt * 3.0)

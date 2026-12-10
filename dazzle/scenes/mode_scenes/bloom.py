@@ -17,7 +17,7 @@ import random
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # --- Q STRUCTURE ---
 STRUCT_ROSETTE = 0.0        # original concentric sine petals
@@ -80,12 +80,31 @@ MASTER_GAIN = 0.55
 GLOW_MULT = 1.3
 SHOULDER_GAIN = 0.38
 HUE_DRIFT = 0.012
+# vibrancy + variety pass
+PETAL_SAT = 0.96              # petal saturation (was 0.88 inline)
+PETAL_SHINE = 0.30            # specular sheen riding each petal crest
+PETAL_SHINE_HZ = 0.8          # sheen travel speed around the rim
+PER_RING_TWIST = 0.22         # per-ring geometry phase variety
+RING_R_AND_S = 0.11           # per-ring radius variance
+START_ROAM_R = 0.16           # start-position: core roams this radius
+START_ROAM_HZ = 0.017         # rad/s, a lap takes ~6 min
+START_ROAM_WOBBLE = 0.4       # secondary wobble of the roam
 RING_COUNT = 5
 
-# --- W recolor ---
+# --- W recolor: SOLID / GRADIENT / TIE-DYE / RAINBOW / OIL-SLICK ---
 SCHEME_SOLID = 0.0
 SCHEME_GRADIENT = 1.0
+SCHEME_TIEDYE = 2.0         # swirled multi-hue cloth look
+SCHEME_RAINBOW = 3.0        # clean spectral arcs per ring
+SCHEME_OILSLICK = 4.0       # iridescent dark film, hue on normal angle
+SCHEME_LABELS = ["SOLID", "GRADIENT", "TIE-DYE", "RAINBOW", "OIL-SLICK"]
 GRADIENT_RADIAL = 0.30      # gradient hue sweep with radius
+TIEDYE_SWIRL = 5.5          # swirl tightness (log-spiral folds)
+TIEDYE_BANDS = 3.0          # number of dye colours folded in
+TIEDYE_TURB = 0.9           # fold irregularity from the fbm field
+TIEDYE_SPREAD = 0.30        # hue width of each dye region
+OIL_HUE_RATE = 0.35         # iridescence shift speed
+OIL_BANDS = 0.22            # film thickness stripes
 
 OPTS = [
     {"name": "STRUCTURE",
@@ -155,7 +174,21 @@ _GLSL_DEFS = """
 #define SHOULDER_GAIN    %.3f
 #define HUE_DRIFT        %.4f
 #define RING_COUNT       %d
+#define TIEDYE_SWIRL      %.3f
+#define TIEDYE_BANDS      %.3f
+#define TIEDYE_TURB       %.3f
+#define TIEDYE_SPREAD     %.3f
+#define OIL_HUE_RATE      %.3f
+#define OIL_BANDS         %.3f
 #define GRADIENT_RADIAL  %.3f
+#define PETAL_SAT        %.3f
+#define PETAL_SHINE      %.3f
+#define PETAL_SHINE_HZ   %.3f
+#define PER_RING_TWIST   %.3f
+#define RING_R_AND_S     %.3f
+#define START_ROAM_R     %.3f
+#define START_ROAM_HZ     %.3f
+#define START_ROAM_WOBB  %.3f
 """ % (STRUCT_ROSETTE, PETAL_SHARP_BASE, PETAL_SHARP_BAND,
        DAHLIA_PETALS, DAHLIA_SHARP, BURST_SPIKES, BURST_POWER,
        HELIX_WIND, HELIX_TURNS, SPREAD_PRESETS[0], SPREAD_BASE,
@@ -168,6 +201,11 @@ _GLSL_DEFS = """
        RING_TIGHT_BAND, CORE_RAD_FALLOFF, CORE_RAD_BASE, RING_HZ,
        RING_RADIUS, RING_SHARP, RING_GAIN, MASTER_LO, MASTER_GAIN,
        GLOW_MULT, SHOULDER_GAIN, HUE_DRIFT, RING_COUNT,
+       PETAL_SAT, PETAL_SHINE, PETAL_SHINE_HZ,
+       PER_RING_TWIST, RING_R_AND_S, START_ROAM_R,
+       START_ROAM_HZ, START_ROAM_WOBBLE,
+       TIEDYE_SWIRL, TIEDYE_BANDS, TIEDYE_TURB,
+       TIEDYE_SPREAD, OIL_HUE_RATE, OIL_BANDS,
        GRADIENT_RADIAL)
 
 FRAG_SRC = """
@@ -189,23 +227,55 @@ void main() {
     vec2 uv = v_uv - 0.5;
     uv.x *= u_res.x / u_res.y;
 
+    // START POSITION: the flower's core roams a slow wobbly orbit
+    // instead of spawning dead-centre every time
+    vec2 focal = vec2(
+        cos(t * START_ROAM_HZ) * START_ROAM_R
+      + START_ROAM_WOBB * 0.4 * sin(t * 0.037) * START_ROAM_R,
+        sin(t * START_ROAM_HZ * 1.31) * START_ROAM_R
+      + START_ROAM_WOBB * 0.4 * sin(t * 0.049 + 1.7) * START_ROAM_R);
+    vec2 rel = uv - focal;
+
     float glow = u_s[3] * GLOW_MULT;
-    float r = length(uv);
-    float a = atan(uv.y, uv.x);
+    float r = length(rel);
+    float a = atan(rel.y, rel.x);
     float hueA = u_hueRoll + u_s[1] + t * HUE_DRIFT;
 
-    vec2 p = uv * 1.7;
+    vec2 p = rel * 1.7;
     p *= rot(t * 0.06);
     float w1 = fbm(vec3(p * 1.6, t * 0.25));
     float v = fbm(vec3(p * 2.4 + w1 * 2.0, t * 0.3));
+
+    // ---- colour scheme: W cycles SOLID/GRADIENT/TIE-DYE/RAINBOW/OIL
+    // tieDyeHue: log-spiral dye folds warped by the fbm field -- the
+    // classic bunched-cloth spiral, irregular and organic
+    float swirlA = a + log(max(r, 0.05)) * TIEDYE_SWIRL
+                 + TIEDYE_TURB * (v - 0.5) * 3.0;
+    float tieDyeHue = fract(hueA
+        + floor(swirlA / 6.2831 * TIEDYE_BANDS) * TIEDYE_SPREAD
+        + swirlA * 0.08);
+    // rainbowHue: clean spectral arcs fanning with radius per ring
+    float rainbowHue = fract(hueA + r * 2.2);
+    // oilHue: iridescent film -- hue follows the fbm surface with
+    // thin thickness stripes, sheen crawling like petrol on water
+    float oilNormal = w1 * 6.2831 + a * 2.0;
+    float oilHue = fract(hueA + oilNormal
+                         + t * OIL_HUE_RATE
+                         + sin(r * 40.0) * OIL_BANDS);
+    // scheme-weighted hue used everywhere hueA fed a colour
+    float schemeHue;
+    if (u_scheme < 0.5)      schemeHue = hueA;
+    else if (u_scheme < 1.5) schemeHue = hueA;
+    else if (u_scheme < 2.5) schemeHue = tieDyeHue;
+    else if (u_scheme < 3.5) schemeHue = rainbowHue;
+    else                     schemeHue = oilHue;
 
     // ---- core, style rides Y ----
     float coreGain = CORE_GAIN
                    * (CORE_RMS_FLOOR + CORE_RMS_GAIN * u_rms)
                    * (1.0 + CORE_BEAT_GAIN * u_beat
                       * step(0.5, u_core));
-    vec3 col = hsv(fract(hueA + v * CORE_HUE_VAR
-                         + u_scheme * r * GRADIENT_RADIAL), 0.95,
+    vec3 col = hsv(fract(schemeHue + v * CORE_HUE_VAR), 0.95,
                    pow(v, 1.7) * (CORE_RAD_BASE + 1.1 * coreGain)
                    * glow);
 
@@ -239,28 +309,39 @@ void main() {
                        - t * (0.4 + 0.1 * fo);
             pet = pow(max(sin(wind + fo * 1.9), 0.0), 3.0);
         }
-        float rr = (RING_RAD_BASE + RING_RAD_STEP * fo) * spread + RING_BAND_LIFT * band + RING_BREATH_AMP * sin(t * RING_BREATH_HZ + fo);
+        // per-ring variety: hashed radius offset so no two rings
+        // feel stamped from the same mold
+        float rr = (RING_RAD_BASE + RING_RAD_STEP * fo
+                    + RING_R_AND_S
+                      * (hash11(fo * 17.3 + u_seed) - 0.5) * 2.0)
+                   * spread + RING_BAND_LIFT * band
+                   + RING_BREATH_AMP * sin(t * RING_BREATH_HZ + fo);
         float g = exp(-abs(r - rr) * (RING_TIGHT - RING_TIGHT_BAND * band))
                 * pet;
+        // specular sheen: a bright crest travelling around the rim
+        float shine = 1.0 + PETAL_SHINE
+                    * sin(a * 12.0 + t * PETAL_SHINE_HZ * 6.2831
+                          + fo * 2.1);
         // spectrum color: ring hue leans toward its band's live level
-        float bandHue = fract(hueA + 0.09 * fo + band * SPEC_HUE_LOCK);
+        float bandHue = fract(schemeHue + 0.09 * fo
+                              + band * SPEC_HUE_LOCK);
         float shim = 1.0 + SHIM_GAIN * u_shim
                    * sin(a * (DAHLIA_PETALS * SHIM_SPATIAL)
                          + t * SHIM_HZ * (1.0 + u_shim));
-        col += hsv(bandHue, 0.88,
+        col += hsv(bandHue, PETAL_SAT,
                    g * (PETAL_BR_FLOOR
                         + PETAL_BR_GAIN * (PETAL_BAND_SCALE + band)
                           * (0.7 + SPEC_CHROMA_GAIN * u_spectrum))
-                        * shim * glow);
+                        * shim * shine * glow);
     }
 
-    col += hsv(fract(hueA), 0.6,
+    col += hsv(fract(schemeHue), 0.6,
                exp(-r * CORE_RAD_FALLOFF)
                * (CORE_RAD_BASE + 0.7 * coreGain));
 
     // beat ring (unchanged role, capped)
     float rp = fract(t * RING_HZ);
-    col += hsv(fract(hueA + 0.5), 0.7,
+    col += hsv(fract(schemeHue + 0.5), 0.7,
                exp(-abs(r - rp * RING_RADIUS) * RING_SHARP)
                * RING_GAIN * u_beat);
 
@@ -285,15 +366,22 @@ class BloomScene(Scene):
         self.hue_roll = random.random()
 
     def action_recolor(self, app):
-        self.scheme = (SCHEME_GRADIENT if self.scheme == SCHEME_SOLID
-                       else SCHEME_SOLID)
+        # cycle SOLID -> GRADIENT -> TIE-DYE -> RAINBOW -> OIL-SLICK,
+        # re-rolling the hue base each time for a fresh palette
+        nxt = {SCHEME_SOLID: SCHEME_GRADIENT,
+               SCHEME_GRADIENT: SCHEME_TIEDYE,
+               SCHEME_TIEDYE: SCHEME_RAINBOW,
+               SCHEME_RAINBOW: SCHEME_OILSLICK,
+               SCHEME_OILSLICK: SCHEME_SOLID}
+        self.scheme = nxt[self.scheme]
         self.hue_roll = random.random()
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
-                                    if self.scheme == SCHEME_GRADIENT
-                                    else "SOLID")
+            idx = int(round(self.scheme))
+            label = (SCHEME_LABELS[idx]
+                     if 0 <= idx < len(SCHEME_LABELS) else "?")
+            return "%s" % label
         return "-"
 
     def bind_uniforms(self, prog, app, vals, data, now):
@@ -322,7 +410,7 @@ class BloomScene(Scene):
 # #   2 (E) BLOOM     — petal spread (how far rings sit from center)
 # #   3 (R) RING      — expanding beat-ring intensity
 # #   4 (T) SHIMMER   — fine treble shimmer across petals
-# from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+# from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # FRAG_SRC = """
 # #version 330

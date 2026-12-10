@@ -20,15 +20,15 @@
 #                 DUNE-TEAL / TRIAD EMBER, fresh nearby shade
 #                 each press; the DUO/TRIAD families tint the
 #                 depth layers AND the EQ columns differently)
-#   E TURBULENCE— SMOOTH / FLICKERY / WILD / VORTEX (field chaos;
+#   E TURBULENCE— SMOOTH / FLICKERY / WILD / CHAOTIC (field chaos;
 #                 in the lamp it melts/frays the blobs, in the
 #                 drift it gusts the wind)
 #   R FUEL      — LOW / STEADY / RICH / SURGING (bass feed amount;
 #                 blob emission in the lamp, flame height elsewhere)
-#   T DISSOLVE  — OFF / FLECKS / FRACTURE / DISINTEGRATING
-#                 (works in every mode: tears blob/flame edges,
-#                 scales fragments, brings ash flecks / cinders;
-#                 in flame modes it scales the rising embers)
+#   T BAND MAP  — how EQ bands map onto the flame field:
+#                 LEFT-RIGHT / RIGHT-LEFT / CENTER-OUT /
+#                 EDGES-IN / SCATTER / CYCLE L-R / CYCLE R-L
+#                 (CYCLE presets shift colours horizontally)
 #   Y HEAT      — ASHES / WARM / HOT / WHITE-HOT (tip temperature)
 #
 # NOTE: OPTS is index-aligned to the MODE_KEYS letters (Q=0 W=1 E=2
@@ -38,32 +38,34 @@ import random
 import pyglet
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ------------------------------------------------------------------
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
 # ------------------------------------------------------------------
 
 # --- fire field geometry ---
-BASE_HEIGHT = 0.28      # resting flame height (uv units)
+BASE_HEIGHT = 0.42      # resting flame height (uv units)
 HEIGHT_BASS = 0.4      # bass-driven flame growth
 HEIGHT_BEAT = 0.16      # beat leap (pow(beat,1.5) applied)
-TOP_MARGIN = 0.95       # flames never enter the topmost margin
+TOP_MARGIN = 1.10        # flames always terminate past screen top
 LATERAL_SLOPE = 2.2     # lateral falloff steepness at the TIP
-BASE_WIDEN = 1.15       # base is this factor wider than the tip
+BASE_WIDEN = 1.30       # base is this factor wider than the tip
+FOOT_EXTRA = 1.85       # extra foot widening at fy=0 (bias-curved)
+FOOT_HOLD = 0.32        # fraction of flame height holding wide foot
 
 # --- EQ flames (five band-mapped columns) ---
-EQ_COLUMNS = 5          # one column per channel band
-EQ_SPACING = 0.42       # column pitch in uv x units
+EQ_COLUMNS = 24         # infinity-field columns (bands map by pattern)
+EQ_SPACING = 0.082      # column pitch in uv x units (dense field)
 EQ_NARROW = 1.35        # columns are slimmer than the campfire
-EQ_BAND_GAIN = 1.35     # band -> height gain (columns GROW loud)
-EQ_REST_MULT = 0.5      # columns rest SHORT so tips stay visible
-EQ_TOP_MARGIN = 0.88    # EQ tip ceiling (below TOP_MARGIN)
+EQ_BAND_GAIN = 1.10     # band -> height gain (columns GROW loud)
+EQ_REST_MULT = 0.62      # columns rest tall enough to exit frame
+EQ_TOP_MARGIN = 1.00     # EQ tip ceiling (past screen top)
 # per-column response character: columns differ in gain, jumpiness
 # (beat sensitivity), noise tempo and slimness so the row reads as
 # five instruments, not five clones. Index 0 = bass (lazy, tall).
 EQ_GAINS = [1.0, 0.95, 1.05, 1.15, 1.3]
-EQ_JUMP = [0.3, 0.5, 0.8, 1.1, 1.5]     # beat sensitivity scale
+EQ_JUMP = [0.22, 0.36, 0.58, 0.8, 1.1]   # beat sensitivity scale
 EQ_NOISE_TEMPO = [0.7, 0.85, 1.0, 1.25, 1.6]  # noise speed mult
 EQ_SLIM = [1.0, 1.05, 1.15, 1.3, 1.5]   # extra slimness per column
 
@@ -123,7 +125,7 @@ ASH_SPEED_MULT = 1.7    # ash flecks ride faster than cinders
 CINDER_Y_SPAN = 2.0     # cinders/flecks spawn across ALL y heights
 CINDER_CORE = 1200.0    # cinder bright flickering core sharpness
 CINDER_HALO = 160.0     # fuzzy halo around the core
-CINDER_FLICK = 2.2      # how hard audio flickers the core
+CINDER_FLICK = 4.2      # how hard audio flickers the core (drums)
 ASH_TIGHT = 300.0       # dark ash fleck sharpness
 ASH_STRENGTH = 0.45     # how hard ash flecks darken the frame
 
@@ -132,7 +134,6 @@ TURB_FREQ = 3.4         # fbm base frequency (higher = finer tongues)
 TURB_SCROLL = 1.8       # upward scroll speed of the noise field
 TURB_AMP = 0.35         # lateral distortion amplitude
 TURB_HI = 0.20          # treble flicker on distortion
-VORTEX_TWIST = 1.2      # VORTEX mode rotational shear strength
 
 # --- heat ramp (palette control points, 0..1 fire intensity) ---
 HEAT_RED_AT = 0.25      # where deep red dominates
@@ -142,7 +143,12 @@ HEAT_YELLOW_AT = 0.82   # where yellow-white tips appear
 # --- tone ---
 SHOULDER_GAIN = 0.5
 CAP_VALUE = 0.88
-FLAME_ALPHA_CAP = 0.9   # composite cap for the flame fill
+FLAME_ALPHA_CAP = 0.82  # composite cap (less blown-out)
+
+# --- full-scene sparkle (all FIELD modes) ---
+SPARKLE_COUNT = 26      # glints scattered across the whole frame
+SPARK_COLS = 6
+SPARK_ROWS = 3
 
 # --- hue dressing ---
 PAL_HUE_SPAN = 0.02     # tiny hue jitter across the fire body
@@ -176,14 +182,15 @@ OPTS = [
      "values": [0.0, 1.0, 3.0, 4.0]},                    # slot 0 (Q)
     {"name": "-", "labels": ["-"], "values": [0.0]},     # slot 1 (W action)
     {"name": "TURBULENCE",
-     "labels": ["SMOOTH", "FLICKERY", "WILD", "VORTEX"],
+     "labels": ["SMOOTH", "FLICKERY", "WILD", "CHAOTIC"],
      "values": [0.5, 1.0, 1.8, 2.6]},                    # slot 2 (E)
     {"name": "FUEL",
      "labels": ["LOW", "STEADY", "RICH", "SURGING"],
      "values": [0.3, 0.65, 1.0, 1.5]},                   # slot 3 (R)
-    {"name": "DISSOLVE",
-     "labels": ["OFF", "FLECKS", "FRACTURE", "DISINTEGRATING"],
-     "values": [0.0, 0.35, 0.7, 1.1]},                   # slot 4 (T)
+    {"name": "BAND MAP",
+     "labels": ["LEFT-RIGHT", "RIGHT-LEFT", "CENTER-OUT",
+                "EDGES-IN", "SCATTER", "CYCLE L-R", "CYCLE R-L"],
+     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},     # slot 4 (T)
     {"name": "HEAT",
      "labels": ["ASHES", "WARM", "HOT", "WHITE-HOT"],
      "values": [0.55, 0.75, 0.95, 1.25]},                # slot 5 (Y)
@@ -199,6 +206,8 @@ _GLSL_DEFS = """
 #define TOP_MARGIN    %.4f
 #define LAT_SLOPE     %.4f
 #define BASE_WIDEN    %.4f
+#define FOOT_EXTRA    %.4f
+#define FOOT_HOLD     %.4f
 #define EQ_COLUMNS    %d
 #define EQ_SPACING    %.4f
 #define EQ_NARROW     %.4f
@@ -287,18 +296,20 @@ _GLSL_DEFS = """
 #define TURB_SCROLL   %.4f
 #define TURB_AMP      %.4f
 #define TURB_HI       %.4f
-#define VORTEX_TWIST  %.4f
 #define HEAT_RED_AT   %.4f
 #define HEAT_ORANGE   %.4f
 #define HEAT_YELLOW   %.4f
 #define SHOULDER_GAIN %.4f
 #define CAP_VALUE     %.4f
 #define FLAME_CAP     %.4f
+#define SPARKLE_COUNT %d
+#define SPARK_COLS    %d
+#define SPARK_ROWS    %d
 #define PAL_HUE_SPAN  %.4f
 #define HUE_BG_TINT   %.4f
 """ % (LAYER_COUNT,
        BASE_HEIGHT, HEIGHT_BASS, HEIGHT_BEAT, TOP_MARGIN,
-       LATERAL_SLOPE, BASE_WIDEN,
+       LATERAL_SLOPE, BASE_WIDEN, FOOT_EXTRA, FOOT_HOLD,
        EQ_COLUMNS, EQ_SPACING, EQ_NARROW, EQ_BAND_GAIN,
        EQ_REST_MULT, EQ_TOP_MARGIN,
        EQ_GAINS[0], EQ_GAINS[1], EQ_GAINS[2], EQ_GAINS[3],
@@ -326,10 +337,62 @@ _GLSL_DEFS = """
        ASH_SPEED_MULT, CINDER_Y_SPAN,
        CINDER_CORE, CINDER_HALO, CINDER_FLICK,
        ASH_TIGHT, ASH_STRENGTH,
-       TURB_FREQ, TURB_SCROLL, TURB_AMP, TURB_HI, VORTEX_TWIST,
+       TURB_FREQ, TURB_SCROLL, TURB_AMP, TURB_HI,
        HEAT_RED_AT, HEAT_ORANGE_AT, HEAT_YELLOW_AT,
        SHOULDER_GAIN, CAP_VALUE, FLAME_ALPHA_CAP,
+       SPARKLE_COUNT, SPARK_COLS, SPARK_ROWS,
        PAL_HUE_SPAN, HUE_BG_TINT)
+
+# Low-end-GPU hardened noise: the shared sin()-hash in base.fbm
+# quantizes into visible plateaus on weaker drivers (2060 "blocky"
+# fire). These replacements are pure multiply hashes (precision-
+# stable everywhere) with quintic blending and rotated octaves.
+# Contained to the CAMPFIRE Q mode — other fields still call fbm().
+NOISE_HARDENED = """
+// precision-stable hash (Dave Hoskins style, no sin())
+float dh11(float n) {
+    n = fract(n * 0.1031);
+    n *= n + 33.33;
+    n *= n + n;
+    return fract(n);
+}
+float dh21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+// value noise on the dh21 lattice, quintic interpolation
+float dnoise(vec3 x) {
+    vec3 i = floor(x), f = fract(x);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float n = i.x + i.y * 157.0 + i.z * 113.0;
+    float a = dh11(n);
+    float b = dh11(n + 1.0);
+    float c = dh11(n + 157.0);
+    float d = dh11(n + 158.0);
+    float e = dh11(n + 113.0);
+    float g = dh11(n + 114.0);
+    float h = dh11(n + 270.0);
+    float k = dh11(n + 271.0);
+    return mix(mix(mix(a, b, f.x), mix(c, d, f.x), f.y),
+               mix(mix(e, g, f.x), mix(h, k, f.x), f.y), f.z);
+}
+// octave-rotating fbm: each octave's lattice is turned 37 deg
+// so cell squares never align; octave count scales with u_q
+// (high 4 / med-low 3) for tier-adaptive cost
+const mat2 DROT = mat2(0.7986, 0.6018, -0.6018, 0.7986);
+float dfbm(vec3 p) {
+    float v = 0.0, a = 0.5;
+    vec2 q = p.xy;
+    int occ = (u_q > 0.8) ? 4 : 3;
+    for (int i = 0; i < occ; i++) {
+        v += a * dnoise(vec3(q, p.z));
+        q = DROT * q * 2.03;
+        a *= 0.5;
+    }
+    return v;
+}
+"""
 
 FRAG_SRC = """
 #version 330
@@ -342,9 +405,10 @@ uniform float u_turb;     // E: turbulence preset
 uniform float u_fuel;     // R: fuel preset
 uniform float u_dis;      // T: dissolve preset
 uniform float u_heat;     // Y: tip temperature preset
+uniform float u_disp;     // T: band-map pattern (EQ field layout)
 in  vec2 v_uv;
 out vec4 frag;
-""" + COMMON_GLSL + _GLSL_DEFS + """
+""" + COMMON_GLSL + _GLSL_DEFS + NOISE_HARDENED + """
 
 // fire heat ramp: intensity 0..1 -> ash-red -> orange -> yellow-white
 vec3 dfHeat(float e, float hoff) {
@@ -377,6 +441,46 @@ float eqTempo(int j) {
 float eqSlim(int j) {
     return (j == 0) ? EQ_SLIM_0 : (j == 1) ? EQ_SLIM_1
          : (j == 2) ? EQ_SLIM_2 : (j == 3) ? EQ_SLIM_3 : EQ_SLIM_4;
+}
+
+// full-scene sparkle: tiny audio-flickering glints scattered across
+// the whole frame (all four FIELD modes), same voice as the embers
+float renderSparkle(vec2 uv, float t, float sd, float heat,
+                    float bright, float hueoff) {
+    float acc = 0.0;
+    for (int i = 0; i < SPARKLE_COUNT; i++) {
+        float fi = float(i);
+        float r1 = hash11(fi * 127.1 + sd * 517.0);
+        float r2 = hash11(fi * 311.7 + sd * 113.0);
+        float r3 = hash11(fi * 74.7 + sd * 269.0);
+        float r4 = hash11(fi * 269.5 + sd * 383.0);
+        // grid-cell anchor so sparkles tile the whole frame evenly
+        float gx = mod(fi, SPARK_COLS) + r1;
+        float gy = floor(fi / SPARK_COLS) + r2;
+        vec2 anchor = vec2(gx / SPARK_COLS, gy / SPARK_ROWS)
+                    - 0.5;
+        anchor.x *= u_res.x / u_res.y;   // aspect-correct spread
+        // slow individual drift
+        anchor += vec2(sin(t * (0.2 + 0.4 * r3) + r4 * 9.0),
+                       cos(t * (0.15 + 0.3 * r3) + r2 * 7.0))
+                * 0.06;
+        // audio-driven blink: each sparkle has its own phase and
+        // rate; treble/beat push instantaneous brightness
+        float blinkRate = 3.0 + 8.0 * r3;
+        float blink = pow(max(sin(t * blinkRate + r4 * 40.0),
+                              0.0), 4.0);
+        float energy = bright * (0.4 + 0.6 * blink)
+                     * (0.5 + 0.5 * heat);
+        if (energy > 0.01) {
+            vec2 dv = uv - anchor;
+            float d2 = dot(dv, dv);
+            float rad = 0.004 + 0.006 * r2;
+            float core = exp(-d2 / (rad * rad) * 900.0);
+            float halo = exp(-d2 / (rad * rad) * 90.0);
+            acc += (core + 0.3 * halo) * energy;
+        }
+    }
+    return acc;
 }
 
 void main() {
@@ -413,22 +517,55 @@ void main() {
         // ===============================================
         float flick = TURB_HI * c4 * u_turb;
         float fire = 0.0;
+        vec3 fireAcc = vec3(0.0);   // ADDITIVE: every column's light
         float colFx = 0.0;      // x of the winning column (embers)
         float colBand = 0.0;    // band of the winning column
         float colHueOff = 0.0;  // hue offset of the winning column
         float colHgt = 0.0;     // height of the winning column
+        // BAND MAP (T): pattern position of each column 0..1
+        // (which end of the spectrum a column represents, laid out
+        // left-right / right-left / center-out / edges-in /
+        // scatter). Bands 0..4 are interpolated smoothly across
+        // the pattern so 24 columns ride 5 measurements richly,
+        // distant columns dissolve into small flickers.
         for (int j = 0; j < EQ_COLUMNS; j++) {
             float fj = float(j);
-            float band = u_ch[j] * u_amt[j];
-            float cxj = (fj - 0.5 * float(EQ_COLUMNS - 1))
+            float w = fj / float(EQ_COLUMNS - 1);   // 0..1 along row
+            // pattern position per T preset (u_disp = T value)
+            float pi_ = w;
+            if (u_disp > 0.5 && u_disp < 1.5) pi_ = 1.0 - w;
+            else if (u_disp > 1.5 && u_disp < 2.5)
+                pi_ = 1.0 - abs(w * 2.0 - 1.0);
+            else if (u_disp > 2.5 && u_disp < 3.5)
+                pi_ = abs(w * 2.0 - 1.0);
+            else if (u_disp > 3.5 && u_disp < 4.5)
+                pi_ = fract(w * 7.31 + u_seed * 0.0037);
+            // CYCLE presets: band position scrolls horizontally,
+            // sending the band-colour gradient sweeping across
+            else if (u_disp > 4.5 && u_disp < 5.5)
+                pi_ = fract(w + t * 0.12);
+            else if (u_disp > 5.5)
+                pi_ = fract(w - t * 0.12);
+            // interpolate the 5 real bands along the pattern
+            float bf = pi_ * 4.0;
+            int b0 = int(min(bf, 3.0));
+            float bw = clamp(bf - float(b0), 0.0, 1.0);
+            float band = mix(u_ch[b0] * u_amt[b0],
+                             u_ch[b0 + 1] * u_amt[b0 + 1], bw);
+            float cxj = (w - 0.5) * float(EQ_COLUMNS - 1)
                       * EQ_SPACING;
             float lu = uv.x - cxj;
 
             // per-column character: gain + beat jumpiness
-            float gJ = eqGain(j);
-            float jump = eqJump(j);
-            float tempo = eqTempo(j);
-            float slim = eqSlim(j) * EQ_NARROW;
+            // (interpolated along the pattern for continuity)
+            float gjf = pi_ * 4.0;
+            int gi = int(min(gjf, 3.0));
+            float gw = clamp(gjf - float(gi), 0.0, 1.0);
+            float gJ = mix(eqGain(gi), eqGain(gi + 1), gw);
+            float jump = mix(eqJump(gi), eqJump(gi + 1), gw);
+            float tempo = mix(eqTempo(gi), eqTempo(gi + 1), gw);
+            float slim = mix(eqSlim(gi), eqSlim(gi + 1), gw)
+                       * EQ_NARROW;
 
             // REST short (EQ_REST_MULT); bands + beats GROW it
             float height = BASE_HEIGHT * EQ_REST_MULT
@@ -437,10 +574,24 @@ void main() {
                          + HEIGHT_BEAT * bp * jump
                            * (0.6 + 0.5 * band)
                          + 0.03 * u_rms;
-            height = min(height, EQ_TOP_MARGIN);
+            // staggered ceiling: per-column noise offset tips the
+            // height cap so no shared horizontal shelf forms
+            float cap = EQ_TOP_MARGIN
+                      * (0.84 + 0.18 * hash11(fj * 911.7 + sd * 13.0))
+                      + 0.06 * (hash11(fj * 47.3 + t * 0.11) - 0.5);
+            height = min(height, cap);
 
             float fyC = clamp((uv.y + 0.5)
                              / max(height + 0.5, 0.05), 0.0, 1.2);
+
+            // DISTANCE DISSOLVE: columns near the pattern ends
+            // shrink to little flickering lights (thin, dim,
+            // short) — the field fades into sparks at its edges
+            float edge = smoothstep(0.0, 0.28, pi_)
+                       * smoothstep(1.0, 0.72, pi_);
+            slim *= mix(2.6, 1.0, edge);
+            float dim = mix(0.22, 1.0, edge);
+            height *= mix(0.35, 1.0, edge);
 
             // per-column noise: own seed offset AND own tempo,
             // so the bass column churns slowly while treble
@@ -456,17 +607,52 @@ void main() {
                        * (0.4 + 0.8 * fyC);
             float xs = lu + warp;
 
-            // campfire lateral rule, slimmed per column
-            float slope = LAT_SLOPE * slim
-                        * mix(1.0 / BASE_WIDEN, 1.0, fyC);
+            // campfire lateral rule (wide-foot curve), per column
+            float fw = smoothstep(0.0, FOOT_HOLD, fyC);
+            float widthFac = mix(1.0 / (BASE_WIDEN * FOOT_EXTRA),
+                                 1.0, fw);
+            float slope = LAT_SLOPE * slim * widthFac;
             float lateral = 1.0 - clamp(abs(xs) * slope, 0.0, 1.0);
             lateral = pow(lateral, 1.5);
-            float vert = 1.0 - smoothstep(0.55, 1.05, fyC);
+            // feathered tip: long soft falloff + high-frequency
+            // nibble so the top edge dissolves into wisps
+            // asymptotic tip: never exactly zero, no visible
+            // horizontal termination line anywhere
+            float vert = (0.035 + 0.965
+                          * (1.0 - smoothstep(0.45, 1.18, fyC)))
+                       * (0.85 + 0.15
+                          * hash11(floor(fyC * 22.0) * 7.31
+                                   + fj * 3.1));
+            // fine detail: a fast high-frequency field adds the
+            // fibrous inner texture (tongue striations) that
+            // separates real flame from a smooth blob
+            float det = fbm(vec3(lu * 9.0, uv.y * 14.0
+                                       - t * TURB_SCROLL * 1.1,
+                                 t * 1.7 + fj * 2.9));
             float ragged = 0.55 + 0.6 * n
+                         + 0.35 * (det - 0.5)
                          + u_dis * 0.45 * (n - 0.5);
             float cf = lateral * vert * ragged;
-            cf *= 0.65 + 0.7 * c1;
+            // DRUMS PUMP EVERYTHING: full percussion energy
+            // (bass + mid + beat) drives the body, voice/mids
+            // carry the flame, treble adds crackle on top
+            cf *= 0.65 + 0.55 * (c1 + 0.5 * c0 + 0.4 * bp);
             cf *= (0.9 + 0.4 * u_fuel) * (0.55 + 0.9 * band);
+            cf *= dim;
+            // each column tints its own light, added into the
+            // shared pool — overlaps GLOW instead of occluding
+            float cHue = mix(mix(u_layerHue.x, u_layerHue.y,
+                                 w * 2.0),
+                             u_layerHue.z,
+                             max(w * 2.0 - 1.0, 0.0));
+            fireAcc += dfHeat(cf * 1.35, hoff + cHue) * cf;
+            if (cf > fire) {
+                fire = cf;
+                colFx = cxj;
+                colBand = band;
+                colHgt = height;
+                colHueOff = cHue;
+            }
 
             if (cf > fire) {
                 fire = cf;
@@ -481,16 +667,41 @@ void main() {
             }
         }
 
-        vec3 flame = dfHeat(fire * 1.35, hoff + colHueOff);
-        col = mix(col, flame, clamp(fire * FLAME_CAP, 0.0, FLAME_CAP));
+        // central master flame: one broad campfire-style flame
+        // anchored mid-screen behind the band field — fills the
+        // hole where the interpolated bands sag in the middle
+        float masterH = BASE_HEIGHT * 0.9
+                      + HEIGHT_BASS * u_fuel * c1 * 0.9
+                      + HEIGHT_BEAT * bp * 0.8;
+        float fyM = clamp((uv.y + 0.5) / max(masterH + 0.5, 0.05),
+                          0.0, 1.2);
+        float mn = fbm(vec3(uv.x * TURB_FREQ * 0.8,
+                            uv.y * TURB_FREQ
+                            - t * TURB_SCROLL * 0.35,
+                            t * (0.8 + u_turb * 0.5)));
+        float mwarp = (mn - 0.5) * TURB_AMP * u_turb
+                    * (0.4 + 0.8 * fyM);
+        float mxs = uv.x + mwarp;
+        float mslope = LAT_SLOPE
+                     * mix(1.0 / (BASE_WIDEN * FOOT_EXTRA), 1.0,
+                           smoothstep(0.0, FOOT_HOLD, fyM));
+        float mlateral = 1.0 - clamp(abs(mxs) * mslope, 0.0, 1.0);
+        mlateral = pow(mlateral, 1.5);
+        float mvert = 0.035 + 0.965
+                    * (1.0 - smoothstep(0.45, 1.18, fyM));
+        float mcf = mlateral * mvert * (0.55 + 0.6 * mn);
+        mcf *= 0.65 + 0.55 * (c1 + 0.5 * c0 + 0.4 * bp);
+        mcf *= (0.9 + 0.4 * u_fuel);
+        fireAcc += dfHeat(mcf * 1.35, hoff) * mcf * 0.9;
 
-        // core rides the winning column's own height
-        float fyE = clamp((uv.y + 0.5)
-                         / max(colHgt + 0.5, 0.05), 0.0, 1.2);
-        float coreIn = exp(-abs(uv.x - colFx) * 26.0)
-                     * (1.0 - smoothstep(0.55, 1.05, fyE));
-        col += dfHeat(min(fire * 1.9 + coreIn * 0.4, 1.0),
-                      hoff + colHueOff)
+        // additive composite: the pooled light of ALL columns
+        // (overlapping flames brighten together, no cut-out
+        // occlusion), with a soft normal-blend floor so dark
+        // pixels never wash out
+        col = mix(col, col + fireAcc, FLAME_CAP);
+        // hot inner core: strongest where combined light peaks
+        float coreIn = exp(-abs(uv.x - colFx) * 18.0);
+        col += dfHeat(min(fire * 1.9, 1.0), hoff + colHueOff)
              * coreIn * (0.3 + 0.5 * colBand) * 0.6;
 
         // ---- rising embers: bright flickering core + fuzzy
@@ -718,13 +929,7 @@ void main() {
 
         float flick = TURB_HI * c4 * u_turb;
         vec2 fp = vec2(uv.x, uv.y + 0.5 - t * TURB_SCROLL * 0.25);
-        if (u_turb > 2.5) {
-            float ang = (1.0 - fy) * VORTEX_TWIST
-                      * sin(t * 1.3 + uv.y * 3.0);
-            float ca = cos(ang), sa = sin(ang);
-            fp = mat2(ca, -sa, sa, ca) * fp;
-        }
-        float n = fbm(vec3(fp * vec2(TURB_FREQ * 0.8, TURB_FREQ)
+        float n = dfbm(vec3(fp * vec2(TURB_FREQ * 0.8, TURB_FREQ)
                            + vec2(0.0, -t * TURB_SCROLL * 0.35),
                            t * (0.8 + u_turb * 0.5) + flick * 8.0));
 
@@ -732,14 +937,29 @@ void main() {
                    * (0.4 + 0.8 * fy);
         float xs = uv.x + warp;
 
-        float slope = LAT_SLOPE
-                    * mix(1.0 / BASE_WIDEN, 1.0, fy);
+        // asymmetric width: wide foot held over FOOT_HOLD of the
+        // height, easing to the UNCHANGED tip width above it —
+        // reads as a grounded fire blending into its foundation
+        float fw = smoothstep(0.0, FOOT_HOLD, fy);
+        float widthFac = mix(1.0 / (BASE_WIDEN * FOOT_EXTRA), 1.0, fw);
+        float slope = LAT_SLOPE * widthFac;
         float lateral = 1.0 - clamp(abs(xs) * slope, 0.0, 1.0);
         lateral = pow(lateral, 1.5);
-        float vert = 1.0 - smoothstep(0.55, 1.05, fy);
-        float ragged = 0.55 + 0.6 * n + u_dis * 0.45 * (n - 0.5);
+        // asymptotic tip: the falloff never reaches exactly zero,
+        // so the flame can never draw a visible horizontal edge —
+        // it just fades into invisibility
+        float vert = 0.035 + 0.965 * (1.0 - smoothstep(0.55, 1.05, fy));
+        float det = fbm(vec3(uv.x * 9.0, uv.y * 14.0
+                             - t * TURB_SCROLL * 1.1,
+                             t * 1.7));
+        float ragged = 0.55 + 0.6 * n
+                     + 0.35 * (det - 0.5)
+                     + u_dis * 0.45 * (n - 0.5);
         float fire = lateral * vert * ragged;
-        fire *= 0.65 + 0.7 * c1;
+        // DRUMS PUMP EVERYTHING (max-crackle calibration):
+        // percussion (bass + beat) pumps the body, mids/voice
+        // carry the flame, treble crackles on top
+        fire *= 0.65 + 0.7 * (c1 + 0.5 * c0 + 0.4 * bp);
         fire *= (0.9 + 0.4 * u_fuel);
 
         vec3 flame = dfHeat(fire * 1.35, hoff);
@@ -791,6 +1011,15 @@ void main() {
         }
     }
 
+    // ---- full-scene sparkle: glints over the whole frame ----
+    {
+        float sparkE = 0.62 + 1.0 * bp + 1.25 * c4;
+        float sparkle = renderSparkle(uv, t, sd, u_heat * 0.4,
+                                      sparkE, hoff);
+        vec3 sparkC = dfHeat(clamp(sparkE * 0.8, 0.0, 1.0), hoff);
+        col += sparkC * sparkle;
+    }
+
     // soft global shoulder, then cap — no white blowout
     col = col / (1.0 + SHOULDER_GAIN
                  * max(max(col.r, col.g), col.b));
@@ -818,7 +1047,7 @@ class DigitalFireScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % FAMILY_NAMES[self.family]
+            return "%s" % FAMILY_NAMES[self.family]
         return "-"
 
     def bind_uniforms(self, prog, app, vals, data, now):
@@ -833,3 +1062,4 @@ class DigitalFireScene(Scene):
         self._set(prog, "u_fuel", app.mode_value(3))
         self._set(prog, "u_dis", app.mode_value(4))
         self._set(prog, "u_heat", app.mode_value(5))
+        self._set(prog, "u_disp", app.mode_value(4))

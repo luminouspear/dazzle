@@ -29,6 +29,7 @@ import ctypes
 
 import numpy as np
 import moderngl
+
 import pyglet
 
 from .constants import (MAX_PARTS, N_GROUPS, PARAM_SPEC, BUILTINS,
@@ -778,7 +779,18 @@ class App:
     # ------------- toasts (shared by the split modules) -------------
     def preset_toast(self, text, seconds=None):
         """Brief on-screen confirmation (drawn by overlays). Lifetime
-        defaults to the persisted 'toast_secs' setting (SETUP tab)."""
+        defaults to the persisted 'toast_secs' setting (SETUP tab).
+        Rules:
+          * Never shown when the overlay is hidden (show_hud off) —
+            a toast with no HUD is stray text on the artwork.
+          * Suppressed while an AUTO change is in progress (_auto_
+            toasting flag set by auto_fire) — the user didn't ask
+            for feedback about an automatic hop; the Auto meter
+            already communicates it."""
+        if not getattr(self, "show_hud", True):
+            return
+        if getattr(self, "_auto_toasting", False):
+            return
         if seconds is None:
             try:
                 seconds = float(self.settings.get("toast_secs", 2.0))
@@ -1116,6 +1128,20 @@ class App:
         self.blit_vao.render(moderngl.TRIANGLE_STRIP)
         self._perf_ema("blit", _pf() - _t1)
 
+        # Drain any sticky GL error raised by the moderngl passes
+        # before handing control back to pyglet's label pipeline:
+        # GL errors are sticky (they surface at the NEXT checked call,
+        # typically a pyglet text draw as GLException 0x1282), so
+        # draining them here stops the fault from crashing the
+        # toast/HUD draw after a screenshot.
+        # BOUNDED: some drivers re-raise the same sticky error on
+        # every fetch, which would spin an unbounded while-loop into
+        # a render stall (observed on macOS). Cap the drain; whatever
+        # survives it is left for the next checked call to report.
+        for _ in range(8):
+            if self.ctx.error is None:
+                break
+
         # (pre-overlay capture retired; live capture runs after overlays)
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
@@ -1137,6 +1163,11 @@ class App:
                 self.overlays.draw_hud(self, vals, scene_obj)
             self.overlays.draw_clock(self)
             self._menu_rect = None
+        if not self.list_open:
+            # toast only when the HUD is visible: stray text on clean
+            # artwork is worse than no confirmation
+            if self.show_hud:
+                self.overlays.draw_toast(self)
         # ---- screenshot (Ctrl+S / Cmd+S): the screen now holds the
         # fully composited frame (scene + filter + HUD/clock/toast
         # overlays), so the shot matches what's presented.

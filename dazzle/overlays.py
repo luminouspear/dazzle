@@ -22,7 +22,8 @@ C_DIM     = TEXT_DIM          # legends, hints
 C_HIGHLIGHT = (140, 255, 170, 230)
 
 BAR_WIDTH = 24
-PIXELS_PER_CHAR = 7
+PIXELS_PER_CHAR = 6            # measured advance of bold Sometype Mono 11px;
+                               # 7 overestimated and wrapped lines early
 LIST_ROW_PITCH = 18           # px between list rows
 
 LEGEND_TITLE = "(N) Next    (B) Previous    (SPACE) Clear"
@@ -254,16 +255,25 @@ class Overlays:
         c = (255, int(255 - 110 * fr), int(255 - 235 * fr), 230)
         self.fire_label.text = ftxt
         self.fire_label.color = c
-        # Draw exactly over the reserved blank line in the HUD label:
-        # line 0 is at y = label.y (bottom-anchored), each line up by
-        # line_height. Guarantees placement in the autoplay area.
+        # Draw exactly over the reserved blank line in the HUD label.
+        # The HUD label is bottom-anchored: line 0 of its text is the
+        # TOP line, so convert the recorded top-down index to a
+        # rows-from-bottom offset before positioning y.
+        # Positioning matches the HUD label exactly: same width, so
+        # pyglet computes the same line height — a narrower fire label
+        # used to sit a few px off the reserved line.
+        self.fire_label.width = self.hud_label.width
         lh = getattr(self.hud_label, "line_height", None) \
             or int(self.hud_label.font_size * 1.7)
         line_idx = getattr(self, "_fire_line_index", None)
         if line_idx is None:
             return
+        n_lines = (self.hud_label.text or "").count("\n") + 1
+        row_from_bottom = n_lines - 1 - line_idx
+        if row_from_bottom < 0:
+            return
         self.fire_label.x = self.hud_label.x
-        self.fire_label.y = self.hud_label.y + line_idx * lh
+        self.fire_label.y = self.hud_label.y + row_from_bottom * lh
         self.fire_label.draw()
 
     # ------------- quit confirmation -------------
@@ -331,10 +341,15 @@ class Overlays:
                     if not ctx.error:
                         break
                 self._build_hud_label(app, vals, scene_obj)
-                # measure the band the text actually occupies
+                # measure the band the text actually occupies: use the
+                # label's REAL line height — the old font_size*1.7 guess
+                # undershot the bold mono font and clipped the top lines
+                # (the app-title header) when many lines were wrapped.
                 lines = (self.hud_label.text or "").count("\n") + 1
-                band_h = min(h, int(lines * self.hud_label.font_size
-                                    * 1.7) + 24)
+                lh = getattr(self.hud_label, "line_height", None) \
+                    or getattr(self.hud_label, "content_height", None) \
+                    or int(self.hud_label.font_size * 1.7)
+                band_h = min(h, int(lh * lines) + 24)
                 band_h = max(32, band_h)
                 if self._hud_tex is None:
                     self._hud_tex = ctx.texture((w, h), 4)
@@ -480,24 +495,43 @@ class Overlays:
         self.fire_text = ""
         if auto_txt == "off":
             return ""
-        last = getattr(app, "_auto_last_fire", now_m)
-        age = now_m - last
+        # Same clock domain as auto_fire(): app-relative seconds
+        # (perf_counter - t0). Using wall/monotonic time here made
+        # 'age' astronomically large, pegging the meter at full.
+        now_app = time.perf_counter() - app.t0
+        last = getattr(app, "_auto_last_fire", now_app)
+        age = now_app - last
         maxage_at = gap * getattr(_ar, "AUTO_MAXAGE_FACTOR", 3.0)
         idle_at = getattr(_ar, "AUTO_IDLE_TRIGGER_S", 4.0)
         sil = getattr(app, "_silent_since", None)
-        remain = maxage_at - age
+
+        # Timer trigger: the meter fills toward the max-age change.
+        # (Countdown scaled to 0..1 against its own horizon.)
+        t_remain = max(0.0, maxage_at - age)
+        t_frac = 1.0 - t_remain / maxage_at if maxage_at > 0 else 1.0
+
+        # Silence trigger: the meter DRAINS toward the idle change.
+        # While quiet, the idle countdown owns the bar: it ramps DOWN
+        # from full over the idle window and hits zero exactly when
+        # auto_tick's idle timeout fires the change.
+        frac = t_frac
         if sil is not None:
-            remain = min(remain, idle_at - (now_m - sil))
-        remain = max(0.0, remain)
-        horizon = maxage_at if sil is None else \
-            min(maxage_at, idle_at + max(
-                0.0, maxage_at - idle_at - age))
-        frac = (1.0 - remain / horizon) if horizon > 0 else 1.0
-        n = int(min(frac, 1.0) * BAR_WIDTH)
+            sil_age = now_app - sil
+            frac = max(0.0, 1.0 - sil_age / idle_at)
+
+        # Energy trigger: when the music is building, the surge battery
+        # may fire before the timer — the meter reflects whichever
+        # trigger is CLOSEST to firing (time or energy).
+        e_frac = 0.0
+        if app.settings.get("auto_reactive", True) and sil is None:
+            hold = getattr(_ar, "AUTO_SURGE_HOLD", 0.5)
+            e_frac = min(1.0, getattr(app, "_auto_battery", 0.0) / hold)
+            frac = max(frac, e_frac)
+        frac = min(frac, 1.0)
+        n = int(frac * BAR_WIDTH)
         bar = "█" * n + "░" * (BAR_WIDTH - n)
-        self.fire_frac = min(frac, 1.0)
-        self.fire_text = "  fire %s %.1fs->%s" % (
-            bar, remain, "SCENE" if auto_txt == "scenes" else "VAR")
+        self.fire_frac = frac
+        self.fire_text = "Auto %s" % bar
         return self.fire_text
 
     # ---- auto-randomizer status + fire meter ------------------------
@@ -547,11 +581,26 @@ class Overlays:
                 pairs.append(self._mode_pair_text(app, scene_obj, slot))
             else:
                 pairs.append(self._mode_pair_plain(app, scene_obj, slot))
-        wrapped = textwrap.wrap("  ".join(pairs), width=wrap_chars,
-                                subsequent_indent="    ",
-                                break_long_words=False,
-                                break_on_hyphens=False)
-        lines.extend(wrapped)
+        # Console-style wrapping: fill each line to the FULL width,
+        # break only BETWEEN option pairs (never inside "[ LABEL ]"),
+        # and give continuation lines the same usable width as line 1
+        # (no continuation indent).
+        cur = ""
+        for pair in pairs:
+            cand = (cur + "  " + pair) if cur else pair
+            if len(cand) <= wrap_chars or not cur:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = pair
+        if cur:
+            lines.append(cur)
+        # Safety net: a single pair longer than the line (very long
+        # scene label) soft-wraps at full width.
+        lines = [w for ln in lines
+                 for w in textwrap.wrap(ln, width=wrap_chars,
+                                        break_long_words=False,
+                                        break_on_hyphens=False)]
         if auto_status is not None:
             lines.append(LEGEND_MODE % auto_status)
         return lines
@@ -645,9 +694,14 @@ class Overlays:
         # Reserve a BLANK fire-meter line inside the HUD layout so the
         # tinted label can draw exactly over it (in the autoplay area).
         # Never put fire_text here — it would render white in the HUD
-        # and duplicate the colored meter.
-        lines.append(" ")
-        self._fire_line_index = len(lines) - 1
+        # and duplicate the colored meter. Only reserve the line when
+        # auto-random is actually running, otherwise it's just a
+        # phantom gap between the (1-0) and (TAB) lines.
+        if getattr(self, "fire_text", ""):
+            lines.append(" ")
+            self._fire_line_index = len(lines) - 1
+        else:
+            self._fire_line_index = None
         lines.append("(TAB) Settings      (%s) Hide overlay      "
                      "(%s) Fullscreen     (%s) Clock       (%s) Clock position"
                      % (ck("toggle_hud"), ck("fullscreen"),
@@ -667,6 +721,14 @@ class Overlays:
             pos = min(range(len(values)),
                       key=lambda j: abs(values[j] - val))
         label = labels[pos] if pos < len(labels) else "%.2f" % val
+        if label == "-":
+            # action slot (e.g. digital fire's RECOLOR): consult the
+            # scene's label hook, same as the selected-slot path
+            hook = getattr(scene_obj, "action_slot_label", None)
+            if callable(hook):
+                hooked = hook(slot)
+                if hooked and hooked != "-":
+                    label = hooked
         locks = getattr(app, "mode_locks", []) or []
         locked = slot < len(locks) and locks[slot]
         letter = letters.get(slot, "?")

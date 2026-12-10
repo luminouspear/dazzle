@@ -18,7 +18,7 @@ import random
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # --- Q CURRENT: per-preset warp direction pair (dx, dy, shear) ---
 CURRENT_SHEAR = 0.0         # horizontal banks shearing past each other
@@ -80,17 +80,39 @@ MASTER_LO = 0.85
 MASTER_GAIN = 0.25
 SHOULDER_GAIN = 0.38
 
-# --- W recolor ---
-SCHEME_SOLID = 0.0
-SCHEME_GRADIENT = 1.0
-GRADIENT_Y = 0.25           # gradient hue sweep down the current flow
+# --- Q MODE: CLASSIC / ZEBRA / OOZE / RIPPLE ---
+MODE_CLASSIC = 0.0          # classic currents (original scene)
+MODE_ZEBRA = 1.0            # hard alternating zebra stripes
+MODE_OOZE = 2.0             # oozing slime drips
+MODE_RIPPLE = 3.0           # music-synced ripples
+# --- W COLOR: solid <-> gradient hue scheme ---
+COL_SOLID = 0.0
+COL_GRADIENT = 1.0
+GRADIENT_Y = 0.25           # gradient hue sweep down the flow
+# zebra
+ZEBRA_FREQ = 14.0           # stripe count across the frame
+ZEBRA_SPEED = 0.55          # stripe scroll speed down the flow
+ZEBRA_WOBBLE = 1.4          # stripe waviness from the warp field
+ZEBRA_SHARP = 0.12          # edge softness (small = crisp)
+# ooze
+OOZE_SCALE_X = 2.6          # drip column spacing
+OOZE_SCALE_Y = 0.9          # vertical stretch (drips are elongated)
+OOZE_FALL = 0.10            # downward drip speed
+OOZE_TAIL = 3.2             # tendril tail length factor
+OOZE_SPLIT = 0.46           # blob threshold (blob coverage)
+# ripple
+RIPPLE_FREQ = 9.0           # ring spacing
+RIPPLE_BASS_PUSH = 1.6      # sustained-energy push on the wavefront
+RIPPLE_WAVE_AMP = 0.35      # band-level brightness modulation
+RIPPLE_BEAT_KICK = 0.9      # sharp impulse per beat (beat envelope)
+RIPPLE_VISCOSITY = 2.2      # damping: higher = rings respond slower
 
 OPTS = [
-    {"name": "CURRENT",
-     "labels": ["SHEAR", "CROSSCURRENT", "CONFLUENCE", "CASCADE"],
-     "values": [CURRENT_SHEAR, CURRENT_CROSS, CURRENT_CONFLUENCE,
-                CURRENT_CASCADE]},                      # slot 0 (Q)
-    {"name": "RECOLOR", "labels": ["-"], "values": [0.0]},  # W action
+    {"name": "MODE",
+     "labels": ["CLASSIC", "ZEBRA", "OOZE", "RIPPLE"],
+     "values": [MODE_CLASSIC, MODE_ZEBRA, MODE_OOZE,
+                MODE_RIPPLE]},                          # slot 0 (Q)
+    {"name": "COLOR", "labels": ["-"], "values": [0.0]},  # W action
     {"name": "FLOW",
      "labels": ["STASIS", "AMBLE", "BRISK", "TORRENT"],
      "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 2 (E)
@@ -151,6 +173,20 @@ _GLSL_DEFS = """
 #define MASTER_LO       %.3f
 #define MASTER_GAIN     %.3f
 #define SHOULDER_GAIN   %.3f
+#define ZEBRA_FREQ        %.3f
+#define ZEBRA_SPEED       %.3f
+#define ZEBRA_WOBBLE      %.3f
+#define ZEBRA_SHARP       %.3f
+#define OOZE_SCALE_X      %.3f
+#define OOZE_SCALE_Y      %.3f
+#define OOZE_FALL         %.3f
+#define OOZE_TAIL         %.3f
+#define OOZE_SPLIT        %.3f
+#define RIPPLE_FREQ       %.3f
+#define RIPPLE_BASS_PUSH  %.3f
+#define RIPPLE_WAVE_AMP   %.3f
+#define RIPPLE_BEAT_KICK  %.3f
+#define RIPPLE_VISCOSITY  %.3f
 #define GRADIENT_Y      %.3f
 """ % (CURRENT_SHEAR, CURRENT_DX, CURRENT_DY, CURRENT_SHEAR_AMT,
        FLOW_PRESETS[0], FLOW_BASE, GATE_PRESETS[0], GATE_BASE,
@@ -162,17 +198,21 @@ _GLSL_DEFS = """
        CA_HUE_WB_HZ, CB_HUE_WOBBLE, CB_HUE_WB_HZ, CA_SAT,
        CA_V_FLOOR, CA_V_GAIN, CB_SAT, CB_V_FLOOR, CB_V_GAIN,
        HUE_COMPLEMENT, MASTER_LO, MASTER_GAIN, SHOULDER_GAIN,
+       ZEBRA_FREQ, ZEBRA_SPEED, ZEBRA_WOBBLE, ZEBRA_SHARP,
+       OOZE_SCALE_X, OOZE_SCALE_Y, OOZE_FALL, OOZE_TAIL,
+       OOZE_SPLIT, RIPPLE_FREQ, RIPPLE_BASS_PUSH,
+       RIPPLE_WAVE_AMP, RIPPLE_BEAT_KICK, RIPPLE_VISCOSITY,
        GRADIENT_Y)
 
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
-uniform float u_curr;      // Q: current character
 uniform float u_flow;      // E: flow speed preset
 uniform float u_gate;      // R: gate depth preset
 uniform float u_edge;      // T: edge glow preset
 uniform float u_treble;    // Y: treble lift preset
-uniform float u_scheme;    // W: 0 solid / 1 gradient
+uniform float u_scheme;    // Q: 0 classic / 1 zebra / 2 ooze / 3 ripple
+uniform float u_colScheme; // W: 0 solid / 1 gradient
 uniform float u_hueRoll;   // W: hue base
 in  vec2 v_uv;
 out vec4 frag;
@@ -212,7 +252,7 @@ void main() {
     // layered current banks: each sheared by live bass, flowing at
     // the E preset — no radial structure anywhere
     vec2 p = uv * FIELD_SCALE;
-    p += pwBankDisplace(uv.y, u_curr, t, bass) * FLOW_PRESET;
+    p += pwBankDisplace(uv.y, CURR_PRESET, t, bass) * FLOW_PRESET;
     p.y += t * FLOW_BASE * (0.5 + flow);
     float w = fbm(vec3(p * WARP_SCALE_A, t * WARP_TIME_A * (0.5 + flow)));
     float v = fbm(vec3(p * WARP_SCALE_B + w * WARP_FEED + uv.x * 2.0,
@@ -224,8 +264,54 @@ void main() {
     float tone = step(TONE_SPLIT, gate);
 
     float hueA = fract(u_hueRoll + u_s[1] + t * HUE_DRIFT);
-    // W scheme: gradient shifts hue down the flow; solid is uniform
-    float schemeSweep = u_scheme * (uv.y + 0.5) * GRADIENT_Y;
+    // W COLOR: gradient sweeps hue down the flow; solid is uniform
+    float schemeSweep = u_colScheme * (uv.y + 0.5) * GRADIENT_Y;
+
+    // ---- W MODE: CLASSIC / ZEBRA / OOZE / RIPPLE ----
+    // each mode rewrites the tone mask (what switches colour) and
+    // optionally the pattern flow; palette + E/R/T/Y slots shared
+    float mid = (uv.y + 0.5);              // 0 bottom -> 1 top
+    if (u_scheme > 0.5 && u_scheme < 1.5) {
+        // ZEBRA: hard alternating stripes running WITH the current,
+        // wobbled by the warp field so they shear and buckle
+        float zphase = mid * ZEBRA_FREQ
+                     + t * ZEBRA_SPEED * (0.5 + flow)
+                     + ZEBRA_WOBBLE * (v - 0.5) * 3.0
+                     + uv.x * 1.5 * sin(t * 0.3);
+        tone = smoothstep(0.5 - ZEBRA_SHARP, 0.5 + ZEBRA_SHARP,
+                          fract(zphase));
+    } else if (u_scheme > 1.5 && u_scheme < 2.5) {
+        // OOZE: slow descending blobs with tendrils -- an elongated
+        // fbm field falling at drip speed, thresholded into blobs;
+        // tone flips blob/dark, colours alternate per blob
+        vec2 op = vec2(uv.x * OOZE_SCALE_X,
+                       (mid) * OOZE_SCALE_Y);
+        float fall = t * OOZE_FALL * (0.6 + flow);
+        float od = fbm(vec3(op + vec2(0.0, fall)
+                              + vec2(w * 0.6, 0.0) * 2.0,
+                            t * 0.05));
+        // tendrils: soft downward smear under each blob head
+        float blob = smoothstep(OOZE_SPLIT - 0.05,
+                                OOZE_SPLIT + 0.08, od);
+        float tail = smoothstep(OOZE_SPLIT - 0.02, OOZE_SPLIT + 0.10,
+                                od - 0.04 * OOZE_TAIL);
+        tone = clamp(blob + tail * 0.5, 0.0, 1.0);
+    } else if (u_scheme > 2.5) {
+        // RIPPLE: a still, viscous medium — rings sit at rest and
+        // only MOVE when audio pushes them: the wavefront advances
+        // with the beat envelope and bass level, then relaxes back.
+        // No constant scroll term, so silence = frozen surface.
+        float rr = length(uv);
+        float push = RIPPLE_BASS_PUSH * u_rms                  // sustained energy
+                   + RIPPLE_BEAT_KICK * pow(u_beat, 1.5);      // sharp beat impulse
+        float visc = RIPPLE_VISCOSITY;                         // damping: high = sluggish
+        float waveR = fract(rr * RIPPLE_FREQ - push / (1.0 + visc));
+        float wavefront = exp(-abs(waveR - 0.5) * RIPPLE_FREQ);
+        // brightness rides the band levels: waves carry the music
+        float waveBright = 1.0 + RIPPLE_WAVE_AMP * (bass * 2.0 - 0.5);
+        tone = smoothstep(0.35, 0.65, waveR);
+        gate = v + wavefront * waveBright * 0.8;
+    }
     vec3 ca = hsv(fract(hueA + CA_HUE_WOBBLE * sin(t * CA_HUE_WB_HZ)
                         + schemeSweep), CA_SAT,
                   CA_V_FLOOR + CA_V_GAIN * u_s[3]);
@@ -262,25 +348,26 @@ class PlasmaWarpScene(Scene):
 
     def __init__(self):
         super().__init__()
-        self.scheme = SCHEME_SOLID
+        self.col_scheme = COL_SOLID
         self.hue_roll = random.random()
 
     def action_recolor(self, app):
-        self.scheme = (SCHEME_GRADIENT if self.scheme == SCHEME_SOLID
-                       else SCHEME_SOLID)
+        # W COLOR: solid <-> gradient hue scheme, fresh hue roll
+        self.col_scheme = (COL_GRADIENT if self.col_scheme == COL_SOLID
+                           else COL_SOLID)
         self.hue_roll = random.random()
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
-                                    if self.scheme == SCHEME_GRADIENT
-                                    else "SOLID")
+            return "%s" % ("GRADIENT"
+                                  if self.col_scheme == COL_GRADIENT
+                                  else "SOLID")
         return "-"
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
         q = int(round(app.mode_value(0))) % 4
-        self._set(prog, "u_curr", float(q))
+        self._set(prog, "u_scheme", float(q))   # Q MODE
         e = int(round(app.mode_value(2))) % len(FLOW_PRESETS)
         self._set(prog, "u_flow", FLOW_PRESETS[e])
         r = int(round(app.mode_value(3))) % len(GATE_PRESETS)
@@ -289,5 +376,5 @@ class PlasmaWarpScene(Scene):
         self._set(prog, "u_edge", EDGE_PRESETS[ti])
         y = int(round(app.mode_value(5))) % len(TREBLE_PRESETS)
         self._set(prog, "u_treble", TREBLE_PRESETS[y])
-        self._set(prog, "u_scheme", self.scheme)
+        self._set(prog, "u_colScheme", self.col_scheme)
         self._set(prog, "u_hueRoll", self.hue_roll)

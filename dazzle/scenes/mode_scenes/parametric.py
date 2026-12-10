@@ -63,7 +63,10 @@ NUM_MACH = 6
 VIEW_SCALE = 0.9
 
 # ---- curve sampling / paper ----
-BAKE_SEGMENTS = 220      # polyline samples per exhibit
+BAKE_SEGMENTS = 220      # polyline samples per exhibit (budget)
+CURVATURE_WEIGHT = 3.0    # curvature weighting for adaptive resampling
+                         # (higher = more samples packed into tight
+                         # lobes; 0 = uniform arc-length)
 PAPER_TEX = 512
 PAPER_SS = 2
 
@@ -71,7 +74,11 @@ PAPER_SS = 2
 INK_HALF = 0.0075        # core half-width as fraction of curve radius
 CORE_BR = 0.85           # core brightness ceiling (<1: no white ink)
 BLOOM_WIDE = 3.5         # under-bloom width multiplier
-BLOOM_BR = 0.10          # under-bloom gain (dim colored haze)
+BLOOM_BR = 0.22          # under-bloom gain (raised: dense figures
+                         # pack near-parallel strokes whose AA tails
+                         # leave dark slivers BETWEEN lines -- the
+                         # haze must bridge those gaps or they read
+                         # as black lines)
 EDGE_AA = 0.5            # ribbon edge softness
 
 # ---- post bloom (moderate; pulses with music) ----
@@ -81,6 +88,9 @@ BLOOM_PULSE_BEAT = 0.6
 BLOOM_PULSE_RMS = 0.35
 KNEE = 0.30
 TINT_LIFT = 0.0          # disabled: tint lift read as white haze
+HAZE_FILL = 0.85          # unconditional gap-fill haze gain (kills
+                          # black slivers between dense strokes;
+                          # 0 = old raw-black gaps)
 
 GLOW_GAINS = [0.0, 0.55, 1.0, 1.7]   # OFF / HAZE / GLOW / BLAZE
 
@@ -198,27 +208,15 @@ void main() {
 
 # reveal pass: copy the master ink into the reveal paper, but only
 # fragments whose baked arc parameter is behind the pen (u_prog).
-REVEAL_FRAG = """
-#version 330
-uniform sampler2D u_tex;
-uniform float u_prog;
-in vec2 v_uv;
-out vec4 frag;
-void main() {
-    vec4 m = texture(u_tex, v_uv);
-    float vis = step(m.a, u_prog);
-    frag = vec4(m.rgb * vis, 1.0);
-}
-"""
-
 _GLSL_DEFS = """
 #define BLOOM_RAD     %.3f
 #define BLOOM_CURVE   %.3f
 #define BLOOM_PULSE_BEAT %.3f
 #define BLOOM_PULSE_RMS  %.3f
 #define KNEE          %.3f
+#define HAZE_FILL     %.3f
 """ % (BLOOM_RAD, BLOOM_CURVE, BLOOM_PULSE_BEAT, BLOOM_PULSE_RMS,
-       KNEE)
+       KNEE, HAZE_FILL)
 
 FRAG_SRC = """
 #version 330
@@ -248,6 +246,15 @@ void main() {
     col += bl * u_glowgain * pulse * BLOOM_CURVE
          * smoothstep(0.05, 0.6, bl_lum);
 
+    // GAP FILL: near-parallel dense strokes (starbursts, tight
+    // spiro coils) leave dark slivers between lines that read as
+    // black seams even with additive inking. An unconditional,
+    // colour-preserving haze floor bridges them: it lifts ONLY the
+    // shadow side of a bright neighbour (bl carries the neighbour's
+    // colour), so the paper between lines glows faintly instead of
+    // sitting at black. Independent of the R GLOW setting.
+    col += bl * HAZE_FILL * smoothstep(0.02, 0.5, bl_lum);
+
     // soft knee then cap — protects the no-white discipline
     float mx = max(max(col.r, col.g), col.b);
     if (mx > 1.0 - KNEE) {
@@ -271,6 +278,50 @@ def _rng_h(seed, k):
 def _norm_scale(pts):
     r = max(math.hypot(x, y) for x, y in pts) or 1.0
     return [(x / r, y / r) for x, y in pts]
+
+
+def _resample_curve(pts, n=BAKE_SEGMENTS):
+    """Curvature-adaptive resampling of a closed-ish polyline.
+
+    Uniform sample counts cut chords across tight lobes: consecutive
+    mitered ribbon quads then fail to sum to full coverage on the
+    inside of sharp bends, leaving dark wedge seams alongside the ink
+    (read as 'black lines' on dense figures). We redistribute the
+    same sample budget by arc length weighted toward curvature so
+    high-curvature regions get dense samples and straights get few.
+    """
+    P = np.asarray(pts, dtype="f4")
+    if len(P) < 4:
+        return pts
+    d = np.diff(P, axis=0)
+    seg = np.linalg.norm(d, axis=1)
+    L = float(seg.sum())
+    if L < 1e-9:
+        return pts
+    # discrete curvature at interior points via the turning angle
+    k = np.zeros(len(P), dtype="f4")
+    if len(P) >= 3:
+        v0 = d[:-1] / np.maximum(np.linalg.norm(d[:-1], axis=1),
+                                 1e-9)[:, None]
+        v1 = d[1:] / np.maximum(np.linalg.norm(d[1:], axis=1),
+                                1e-9)[:, None]
+        cross = v0[:, 0] * v1[:, 1] - v0[:, 1] * v1[:, 0]
+        dot = np.clip((v0 * v1).sum(axis=1), -1.0, 1.0)
+        turn = np.abs(np.arctan2(cross, dot))
+        k[1:-1] = turn
+        # endpoints inherit their nearest neighbour's curvature so the
+        # first/last lobes are also densely sampled
+        k[0] = k[1] if len(k) > 1 else 0.0
+        k[-1] = k[-2] if len(k) > 2 else 0.0
+    w = seg * (1.0 + CURVATURE_WEIGHT * k[:-1]) + 1e-9
+    cw = np.concatenate(([0.0], np.cumsum(w)))
+    total = float(cw[-1])
+    targets = np.linspace(0.0, total, n)
+    idx = np.searchsorted(cw, targets, side="right") - 1
+    idx = np.clip(idx, 0, len(w) - 1)
+    t = (targets - cw[idx]) / np.maximum(w[idx], 1e-9)
+    out = P[idx] + d[idx] * t[:, None]
+    return [tuple(pt) for pt in out]
 
 
 def machine_spiro(seed):
@@ -494,16 +545,8 @@ class ParametricScene(Scene):
             inkvao = ctx.vertex_array(
                 prog, [(inkbuf, "2f 3f 1f 1f",
                         "in_pos", "in_col", "in_w", "in_u")])
-            rprog = ctx.program(vertex_shader=QUAD_VERT,
-                                fragment_shader=REVEAL_FRAG)
             qprog = ctx.program(vertex_shader=QUAD_VERT,
                                 fragment_shader=QUAD_FRAG)
-            # fullscreen triangle-strip for the reveal copy
-            rvbuf = ctx.buffer(np.array(
-                [-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1],
-                dtype="f4").tobytes())
-            rvao = ctx.vertex_array(
-                rprog, [(rvbuf, "2f 2f", "in_pos", "in_uv")])
             qbuf = ctx.buffer(reserve=32 * 6 * 5 * 4)
             qvao = ctx.vertex_array(
                 qprog, [(qbuf, "2f 2f 1f",
@@ -513,7 +556,6 @@ class ParametricScene(Scene):
             ffbo = ctx.framebuffer(color_attachments=[ftex])
             self._gl = {"prog": prog, "inkbuf": inkbuf,
                         "inkvao": inkvao,
-                        "rprog": rprog, "rvao": rvao,
                         "qprog": qprog, "qbuf": qbuf, "qvao": qvao,
                         "ftex": ftex, "ffbo": ffbo,
                         "papers": {}}
@@ -635,17 +677,23 @@ class ParametricScene(Scene):
         return base + idx * 7
 
     def _commit_curve(self, ctx, paper, master, pts, weight, huemode):
-        """Bake the COMPLETE machine curve into the MASTER paper
-        (RGB=color, A=arc param), then copy into the REVEAL paper
-        with the pen at zero. Reveal shader advances the pen."""
+        """Bake the COMPLETE machine curve into the MASTER paper.
+        Returns the (poly, hw_core, weight, huemode) bake params so
+        draw-in can ACCUMULATE ink segment-by-segment into the
+        reveal paper (no arc gating — the gate put black gaps at
+        every self-crossing during draw-in on dense figures)."""
         texsize = PAPER_TEX * PAPER_SS
         half = texsize * 0.5
         span = 1.0 + INK_HALF * (BLOOM_WIDE + 1) * 1.2
         scale = half / span
         hw_core = INK_HALF * scale * (1.0 + 0.35 * weight)
 
+        # curvature-adaptive resampling BEFORE scaling: pack the
+        # sample budget into tight lobes so chords don't cut corners
+        pts = _resample_curve(pts)
         poly = [(p[0] * scale + half, p[1] * scale + half)
                 for p in pts]
+        bake = (poly, hw_core, weight, huemode)
 
         arr = np.zeros(BAKE_SEGMENTS * 2 * 6 * 7, dtype="f4")
         nseg = len(poly) - 1
@@ -696,20 +744,44 @@ class ParametricScene(Scene):
                                 vertices=len(bloom_bytes) // 28)
         ctx.disable(moderngl.BLEND)
 
-        # --- stamp reveal paper with pen at 0 ---
-        self._reveal_copy(ctx, paper, master, 0.0)
-
-    def _reveal_copy(self, ctx, paper, master, pen):
-        """Copy master -> reveal paper, keeping only ink whose arc
-        parameter is behind the pen."""
-        gl = self._gl
+        # --- reveal paper starts EMPTY; draw-in accumulates ink ---
         paper["fbo"].use()
         paper["fbo"].clear(0.0, 0.0, 0.0, 1.0)
-        gl["rprog"]["u_tex"].value = 0
-        gl["rprog"]["u_prog"].value = float(pen)
-        master["tex"].use(0)
-        gl["rvao"].render(moderngl.TRIANGLE_STRIP)
+        return bake
+
+    def _accumulate_ink(self, ctx, paper, c, upto_seg):
+        """Append ink for segments [drawn_seg, upto_seg) into the
+        reveal paper ADDITIVELY — same geometry/brightness as the
+        master bake, so the growing image is pixel-identical to the
+        finished figure, just partially drawn. No gating, no arc
+        tricks, therefore no black gaps at self-crossings."""
+        if upto_seg <= c["drawn_seg"]:
+            return
+        poly, hw_core, weight, huemode = c["bake"]
+        a = c["drawn_seg"]
+        b = min(upto_seg, len(poly) - 1)
+        if b <= a:
+            return
+        arr = np.zeros(BAKE_SEGMENTS * 2 * 6 * 7, dtype="f4")
+        nsub = b - a
+        gl = self._gl
+        paper["fbo"].use()
+        gl["prog"]["u_half"].value = float(PAPER_TEX * PAPER_SS * 0.5)
+        ctx.enable(moderngl.BLEND)
+        ctx.blend_func = (moderngl.ONE, moderngl.ONE)
+        # under-bloom first, then core — same order/levels as bake
+        base0 = self._emit_poly(poly[a:b + 1], hw_core * BLOOM_WIDE,
+                                [BLOOM_BR * (0.7 + 0.5 * weight)] * nsub,
+                                huemode, arr, 0)
+        gl["inkbuf"].write(arr[:base0].tobytes())
+        gl["inkvao"].render(moderngl.TRIANGLES, vertices=base0 // 7)
+        base1 = self._emit_poly(poly[a:b + 1], hw_core,
+                                [CORE_BR * (0.8 + 0.3 * weight)] * nsub,
+                                huemode, arr, 0)
+        gl["inkbuf"].write(arr[:base1].tobytes())
+        gl["inkvao"].render(moderngl.TRIANGLES, vertices=base1 // 7)
         ctx.disable(moderngl.BLEND)
+        c["drawn_seg"] = b
 
     def _new_exhibit(self, now, machine, x, y, scl, ang=0.0):
         tag = "p%d" % random.randrange(1 << 20)
@@ -737,8 +809,10 @@ class ParametricScene(Scene):
     def _commit_exhibit(self, ctx, c, weight, huemode):
         pts = MACHINES[c["machine"]](c["seed"])
         master = self._paper_for(ctx, c["master_tag"], comps=4)
-        self._commit_curve(ctx, self._paper_for(ctx, c["paper_tag"]),
-                           master, pts, weight, huemode)
+        c["bake"] = self._commit_curve(
+            ctx, self._paper_for(ctx, c["paper_tag"]),
+            master, pts, weight, huemode)
+        c["drawn_seg"] = 0
         c["committed"] = True
 
     # ---------------- layout placement ------------------------------
@@ -868,20 +942,22 @@ class ParametricScene(Scene):
             else:
                 c["done"] = True
 
-        # reveal copy each frame while pen advances or ghosting
+        # draw-in: ACCUMULATE ink for newly-reached segments (no gate
+        # — the gated copy was the source of black gaps at every
+        # self-crossing during draw-in on dense figures)
         for c in self._exhibits:
-            if c["committed"] and c["pen"] < 1.0:
-                master = gl["papers"].get(c["master_tag"])
-                paper = gl["papers"].get(c["paper_tag"])
-                if master is not None and paper is not None:
-                    self._reveal_copy(ctx, paper, master, c["pen"])
-            elif c["committed"] and c["exit"] \
-                    and c["pen"] >= 1.0 and not c.get("stamped"):
-                # ghost: one final full reveal, then no per-frame work
-                master = gl["papers"].get(c["master_tag"])
-                paper = gl["papers"].get(c["paper_tag"])
-                if master is not None and paper is not None:
-                    self._reveal_copy(ctx, paper, master, 1.0)
+            if not c.get("committed"):
+                continue
+            paper = gl["papers"].get(c["paper_tag"])
+            if paper is None:
+                continue
+            if c["pen"] < 1.0:
+                upto = int(c["pen"] * (len(c["bake"][0]) - 1) + 0.5)
+                self._accumulate_ink(ctx, paper, c, upto)
+            elif not c.get("stamped"):
+                # pen finished: draw any remainder, mark complete
+                upto = len(c["bake"][0]) - 1
+                self._accumulate_ink(ctx, paper, c, upto)
                 c["stamped"] = True
 
         # retire finished (drop BOTH papers)
@@ -932,6 +1008,12 @@ class ParametricScene(Scene):
                 continue
             a = c["alpha"]
             if a < 0.02:
+                continue
+            # ETCH RULE: a not-yet-drawn exhibit is INVISIBLE — do
+            # not composite its quad at all until real ink exists on
+            # the paper (prevents any silhouette/black-line preview
+            # of the undrawn shape, esp. over other exhibits)
+            if c.get("drawn_seg", 0) <= 0:
                 continue
             span = 1.0 + INK_HALF * (BLOOM_WIDE + 1) * 1.2
             ext = span * c["scl"] * breathe * VIEW_SCALE

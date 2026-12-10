@@ -104,28 +104,31 @@ def auto_tick(app, data, now):
 
 
 def auto_fire(app, reason, hop_pref=False):
-    """Single funnel for all auto triggers."""
+    """Single funnel for all auto triggers. Toasts are suppressed for
+    everything fired here — an automatic change shouldn't spray UI
+    text; the Auto meter on the HUD shows the auto-randomizer state."""
     app._auto_last_fire = time.perf_counter() - app.t0
     app._auto_battery = 0.0
-    if app.auto_mode == "scenes" and \
-            (hop_pref or random.choice([True, False])):
-        randomize_any_scene(app, auto=True)
-    elif app.auto_mode == "scenes":
-        app.next_visualization()
-        app.preset_toast("AUTO(%s) -> NEXT SCENE" % reason)
-    else:  # "variations"
-        slots = app._saved_slots()
-        if slots and random.choice([True, False]):
-            slot = random.choice(slots)
-            app._preset_cursor = slot
-            # auto path: locked slots keep their live values
-            app._apply_config(
-                app._preset_store()[app._preset_key()][str(slot)],
-                respect_locks=True)
-            app.preset_toast("AUTO(%s) -> PRESET %d" % (reason, slot))
-        else:
-            app.randomize_config()
-            app.preset_toast("AUTO(%s) -> RANDOM CONFIG" % reason)
+    app._auto_toasting = True
+    try:
+        if app.auto_mode == "scenes" and \
+                (hop_pref or random.choice([True, False])):
+            randomize_any_scene(app, auto=True)
+        elif app.auto_mode == "scenes":
+            app.next_visualization()
+        else:  # "variations"
+            slots = app._saved_slots()
+            if slots and random.choice([True, False]):
+                slot = random.choice(slots)
+                app._preset_cursor = slot
+                # auto path: locked slots keep their live values
+                app._apply_config(
+                    app._preset_store()[app._preset_key()][str(slot)],
+                    respect_locks=True)
+            else:
+                app.randomize_config()
+    finally:
+        app._auto_toasting = False
 
 
 def auto_set(app, mode):
@@ -181,7 +184,7 @@ def randomize_any_scene(app, auto=False, clear_filter=False):
         app.filter_index = 0
         app.settings["filter"] = 0
         app.persist_state()
-    app.preset_toast("%s -> %s / RANDOM%s"
-                     % ("AUTO" if auto else "RANDOM SCENE",
-                        app.vis["name"],
-                        ", NO FILTER" if clear_filter else ""))
+    if not auto:
+        app.preset_toast("%s -> %s / RANDOM%s"
+                         % ("RANDOM SCENE", app.vis["name"],
+                            ", NO FILTER" if clear_filter else ""))

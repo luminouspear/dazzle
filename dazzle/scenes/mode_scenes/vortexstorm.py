@@ -1,8 +1,8 @@
-# dazzle/scenes/vortexstorm.py
-# 11: VORTEX STORM 2 — mode-flip SHOWPIECE. Perpetual spiral flow; the
+# dazzle/scenes/mode_scenes/vortexstorm.py
+# VORTEX STORM 2 — mode-flip SHOWPIECE. Perpetual spiral flow; the
 # remixed contract makes every key a stark transformation:
 #
-# CONTROLS:
+# CONTROLS (QWERTY):
 #   Q FLOWFIELD — CLASSIC / HELIX / SUPERNOVA / JETSTREAM / MAELSTROM /
 #                 TWIN (two orbiting throats with interchanged arms)
 #                 Each variant carries its OWN flow speed, hue offset,
@@ -11,7 +11,8 @@
 #                 variants get a slow lazy ORBIT of the vortex centre
 #                 so the composition drifts instead of a locked
 #                 bullseye.
-#   W RECOLOR   — action: SOLID <-> RADIAL/ANGULAR dressing, fresh hue
+#   W RECOLOR   — action (not a cycler): SOLID <-> RADIAL/ANGULAR
+#                 dressing, fresh hue roll per press
 #   E TEMPO     — motion personality: CRAWL / MARCH / STAMPEDE /
 #                 FRENZY. Controls base pace, bass-surge reactivity
 #                 and micro-jitter (tamed: slow + gentle, no twitch).
@@ -20,6 +21,16 @@
 #   T SPARKS    — OFF / FAINT / LIVELY / FIRESTORM (outward racers)
 #   Y SHOCK     — OFF / SOFT / PULSE / STORM. The ring REFRACTS the
 #                 flow field behind it, not just an additive halo.
+#
+# MIGRATION NOTE: converted to the mode_scenes helper style (scenes.md
+# §10-§11) — OPTS assembled via standard_opts(); slot order, labels
+# and values preserved exactly from the legacy hand-written list so
+# persisted scene_settings indices keep landing on the same looks.
+# scene_id unchanged ("vortexstorm") so BUILTINS references and
+# scene_settings keys stay valid. The numeric-id entry in shaders.py
+# SCENES is retained for legacy saved JSONs (numeric id 11); the
+# registry resolves the string id here, so no legacy routing occurs
+# for new visualizations.
 #
 # GALAXY DRESSING (always on):
 #   * complementary hue alternation between neighbouring arms
@@ -48,7 +59,9 @@ import random
 import pyglet
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import (Scene, COMMON_GLSL, INTERACT_UNIFORMS,
+                    standard_opts, MODE, BACKGROUND, RESPONSIVENESS,
+                    contextual)
 
 # ------------------------------------------------------------------
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
@@ -95,7 +108,7 @@ REVERSE_EASE = 0.55      # ease rate (1/s) through the stall
 # --- galaxy coloring ---
 COMP_HUE_SHIFT = 0.5     # complementary hue offset (odd arms)
 PARITY_SOFT = 2.0        # arm-parity blend softness
-DUST_DEPTH = 0.45        # dust-lane darkening between arms
+DUST_DEPTH = 0.30        # dust-lane darkening between arms
 DUST_POWER = 2.0
 
 # --- E TEMPO: motion personality ---
@@ -188,25 +201,30 @@ SCHEME_SOLID = 0.0
 SCHEME_RADIAL = 1.0
 SCHEME_ANGULAR = 2.0
 
-OPTS = [
-    {"name": "FLOWFIELD",
-     "labels": ["CLASSIC", "HELIX", "SUPERNOVA", "JETSTREAM",
-                "MAELSTROM", "TWIN"],
-     "values": [FF_CLASSIC, FF_HELIX, FF_SUPERNOVA, FF_JETSTREAM,
-                FF_MAELSTROM, FF_TWIN]},                # slot 0 (Q)
-    {"name": "-", "labels": ["-"], "values": [0.0]},   # slot 1 (W action)
-    {"name": "TEMPO",
-     "labels": ["CRAWL", "MARCH", "STAMPEDE", "FRENZY"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                      # slot 2 (E)
-    {"name": "ARMFORM",
-     "labels": [p[0] for p in ARMFORM_PRESETS],
-     "values": [0.0, 1.0, 2.0, 3.0]},                      # slot 3 (R)
-    {"name": "SPARKS",
-     "labels": ["OFF", "FAINT", "LIVELY", "FIRESTORM"],
-     "values": [0.0, 0.3, 0.65, 1.2]},                     # slot 4 (T)
-    {"name": "SHOCK", "labels": ["OFF", "SOFT", "PULSE", "STORM"],
-     "values": [0.0, 0.35, 0.7, 1.2]},                     # slot 5 (Y)
-]
+OPTS = standard_opts(
+    MODE("FLOWFIELD",
+         ["CLASSIC", "HELIX", "SUPERNOVA", "JETSTREAM",
+          "MAELSTROM", "TWIN"],
+         [FF_CLASSIC, FF_HELIX, FF_SUPERNOVA, FF_JETSTREAM,
+          FF_MAELSTROM, FF_TWIN]),
+    # W is a RECOLOR ACTION (ACTIONS dict), so slot 1 is a placeholder
+    # that is never cycled or shown — preserved for index alignment.
+    color={"name": "-", "labels": ["-"], "values": [0.0]},
+    background=BACKGROUND("TEMPO",
+                          ["CRAWL", "MARCH", "STAMPEDE", "FRENZY"],
+                          [0.0, 1.0, 2.0, 3.0]),
+    # R ARMFORM was a structural slot in this scene, not audio
+    # reactivity; keep the historical name/labels/values in place.
+    responsiveness=contextual("ARMFORM",
+                              [p[0] for p in ARMFORM_PRESETS],
+                              [0.0, 1.0, 2.0, 3.0]),
+    extra4=contextual("SPARKS",
+                      ["OFF", "FAINT", "LIVELY", "FIRESTORM"],
+                      [0.0, 0.3, 0.65, 1.2]),
+    extra5=contextual("SHOCK",
+                      ["OFF", "SOFT", "PULSE", "STORM"],
+                      [0.0, 0.35, 0.7, 1.2]),
+)
 
 # ACTIONS keys must be pyglet key SYMBOLS (ints), not name strings.
 ACTIONS = {K.W: "action_recolor"}
@@ -395,10 +413,10 @@ void main() {
     // ---- Q variant personality ----
     int ffi = int(round(u_ff));
     float vSpeed = 1.0; float vHue = 0.0; float vPow = 3.0;
-    float vGain = 1.0;
+    float vGain = 1.0; float vSweep = 0.0;   // vSweep: supernova radial hue spread
     if (ffi == 0) { vSpeed=1.00; vHue=0.00; vPow=3.0; vGain=1.00; }
     else if (ffi == 1) { vSpeed=1.20; vHue=0.07; vPow=2.2; vGain=0.95; }
-    else if (ffi == 2) { vSpeed=0.85; vHue=0.45; vPow=4.0; vGain=1.15; }
+    else if (ffi == 2) { vSpeed=0.85; vHue=0.45; vPow=4.0; vGain=1.60; vSweep=0.38; }
     else if (ffi == 3) { vSpeed=1.45; vHue=0.62; vPow=1.6; vGain=0.80; }
     else if (ffi == 4) { vSpeed=0.75; vHue=0.25; vPow=3.5; vGain=1.25; }
     else { vSpeed=0.95; vHue=0.18; vPow=2.8; vGain=1.05; }
@@ -459,7 +477,7 @@ void main() {
     float hueArm = fract(hueA + u_hueShift + vHue
                          + COMP_HUE_SHIFT * parity
                          + armGlow * 0.12
-                         + r * HUE_R_SWEEP
+                         + r * (HUE_R_SWEEP + vSweep)
                          + t * HUE_DRIFT);
     vec3 col = vsShade(hsv(hueArm, 0.9,
                            radial * u_s[3] * GLOW_SCALE), uv);
@@ -527,7 +545,7 @@ class VortexStormScene(Scene):
     scene_id = "vortexstorm"
     display_name = "Vortex Storm 2"
     default_params = (1.0, 0.75, 0.5, 1.2)
-    OPTS = OPTS
+    OPTS = OPTS                 # module-level standard_opts() assembly
     ACTIONS = ACTIONS
     interactive = True
     FRAG_SRC = FRAG_SRC
@@ -554,7 +572,7 @@ class VortexStormScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % (
+            return "%s" % (
                 "RADIAL" if self.scheme == SCHEME_RADIAL else
                 ("ANGULAR" if self.scheme == SCHEME_ANGULAR
                  else "SOLID"))
@@ -598,7 +616,7 @@ class VortexStormScene(Scene):
         cy2 = -cy * 0.6 + 0.07 * math.cos(now * 0.16 + 0.4)
 
         self._set(prog, "u_hueShift", self.hue)
-        self._set(prog, "u_glowv", app.mode_value(2))
+        self._set(prog, "u_glowv", 1.0)  # pinned: was wrongly slaved to slot 2 (TEMPO)
         self._set(prog, "u_scheme", self.scheme)
         self._set(prog, "u_ff", float(app.mode_value(0)))
         tempo = TEMPO_PRESETS[

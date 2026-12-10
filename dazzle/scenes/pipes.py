@@ -531,7 +531,7 @@ class PipesScene(Scene):
     def action_slot_label(self, slot):
         if slot == 1:
             style = "GRADIENT" if self.gradient else "BANDMAP"
-            return "RECOLOR: %s / %s" % (self.family_name, style)
+            return "%s / %s" % (self.family_name, style)
         return "-"
 
     # ---------- camera helpers ----------

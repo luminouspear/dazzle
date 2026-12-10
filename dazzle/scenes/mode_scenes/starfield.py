@@ -32,7 +32,7 @@ import numpy as np
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ------------------------------------------------------------------
 # NAMED CONSTANTS — tuning dials.
@@ -50,8 +50,14 @@ ORB_BEAT_BOOST = 0.20       # extra charge per beat
 ORB_RESPAWN_S = 6.0         # BURST mode absence after detonation
 ORB_BURST_RADIUS = 2.1      # BURST orb size multiplier
 ORB_BIG_DET_MULT = 1.6      # BURST shock ring brightness mult
+NOVA_RAD_VAR = 0.30         # ring max radius varies +-30% per nova
+NOVA_POS_JITTER = 0.035     # ring centre drifts up to this (uv) per nova
+NOVA_SZ_JITTER = 0.45       # ring thickness/softness varies (hash)
 
 # per-orb roam clocks (audio-independent): ellipse semi-axes, rates
+# per-orb z-depth: stable random scale per orb slot (depth cue)
+_ORB_Z = None                  # filled lazily at init
+
 ORB_ROAM_RX = (0.30, 0.24, 0.28, 0.20, 0.33, 0.26, 0.31, 0.23)
 ORB_ROAM_RY = (0.20, 0.26, 0.16, 0.24, 0.18, 0.27, 0.17, 0.25)
 ORB_ROAM_RATE = (0.11, 0.087, 0.143, 0.101, 0.076,
@@ -109,7 +115,16 @@ LAYER_MIN_SCALE = 30.0
 LAYER_MAX_SCALE = 4.0
 LAYER_SCALE_DIV = 0.5
 STAR_DOT_RAD = 0.09
-STAR_OFFSET = 0.25
+STAR_OFFSET = 0.62             # full-cell random seat (was 0.25:
+                               # near-lattice rhythm is gone)
+STAR_STAGGER_JITTER = 0.18     # extra per-cell jitter on the seat
+STAR_DEPTH_LAYERS = 3          # backdrop parallax layers
+STAR_DEPTH_SCALE = 1.9         # z-depth size range multiplier
+STAR_DEPTH_DIM = 0.55          # far stars are dimmer (depth cue)
+
+# orb detonation z-depth (per orb, hashed once)
+ORB_Z_MIN = 0.55               # deepest orb scale (smaller = farther)
+ORB_Z_RANGE = 0.85             # nearest orbs full size
 STAR_SELECT = 0.62
 STAR_MIN_BRI = 0.55
 STAR_GAIN = 1.2           # backdrop star brightness gain (shader)
@@ -155,6 +170,9 @@ _GLSL_DEFS = """
 #define ORB_MIN_BRIGHT  %.3f
 #define ORB_SAT         %.3f
 #define ORB_BIG_DET     %.3f
+#define NOVA_RAD_VAR    %.3f
+#define NOVA_POS_JIT    %.3f
+#define NOVA_SZ_JIT     %.3f
 #define PART_SEL        %.3f
 #define PART_DOT_RAD    %.3f
 #define PART_PULL       %.3f
@@ -191,6 +209,11 @@ _GLSL_DEFS = """
 #define LAYER_SCALE_DIV %.3f
 #define STAR_DOT_RAD    %.3f
 #define STAR_OFFSET     %.3f
+#define STAR_JIT        %.3f
+#define STAR_DEPTH_SCALE %.3f
+#define STAR_DEPTH_DIM  %.3f
+#define ORB_Z_MIN       %.3f
+#define ORB_Z_RANGE     %.3f
 #define STAR_SELECT     %.3f
 #define STAR_MIN_BRI    %.3f
 #define STAR_GAIN       %.3f
@@ -200,22 +223,63 @@ _GLSL_DEFS = """
 #define STAR_TINT_MIX   %.3f
 #define STAR_SAT        %.3f
 #define GRADIENT_RADIAL %.3f
-""" % (ORB_DET_DURATION, ORB_MIN_BRIGHT, ORB_SAT, ORB_BIG_DET_MULT,
-       PART_SELECT, PART_DOT_RAD, PART_PULL, PART_KICK, PART_STREAK,
-       PART_CELL_SCALES[0], PART_CELL_SCALES[1], PART_CELL_SCALES[2],
-       LENS_STRENGTH, LENS_FALLOFF,
-       SPIN_BASE, SPIN_GALAXY,
-       NEBULA_A_FLOOR, NEBULA_A_GAIN, NEBULA_B_FLOOR, NEBULA_B_GAIN,
-       NEBULA_RMS_FLOOR, NEBULA_RMS_GAIN, NEBULA_SCALE_A,
-       NEBULA_SCALE_B, NEBULA_TIME_A, NEBULA_TIME_B, NEBULA_HUE_VAR,
-       NEBULA_HUE_OFF_B, TWIST_FOCAL, TWIST_R_CLIP, ARM_TIGHTNESS,
-       ARM_COUNT, ARM_SHARP, ARM_FLOW, HUE_DRIFT,
-       LAYER_MIN_SCALE, LAYER_MAX_SCALE, LAYER_SCALE_DIV,
-       STAR_DOT_RAD, STAR_OFFSET, STAR_SELECT, STAR_MIN_BRI,
+""" % (ORB_DET_DURATION,
+       ORB_MIN_BRIGHT,
+       ORB_SAT,
+       ORB_BIG_DET_MULT,
+       NOVA_RAD_VAR,
+       NOVA_POS_JITTER,
+       NOVA_SZ_JITTER,
+       PART_SELECT,
+       PART_DOT_RAD,
+       PART_PULL,
+       PART_KICK,
+       PART_STREAK,
+       PART_CELL_SCALES[0],
+       PART_CELL_SCALES[1],
+       PART_CELL_SCALES[2],
+       LENS_STRENGTH,
+       LENS_FALLOFF,
+       SPIN_BASE,
+       SPIN_GALAXY,
+       NEBULA_A_FLOOR,
+       NEBULA_A_GAIN,
+       NEBULA_B_FLOOR,
+       NEBULA_B_GAIN,
+       NEBULA_RMS_FLOOR,
+       NEBULA_RMS_GAIN,
+       NEBULA_SCALE_A,
+       NEBULA_SCALE_B,
+       NEBULA_TIME_A,
+       NEBULA_TIME_B,
+       NEBULA_HUE_VAR,
+       NEBULA_HUE_OFF_B,
+       TWIST_FOCAL,
+       TWIST_R_CLIP,
+       ARM_TIGHTNESS,
+       ARM_COUNT,
+       ARM_SHARP,
+       ARM_FLOW,
+       HUE_DRIFT,
+       LAYER_MIN_SCALE,
+       LAYER_MAX_SCALE,
+       LAYER_SCALE_DIV,
+       STAR_DOT_RAD,
+       STAR_OFFSET,
+       STAR_STAGGER_JITTER,
+       STAR_DEPTH_SCALE,
+       STAR_DEPTH_DIM,
+       ORB_Z_MIN,
+       ORB_Z_RANGE,
+       STAR_SELECT,
+       STAR_MIN_BRI,
        STAR_GAIN,
-       STAR_TINT_A[0], STAR_TINT_A[1], STAR_TINT_A[2],
-       STAR_TINT_MIX, STAR_SAT, GRADIENT_RADIAL)
-
+       STAR_TINT_A[0],
+       STAR_TINT_A[1],
+       STAR_TINT_A[2],
+       STAR_TINT_MIX,
+       STAR_SAT,
+       GRADIENT_RADIAL)
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
@@ -317,15 +381,25 @@ void main() {
         vec2 cell = floor(g);
         vec2 f = fract(g) - 0.5;
         float h = hash21(cell + fl * 17.0);
-        vec2 offs = STAR_OFFSET * (vec2(hash21(cell + 3.1),
-                                        hash21(cell + 7.7)) - 0.5);
-        float dotR = STAR_DOT_RAD;
+        // IRREGULAR SEAT: each star sits anywhere in its cell, plus
+        // a second-order jitter so neighbours never align on rows
+        vec2 offs = STAR_OFFSET
+                  * (vec2(hash21(cell + 3.1), hash21(cell + 7.7)) - 0.5)
+                  + STAR_JIT
+                  * (vec2(hash21(cell * 1.71 + fl),
+                          hash21(cell * 2.93 + fl)) - 0.5);
+        // Z-DEPTH: hash a per-star depth; deep stars are smaller and
+        // dimmer, near stars bigger and brighter — parallax in size
+        float zd = hash21(cell * 4.19 + fl * 5.7);
+        float depth = mix(1.0 / STAR_DEPTH_SCALE, 1.0, zd);
+        float dimK = mix(STAR_DEPTH_DIM, 1.0, zd);
+        float dotR = STAR_DOT_RAD * depth;
         vec2 fo = f - offs;
         if (gal > 0.5) { fo.y /= 2.2; dotR *= 1.25; }
         float star = smoothstep(dotR, 0.0, length(fo))
                    * step(STAR_SELECT, h);
         float sbri = mix(STAR_MIN_BRI, 1.0,
-                         hash21(cell + 11.3 + fl));
+                         hash21(cell + 11.3 + fl)) * dimK;
         vec3 scol = mix(vec3(STAR_TINT_R, STAR_TINT_G, STAR_TINT_B),
                         hsv(fract(hueA + h
                                   + u_scheme * r * GRADIENT_RADIAL),
@@ -360,7 +434,7 @@ void main() {
         float kick = 0.0;
         if (odet > 0.001) {
             float k = 1.0 - odet / ORB_DET_DUR;
-            kick = PART_KICK * proximity
+            kick = PART_KICK * 0.18 * proximity
                  * (1.0 - k) * sin(k * 3.14159) / pScale;
         }
         vec2 disp = pullDir * (pull - kick);
@@ -452,37 +526,52 @@ void main() {
         // ---- per-look BURST style ----
         if (det > 0.001) {
             float k = det / ORB_DET_DUR;         // 0..1
-            float rad = 0.05 * radm + k * 0.85 * radm;
+            // per-nova variation: hash the nova's start time + orb
+            // index so EACH detonation gets its own size/position —
+            // the same nova stays consistent while its ring expands
+            float nseed = hash21(vec2(float(i) * 3.71,
+                                      floor((u_time - det) * 5.0)));
+            float radVar = 1.0 + NOVA_RAD_VAR * (nseed - 0.5) * 2.0;
+            float szVar = 1.0 + NOVA_SZ_JIT * (nseed - 0.5) * 2.0;
+            vec2 joff = (vec2(hash21(vec2(nseed, float(i) + 1.0)),
+                              hash21(vec2(nseed, float(i) + 7.0)))
+                         - 0.5) * 2.0 * NOVA_POS_JIT;
+            vec2 dj = uv - (op + joff);
+            float rrj = length(dj);
+            float rad = (0.05 * radm + k * 0.85 * radm) * radVar;
             float bigm = (radm > 1.5) ? ORB_BIG_DET : 1.0;
             if (lk == 0 || lk == 5) {
                 // nova ring
-                float ring = exp(-abs(rr - rad) * 18.0 / radm)
+                float ring = exp(-abs(rrj - rad)
+                                 * 18.0 / radm / szVar)
                            * (1.0 - k);
-                col += vec3(1.0, 0.97, 0.9) * ring * 1.4 * bigm;
+                col += vec3(1.0, 0.97, 0.9) * ring * 0.25 * bigm;
             } else if (lk == 1) {
                 // silent scatter: particles kick only, no ring
             } else if (lk == 2) {
                 // lens pulse: ring + temporary refraction flash
-                float ring = exp(-abs(rr - rad) * 20.0 / radm)
+                float ring = exp(-abs(rrj - rad)
+                                 * 20.0 / radm / szVar)
                            * (1.0 - k);
-                col += vec3(0.8, 0.95, 1.0) * ring * 1.1 * bigm;
+                col += vec3(0.8, 0.95, 1.0) * ring * 0.20 * bigm;
                 col += hsv(fract(hueA + 0.5), 0.6,
-                           ring * ring * 0.8 * bigm);
+                           ring * ring * 0.16 * bigm);
             } else if (lk == 3) {
                 // double ring
-                float r1 = exp(-abs(rr - rad) * 18.0 / radm)
-                         * (1.0 - k);
-                float r2 = exp(-abs(rr - rad * 0.7) * 22.0 / radm)
-                         * (1.0 - k);
+                float r1 = exp(-abs(rrj - rad)
+                               * 18.0 / radm / szVar) * (1.0 - k);
+                float r2 = exp(-abs(rrj - rad * 0.7)
+                               * 22.0 / radm / szVar) * (1.0 - k);
                 col += vec3(1.0, 0.8, 0.5) * (r1 + r2 * 0.7)
-                     * 1.3 * bigm;
+                     * 0.22 * bigm;
             } else if (lk == 4) {
                 // shatter spikes: radial crystal shards flash out
                 float spikes = pow(abs(sin(aa * 8.0
                                           + float(i))), 6.0);
-                float shard = exp(-abs(rr - rad) * 10.0 / radm)
+                float shard = exp(-abs(rrj - rad)
+                                  * 10.0 / radm / szVar)
                             * (1.0 - k) * spikes;
-                col += vec3(0.9, 0.97, 1.0) * shard * 1.6 * bigm;
+                col += vec3(0.9, 0.97, 1.0) * shard * 0.30 * bigm;
             }
         }
     }
@@ -522,6 +611,12 @@ class StarfieldScene(Scene):
 
     def __init__(self):
         super().__init__()
+        # per-orb z-depth factors (stable per slot, random per launch)
+        global _ORB_Z
+        if _ORB_Z is None:
+            rnd = random.Random()
+            _ORB_Z = [ORB_Z_MIN + ORB_Z_RANGE * rnd.random()
+                      for _ in range(ORB_POOL)]
         self.scheme = SCHEME_SOLID
         self.hue_roll = random.random()
         # ---- orbs: pool of 8 slots; charge accumulates from the
@@ -541,7 +636,7 @@ class StarfieldScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
+            return "%s" % ("GRADIENT"
                                     if self.scheme == SCHEME_GRADIENT
                                     else "SOLID")
         return "-"
@@ -598,8 +693,9 @@ class StarfieldScene(Scene):
             wa[i, 1] = oy
             wa[i, 2] = self.orb_charge[i]
             wa[i, 3] = det_phase
-            wr[i] = (ORB_BURST_RADIUS if (burst_mode and i == 0)
-                     else 1.0)
+            zfac = _ORB_Z[i] if _ORB_Z else 1.0
+            wr[i] = zfac * (ORB_BURST_RADIUS
+                            if (burst_mode and i == 0) else 1.0)
 
         look_i = int(round(app.mode_value(0))) % len(LOOK_NAMES)
         self._set(prog, "u_look", float(look_i))
@@ -624,3 +720,4 @@ class StarfieldScene(Scene):
                       tuple(tuple(wa[i]) for i in range(ORB_POOL)))
             self._set(prog, "u_orbR",
                       tuple(float(wr[i]) for i in range(ORB_POOL)))
+

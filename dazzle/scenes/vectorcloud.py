@@ -453,7 +453,7 @@ class VectorCloudsScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: family hue %.2f" % self.shift
+            return "family hue %.2f" % self.shift
         return "-"
 
     # ---- polygon assembly (shared by upload and bake) ----

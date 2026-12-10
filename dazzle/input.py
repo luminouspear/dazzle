@@ -60,6 +60,12 @@ REPEAT_GAP = 0.4            # press gap that means "a NEW press", not
 KEY_GRAVE = K.GRAVE         # `
 KEY_TILDE = K.ASCIITILDE
 
+# Shift+number row: X11/macOS keycodes deliver the SHIFTED character's
+# keysym (! = 33, @ = 64, ...) instead of K._1..K._0 (49..48), so a
+# plain range check silently swallows SHIFT/CTRL+digit saves.
+_SHIFTED_DIGIT_SLOTS = {ord(c): slot for slot, c in
+                        enumerate("!@#$%^&*()", 1)}   # ')' -> slot 10
+
 MODE_KEYS = {K.Q: 0, K.W: 1, K.E: 2, K.R: 3, K.T: 4, K.Y: 5}
 CHANNEL_KEYS = {K.Q: 0, K.W: 1, K.E: 2, K.R: 3, K.T: 4, K.Y: 4}
 
@@ -80,16 +86,22 @@ AUTO_EXEMPT_KEYS = frozenset((
 
 
 # ------------- preset keys (digits) -------------
-def _handle_digit(app, symbol, modifiers):
-    """Slot 1..10 from the number row (0 = slot 10).
+def _handle_digit(app, symbol, modifiers, slot):
+    """Slot 1..10 from the number row (0 = slot 10) — the slot is
+    derived by the caller so both raw digits (K._1..K._0) and their
+    shifted keysyms (!@#$%^&*()) reach this handler.
     SHIFT/CTRL + digit saves instantly (and breaks auto-random).
     Plain digit loads instantly and arms a hold timer — input.
     on_key_release decides whether the hold reached HOLD_SAVE_SECONDS
     (a save: auto-random survives) or was a short tap (a load:
     auto-random breaks)."""
-    slot = 10 if symbol == K._0 else symbol - K._1 + 1
+    print("[save-diag] digit %d mods=%x editor=%r list=%r confirm=%r"
+          % (slot, modifiers, app.editor_open, app.list_open,
+             app.confirm_quit))
     if (modifiers & K.MOD_SHIFT) or (modifiers & K.MOD_CTRL):
         app.preset_save(slot)
+        print("[save-diag] preset_save(%d) returned, presets now: %r"
+              % (slot, app.scene_settings.get("scene_presets")))
         app.pending_hold = None
         app.break_auto_random("config saved")
         return
@@ -214,8 +226,14 @@ def on_key(app, symbol, modifiers):
         app.editor.build()
     elif symbol == K.F11:
         windowing.fullscreen_on_current(app)
-    elif (K._1 <= symbol <= K._9) or symbol == K._0:
-        _handle_digit(app, symbol, modifiers)
+    elif (K._1 <= symbol <= K._9) or symbol == K._0 \
+            or symbol in _SHIFTED_DIGIT_SLOTS:
+        # K._1..K._0 (and macOS/X11 shifted variants !@#$%^&*()) all
+        # route to the preset slots; _handle_digit derives the slot
+        # number either way.
+        slot = _SHIFTED_DIGIT_SLOTS.get(symbol) or \
+            (10 if symbol == K._0 else symbol - K._1 + 1)
+        _handle_digit(app, symbol, modifiers, slot)
     elif symbol == K.M and not (modifiers & K.MOD_CTRL):
         windowing.toggle_mirror(app)
     elif symbol == K.SEMICOLON:
@@ -456,10 +474,14 @@ def on_key_release(app, symbol, modifiers):
     if app.pending_hold is None:
         return EVENT_UNHANDLED
     p = app.pending_hold
-    if symbol in (K._1, K._2, K._3, K._4, K._5,
-                  K._6, K._7, K._8, K._9, K._0) \
-            and (symbol - K._1 + 1) == (p["slot"] if p["slot"] != 10
-                                        else 10):
+    digits = (K._1, K._2, K._3, K._4, K._5,
+              K._6, K._7, K._8, K._9, K._0)
+    sym_slot = None
+    if symbol in digits:
+        sym_slot = 10 if symbol == K._0 else symbol - K._1 + 1
+    elif symbol in _SHIFTED_DIGIT_SLOTS:
+        sym_slot = _SHIFTED_DIGIT_SLOTS[symbol]
+    if sym_slot is not None and sym_slot == p["slot"]:
         held = time.monotonic() - p["t0"]
         app.pending_hold = None
         if not p["done"] and held >= HOLD_SAVE_SECONDS:

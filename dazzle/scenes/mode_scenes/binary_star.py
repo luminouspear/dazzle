@@ -42,6 +42,20 @@ BREATHE_BEATKICK = 0.18  # instant beat expansion per ring (decaying)
 BREATHE_BEATLAG = 0.045  # per-ring lag: the wave ripples outward
 BREATHE_BEAT_DECAY = 0.12# kick attenuation per ring index
 BREATHE_PUNCH = 2.0      # band-level punch multiplier (instant)
+# SPEAKERS v2 physics: mutual attraction vs beat repulsion,
+# build-up pressure, explosion + reset
+SPK_ATTRACT = 0.55        # mutual gravity (screen-units/s^2)
+SPK_BEAT_PUSH = 0.85      # beat impulse velocity kick
+SPK_DAMP = 0.9            # per-second velocity damping
+SPK_SEP_MIN = 0.30        # min sun separation (no overlap, aspect units)
+SPK_REST = 0.26           # resting separation target
+SPK_CHARGE_UP = 0.28     # pressure per rising-edge beat impulse
+SPK_CHARGE_DOWN = 0.35    # pressure release per second
+SPK_BOOM_AT = 0.95        # pressure that fires the explosion
+SPK_BOOM_VKICK = 1.9      # explosion velocity kick (outward)
+SPK_BOOM_DECAY = 1.6      # boom flash decay (1/s)
+SPK_BAL_GAIN = 0.18       # how much stereo balance offsets resting x
+
 TRAIL_NAMES = ["SHORT", "MID", "LONG", "VERYLONG", "FOREVER"]
 
 # W duotone pairs: (name, hueA, hueB, sat, val)
@@ -52,6 +66,12 @@ DUOTONES = [
     ("ORCHID",  0.85, 0.45, 0.85, 0.95),
     ("MOSS",    0.30, 0.10, 0.70, 0.90),
     ("COPPER",  0.07, 0.52, 0.75, 0.85),
+    # --- southwestern desert palettes ---
+    ("CANYON",  0.045, 0.075, 0.72, 0.90),   # terracotta + dusty sage
+    ("TURQUOISE", 0.52, 0.10, 0.62, 0.95),   # turquoise + adobe clay
+    ("MESA",    0.065, 0.13, 0.68, 0.92),    # rust red + sand gold
+    ("AGAVE",   0.38, 0.115, 0.60, 0.92),    # desert green + bone white
+    ("SUNSET MESA", 0.995, 0.66, 0.78, 0.95), # crimson dusk + violet sky
 ]
 
 OPTS = [
@@ -94,12 +114,15 @@ _GLSL_DEFS = """
 #define IL_CHARGE   %.3f
 #define IL_TUGF     %.3f
 #define IL_TUGA     %.4f
+#define SPK_SEP_MIN %.3f
+#define SPK_BOOM_DECAY %.3f
 """ % (len(DUOTONES), BREATHE_REST * BREATHE_MULT, BREATHE_REST,
        BREATHE_PUSH, BREATHE_RIM,
        BREATHE_BEATKICK, BREATHE_BEATLAG, BREATHE_BEAT_DECAY,
        BREATHE_PUNCH,
        INTLK_TENSION, INTLK_SNAP, INTLK_PUMP, INTLK_CHARGE,
-       INTLK_TUG_FREQ, INTLK_TUG_AMT)
+       INTLK_TUG_FREQ, INTLK_TUG_AMT,
+       SPK_SEP_MIN, SPK_BOOM_DECAY)
 
 FRAG_SRC = """
 #version 330
@@ -120,6 +143,9 @@ uniform float u_w3;
 uniform float u_ring;      // interlock separation phase
 uniform float u_breathe;   // concentric base radius (steady-audio swell)
 uniform float u_env;       // normalized 0..1 swell envelope (breathing)
+uniform float u_sunx;      // SPEAKERS v2: sun separation (aspect units)
+uniform float u_pull;      // divider vertical pull 0..1 (build-up)
+uniform float u_boom;      // explosion flash 0..1
 uniform float u_mode;      // Q 0 speakers 1 interlock 2 grid 3 concentric
 uniform float u_bgm;       // E backdrop 0..5
 uniform float u_spin;      // R
@@ -187,10 +213,14 @@ void main() {
     vec3 acc = max(texture(u_prev, v_uv), vec4(0.0)).rgb * u_decay;
 
     // ---------- mode geometry ----------
-    // SPEAKERS: stars pinned by balance; mono converges center
-    float spread = 0.16 + 0.30 * abs(u_bal);   // 0.16..0.46
-    vec2 cL = vec2(-spread * u_aspect, 0.0);
-    vec2 cR = vec2( spread * u_aspect, 0.0);
+    // SPEAKERS v2: sun positions come from the CPU physics sim
+    // (mutual attraction vs beat repulsion) via u_sunx; a small
+    // bob keeps them alive between beats. Balance adds a lean.
+    float bob = 0.018 * sin(t * 1.3) * (0.4 + rms);
+    vec2 cL = vec2(-u_sunx * u_aspect + 0.06 * u_bal * u_aspect,
+                   bob);
+    vec2 cR = vec2( u_sunx * u_aspect + 0.06 * u_bal * u_aspect,
+                   -bob);
     float baseR = 0.10 + 0.10 * rms;
 
     // (interlock geometry is handled in its own branch below)
@@ -198,17 +228,34 @@ void main() {
     // ---------- duotone half-field (SPEAKERS divider) ----------
     vec3 bg = vec3(0.0);
     if (mode < 0.5) {
-        // divider = the waveform, tilted by balance + slow spin
+        // divider = the waveform. As pressure builds (u_pull), the
+        // divider flattens and rotates toward vertical centre; the
+        // wave amplitude compresses too (straining line).
         float ang = 3.14159 * 0.5 * (0.5 + 0.5 * u_bal)
                   + 0.35 * sin(t * 0.21) + u_bal * 0.6;
-        vec2 dir = vec2(cos(ang), sin(ang));
+        // blend the divider direction toward vertical (0,1):
+        vec2 vert = vec2(0.0, 1.0);
+        vec2 dir0 = vec2(cos(ang), sin(ang));
+        // rotate dir0 toward vert proportional to pull, keeping
+        // it a unit vector
+        float ca = cos(u_pull * 1.5707963
+                       * sign(dir0.x) * -1.0);
+        float sa = sin(u_pull * 1.5707963
+                       * sign(dir0.x) * -1.0);
+        vec2 dir = vec2(dir0.x * ca - dir0.y * sa,
+                        dir0.x * sa + dir0.y * ca);
+        float ampK = 1.0 - 0.65 * u_pull + u_boom * 2.5;
         vec2 nrm = vec2(-dir.y, dir.x);
-        float s = dot(p, nrm) - wavef(dot(p, dir), rms, u_flux);
+        float s = dot(p, nrm)
+                - wavef(dot(p, dir), rms, u_flux) * ampK;
         float halfSel = step(0.0, s);
         bg = mix(u_bg1 * 0.30, u_bg2 * 0.30, halfSel);
-        // soft luminous seam along the waveform itself
-        bg += mix(u_st1, u_st2, halfSel)
-            * exp(-abs(s) * 26.0) * (0.5 + 1.4 * rms);
+        // soft luminous seam along the waveform itself; the boom
+        // flashes the seam bright white-hot momentarily
+        vec3 seamC = mix(mix(u_st1, u_st2, halfSel),
+                         vec3(1.0), u_boom * 0.8);
+        bg += seamC * exp(-abs(s) * 26.0)
+            * (0.5 + 1.4 * rms + 2.2 * u_boom);
     }
 
     // ---------- backdrop treatments (E) ----------
@@ -368,6 +415,13 @@ class BinaryStarScene(Scene):
         self._ring = 0.0
         self._breathe = 0.0    # concentric interior radius (breathing)
         self._env = 0.0        # normalized 0..1 rms envelope feeding it
+        # SPEAKERS v2 physics state
+        self._sunx = SPK_REST      # half-separation (aspect units)
+        self._sunv = 0.0           # separation velocity
+        self._pressure = 0.0       # build-up meter 0..1
+        self._boom = 0.0           # explosion flash 0..1
+        self._last_beat_e = 0.0    # rising-edge detector for beats
+        self._last_mode = -1
 
     def action_slot_label(self, slot):
         return "-"
@@ -395,6 +449,66 @@ class BinaryStarScene(Scene):
         self._wt[1] += dt * (1.3 + 9.0 * flux) * spin
         self._wt[2] += dt * (0.5 + 4.0 * bal * bal) * spin
         self._ring += dt * spin
+
+        # ---- SPEAKERS v2 physics: mutual attraction vs beat ----
+        try:
+            mode_i = int(round(app.mode_value(0))) % 4
+        except Exception:
+            mode_i = 0
+        if mode_i != self._last_mode:
+            self._last_mode = mode_i
+            if mode_i == 0:
+                # entering SPEAKERS: reset the system to rest
+                self._sunx = SPK_REST
+                self._sunv = 0.0
+                self._pressure = 0.0
+                self._boom = 0.0
+        if mode_i == 0:
+            # beat energy charges pressure; decays steadily
+            try:
+                beat_e = max(0.0, min(1.5, float(getattr(
+                    app, "last_beat", 0.0))))
+            except Exception:
+                beat_e = 0.0
+            # beat energy charges pressure (per-event impulse);
+            # pressure decays steadily, so only sustained strong
+            # beating builds toward the explosion
+            # per-beat charging: a beat pushes pressure up once
+            # (rising edge, not every frame the beat value is high);
+            # steady decay pulls it back so only sustained strong
+            # beating builds toward the explosion
+            if beat_e >= 0.25 and beat_e > self._last_beat_e:
+                self._pressure += beat_e * SPK_CHARGE_UP
+            self._last_beat_e = beat_e
+            self._pressure -= SPK_CHARGE_DOWN * dt
+            self._pressure = min(max(self._pressure, 0.0), 1.0)
+
+            # physics integrate: attraction pulls separation toward
+            # the min; beat impulses shove outward
+            force = SPK_ATTRACT * (SPK_REST - self._sunx) * 2.0
+            if beat_e > 0.25:
+                self._sunv += SPK_BEAT_PUSH * beat_e
+            self._sunv += force * dt
+            self._sunv -= self._sunv * SPK_DAMP * dt
+            self._sunx += self._sunv * dt
+            # hard floor: suns can never overlap (L/R preserved)
+            if self._sunx < SPK_SEP_MIN:
+                self._sunx = SPK_SEP_MIN
+                if self._sunv < 0.0:
+                    self._sunv *= -0.35     # soft bounce apart
+            # ceiling: keep them on screen
+            if self._sunx > 0.48:
+                self._sunx = 0.48
+                if self._sunv > 0.0:
+                    self._sunv *= -0.35
+            # explosion: full pressure detonates, reset the system
+            if self._pressure >= SPK_BOOM_AT:
+                self._boom = 1.0
+                self._sunv += SPK_BOOM_VKICK
+                self._pressure = 0.0
+            self._boom = max(0.0, self._boom
+                             - SPK_BOOM_DECAY * dt)
+
         # CONCENTRIC breathing: a slow attack/release envelope on rms
         # (normalized 0..1). Steady audio pushes the interior radius
         # outward toward BREATHE_MAX; softening lets it contract back
@@ -443,6 +557,9 @@ class BinaryStarScene(Scene):
         self._set(prog, "u_w2", self._wt[1])
         self._set(prog, "u_w3", self._wt[2])
         self._set(prog, "u_ring", self._ring)
+        self._set(prog, "u_sunx", self._sunx)
+        self._set(prog, "u_pull", self._pressure)
+        self._set(prog, "u_boom", self._boom)
         self._set(prog, "u_breathe", self._breathe)
         self._set(prog, "u_env", self._env)
         # slot values passed as scalars — this moderngl build rejects

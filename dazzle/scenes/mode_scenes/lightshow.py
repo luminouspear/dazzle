@@ -14,7 +14,7 @@ import random
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # --- Q BEAMWORKS ---
 BEAM_CLASSIC = 0.0
@@ -67,6 +67,25 @@ BEAM_SWEEP_HZ = 1.7
 BEAM_SWEEP_BASE = 0.6
 BEAM_FALLOFF = 1.6
 BEAM_HUE_OFFSET = 0.3
+RAY_HUE_SPREAD = 0.30        # rays fan through this hue range
+BEAM_SWEEP2_HZ = 0.83        # second sweep frequency (variety)
+BEAM_SWEEP2_AMP = 0.45
+BEAT_KICK = 0.55             # beat lift on the central star
+# orb variety
+ORB_SQUASH = 0.42            # elliptical orbit squash range
+ORB_HASH_SIZE = 0.30         # per-orb size/brightness variance
+# backdrop two-tone
+BG_ACCENT_MIX = 0.45         # second-tone marbling depth
+BG_ACCENT_HUE = 0.5          # complement offset
+# dust
+DUST_HUE_VAR = 0.25          # per-ember hue variety
+DUST_BEAT_LIFT = 0.8         # beat flicker on embers
+# off-centre focal point: the star roams a slow orbit around the
+# middle instead of sitting dead-centre
+FOCAL_RADIUS = 0.22          # uv units, focal orbit radius
+FOCAL_HZ = 0.013             # rad/s — a full lap takes ~8 minutes
+FOCAL_WOBBLE = 0.35          # secondary wobble of the focal orbit
+FOCAL_HUEVAR_HZ = 0.007      # two focal axes drift at unrelated rates
 
 # --- scene glow / master ---
 GLOW_MULT = 1.3
@@ -135,6 +154,20 @@ _GLSL_DEFS = """
 #define BEAM_SWEEP_BASE %.3f
 #define BEAM_FALLOFF    %.3f
 #define BEAM_HUE_OFFSET %.3f
+#define RAY_HUE_SPREAD  %.3f
+#define SWEEP2_HZ       %.3f
+#define SWEEP2_AMP      %.3f
+#define BEAT_KICK       %.3f
+#define ORB_SQUASH      %.3f
+#define ORB_HASH_VAR    %.3f
+#define BG_ACCENT_MIX   %.3f
+#define BG_ACCENT_HUE   %.3f
+#define DUST_HUE_VAR    %.3f
+#define DUST_BEAT_LIFT  %.3f
+#define FOCAL_RADIUS    %.3f
+#define FOCAL_HZ        %.3f
+#define FOCAL_WOBBLE    %.3f
+#define FOCAL_HUEVAR_HZ %.3f
 #define GLOW_MULT       %.3f
 #define MASTER_LO       %.3f
 #define MASTER_GAIN     %.3f
@@ -148,7 +181,14 @@ _GLSL_DEFS = """
        DUST_CELL, DUST_RATE, DUST_POW, DUST_HUE_SCALE, DUST_SAT,
        DUST_RMS_FLOOR, DUST_RMS_GAIN, BEAM_COUNT_BASE,
        BEAM_COUNT_PARAM, BEAM_SWEEP_HZ, BEAM_SWEEP_BASE,
-       BEAM_FALLOFF, BEAM_HUE_OFFSET, GLOW_MULT, MASTER_LO,
+       BEAM_FALLOFF, BEAM_HUE_OFFSET,
+       RAY_HUE_SPREAD, BEAM_SWEEP2_HZ,
+       BEAM_SWEEP2_AMP, BEAT_KICK, ORB_SQUASH,
+       ORB_HASH_SIZE, BG_ACCENT_MIX,
+       BG_ACCENT_HUE, DUST_HUE_VAR,
+       DUST_BEAT_LIFT, FOCAL_RADIUS,
+       FOCAL_HZ, FOCAL_WOBBLE,
+       FOCAL_HUEVAR_HZ, GLOW_MULT, MASTER_LO,
        MASTER_GAIN, SHOULDER_GAIN, GRADIENT_ANGULAR)
 
 FRAG_SRC = """
@@ -170,47 +210,84 @@ void main() {
     vec2 uv = v_uv - 0.5;
     uv.x *= u_res.x / u_res.y;
 
+    // OFF-CENTRE FOCAL POINT: the star roams a slow, wobbly orbit
+    // around the middle — two axes at unrelated rates so the path
+    // never repeats. Everything centers on this focal point.
+    float fa = t * FOCAL_HZ;
+    float fb = t * FOCAL_HZ * (1.0 + FOCAL_HUEVAR_HZ * 100.0);
+    vec2 focal = vec2(
+        cos(fa) * FOCAL_RADIUS
+      + FOCAL_WOBBLE * 0.4 * sin(t * 0.041) * FOCAL_RADIUS,
+        sin(fb) * FOCAL_RADIUS
+      + FOCAL_WOBBLE * 0.4 * sin(t * 0.053 + 2.1) * FOCAL_RADIUS);
+
     float speed = u_s[0];
     float glow = u_s[3] * GLOW_MULT * u_drive;
 
-    // ---- nebula backdrop, style rides E ----
-    vec2 p = uv * (2.0 - 0.5 * u_bg);
+    // ---- nebula backdrop, style rides E (pivots on focal point) ----
+    vec2 p = (uv - focal * 0.5) * (2.0 - 0.5 * u_bg);
     p *= rot(t * 0.05);
     float boil = (0.15 + 0.25 * u_bg) * speed;
     float w1 = fbm(vec3(p * 1.5, t * boil));
     float w2 = fbm(vec3(p * 3.0 + w1 * 2.0, t * boil * 0.9));
     float v = fbm(vec3(p * 2.0 + w2 * 2.5, t * boil * 1.3));
     v = pow(v, BG_CONTRAST);
+    // TWO-TONE MARBLING: w2 (a second, slower warp octave) splits
+    // the cloud into accent regions tinted at the complementary hue —
+    // the backdrop reads as swirling gas, not a single-colour wash
+    float marble = smoothstep(0.35, 0.65, w2);
+    float bgHue = fract(u_hueRoll + u_s[1] + v * 0.4
+                        + BG_ACCENT_MIX * marble * BG_ACCENT_HUE);
+    float bgSat = 0.95 - 0.25 * marble;
     float rmsDrive = (0.3 + 0.9 * u_rms * u_bg);
-    vec3 col = hsv(fract(u_hueRoll + u_s[1] + v * 0.4), 0.95,
-                   v * BG_GAIN * glow * rmsDrive);
+    vec3 col = hsv(bgHue, bgSat,
+                   v * BG_GAIN * glow * rmsDrive
+                   * (1.0 + 0.18 * marble));
 
-    float r = length(uv);
-    float a = atan(uv.y, uv.x);
+    // polar coords relative to the ROAMING focal point — the star
+    // and its rays always read as centred on themselves
+    vec2 rel = uv - focal;
+    float r = length(rel);
+    float a = atan(rel.y, rel.x);
 
     // ---- orbiting orbs, brightness rides T ----
     for (int o = 0; o < ORB_COUNT_MAX; o++) {
         float fo = float(o);
         float band = u_ch[int(mod(fo + 1.0, 5.0))]
                    * u_amt[int(mod(fo + 1.0, 5.0))];
-        float ang = t * (0.2 + 0.13 * fo) + fo * 1.26;
-        vec2 op = vec2(cos(ang), sin(ang))
+        // per-orb hashed variety: each orb gets its own speed,
+        // phase, elliptical shape and size/brightness — the carousel
+        // becomes five distinct wanderers instead of one mechanism
+        float hspd = hash11(fo * 31.7 + u_seed);
+        float hang = t * (0.2 + 0.13 * fo) * (0.6 + 0.9 * hspd)
+                   + fo * 1.26 + hash11(fo * 7.3 + u_seed) * 6.28;
+        float sqx = 1.0 - ORB_SQUASH * hash11(fo * 13.1 + u_seed);
+        float sqy = 1.0 - ORB_SQUASH * hash11(fo * 17.9 + u_seed);
+        vec2 op = focal
+                + vec2(cos(hang) * sqx, sin(hang) * sqy)
                 * (ORB_RAD_BASE + ORB_RAD_STEP * fo)
                 * (0.85 + 0.5 * u_orbs);
+        float hvar = 1.0 - ORB_HASH_VAR
+                   * hash11(fo * 23.3 + u_seed);
         float orb = exp(-length(uv - op)
                         * (ORB_TIGHT - ORB_TIGHT_REL * u_orbs));
         float hueO = fract(u_hueRoll + u_s[1] + ORB_HUE_STEP * fo
                            + ORB_HUE_WOBBLE * sin(t * 0.1 + fo)
                            + u_scheme * a * GRADIENT_ANG);
         col += hsv(hueO, 0.85,
-                   orb * (ORB_FLOOR + ORB_GAIN * u_orbs * (0.4 + band))
+                   orb * hvar
+                   * (ORB_FLOOR + ORB_GAIN * u_orbs * (0.4 + band))
                    * glow);
     }
 
     // ---- central star / rays, geometry rides Q ----
     float beams = BEAM_CNT_BASE + u_s[2] * BEAM_CNT_PARAM;
+    // dual-frequency sweep: two unrelated rhythms never lock into a
+    // repeating cycle, so the star's aim always feels fresh
     float sweep = t * BEAM_SWEEP_BASE
-                + u_rms * sin(t * BEAM_SWEEP_HZ) + w1 * 3.0;
+                + u_rms * sin(t * BEAM_SWEEP_HZ)
+                + SWEEP2_AMP * sin(t * SWEEP2_HZ * 6.2831)
+                + w1 * 3.0;
     float ray = 0.0;
     if (u_beams < 0.5) {
         // CLASSIC FAN: original symmetric blades
@@ -226,7 +303,8 @@ void main() {
                         BEAM_POWER_SHRP);
     } else if (u_beams < 3.5) {
         // CROWN: rays lift off the horizon band like a corona
-        float crown = smoothstep(0.0, 0.35, -uv.y + 0.15);
+        float crown = smoothstep(0.0, 0.35,
+                                 -(rel.y + focal.y) + 0.15);
         ray = crown * pow(abs(sin(a * (beams + 2.0) + sweep * 0.5)),
                           BEAM_POWER_SHRP * 0.6);
     } else {
@@ -234,10 +312,17 @@ void main() {
         ray = pow(abs(sin(a * (beams * 3.0) + sweep)), BEAM_POWER_SHRP);
         ray *= 0.5 + 1.5 * u_beat;
     }
-    col += hsv(fract(u_hueRoll + u_s[1] + BEAM_HUE_OFFSET
-                     + u_scheme * a * GRADIENT_ANG), 0.9,
+    // RAY HUE FAN: each blade carries its own hue sliding around the
+    // spectrum — intensity peaks per blade pick their colour
+    float bladePhase = fract((a * beams + sweep) / 6.2831853);
+    float rayHue = fract(u_hueRoll + u_s[1] + BEAM_HUE_OFFSET
+                         + RAY_HUE_SPREAD * bladePhase * 6.2831853
+                           / 6.2831853 * 3.14159
+                         + u_scheme * a * GRADIENT_ANG);
+    float beatKick = 1.0 + BEAT_KICK * u_beat;
+    col += hsv(rayHue, 0.9,
                ray * exp(-r * BEAM_FALLOFF) * (0.28 + 1.0 * u_drive)
-               * glow);
+               * glow * beatKick);
 
     // dust: rising bokeh embers (small, subtle, OFF-able)
     vec2 asp = vec2(u_res.x / u_res.y, 1.0);
@@ -263,11 +348,14 @@ void main() {
         embers += live * exp(-d * d * mix(45.0, 80.0, fl))
                 * breathe * mix(0.5, 0.3, fl);
     }
-    col += hsv(fract(u_hueRoll + u_s[1]
-                     + hash21(floor(uv * DUST_HUE_SCALE)) * 0.15
-                     + embers * 0.1),
-               DUST_SAT,
-               embers * step(0.01, u_dust) * 0.30
+    // embers carry their own hue slice + flick brighter on beats
+    float emberHue = fract(u_hueRoll + u_s[1]
+                     + DUST_HUE_VAR
+                       * hash21(floor(uv * DUST_HUE_SCALE))
+                     + embers * 0.1);
+    float emberLift = 1.0 + DUST_BEAT_LIFT * u_beat;
+    col += hsv(emberHue, DUST_SAT,
+               embers * step(0.01, u_dust) * 0.30 * emberLift
                * (0.25 + 0.75 * u_dust)
                * (DUST_RMS_FLOOR + DUST_RMS_GAIN * u_rms));
 
@@ -299,7 +387,7 @@ class LightshowScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
+            return "%s" % ("GRADIENT"
                                     if self.scheme == SCHEME_GRADIENT
                                     else "SOLID")
         return "-"

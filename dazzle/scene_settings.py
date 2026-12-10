@@ -41,6 +41,9 @@ def save_scene_settings(data):
     try:
         with open(SCENE_SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)
+        print("[save-diag] scene_settings written: %s (presets: %d)"
+              % (SCENE_SETTINGS_PATH,
+                 len(data.get("scene_presets", {}))))
     except OSError as e:
         print("Could not save scene settings: %s" % e)
 

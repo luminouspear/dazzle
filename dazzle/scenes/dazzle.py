@@ -7,11 +7,18 @@
 #                 NETS (2 large bouncing polygon nets — the classic)
 #                 TRIADS (6 small drifting triangles, flutter-spinning)
 #                 ORBS (8 glowing rings, pulsing with their bands)
-#                 CASCADE (5 nested quadrilaterals orbiting in sync)
+#                 BATONS (12 radial batons on a drifting hub — each
+#                 baton is mapped to a frequency band and its length
+#                 springs 66%..125% of a NET edge with that band,
+#                 juicy attack, elastic release; hub radius constant)
 #                 SWARMLINE (14 short glowing dashes ricocheting)
 #   W RECOLOR   — action: hue reshuffle + solid <-> gradient scheme
-#   E GRID      — grid style: FAN / RINGS / LATTICE / SPIRAL
-#                 (bright, beat-flash driven, rms-fueled)
+#   E GRID      — grid style: FAN / RINGS / LATTICE / SPIRAL / HEX /
+#                 WAVES (bright, beat-flash driven, rms-fueled).
+#                 HEX: receding honeycomb, ring = band, cells flare
+#                 on beats. WAVES: oscilloscope sea of 7 horizontal
+#                 lines, each riding its own band, amplitude from
+#                 bass/rms.
 #   R GHOSTS    — ghosting effect: STREAK / SMEAR / PULL / SHIMMER
 #   T TRAILS    — decay depth: GHOST / PENCIL / INK / ETERNAL
 #   Y EASE      — motion: LINEAR / GLIDE / SPRING / PENDULUM
@@ -32,7 +39,7 @@ MAXE = 64                   # per-frame segment capacity
 SYS_NETS = 0
 SYS_TRIADS = 1
 SYS_ORBS = 2
-SYS_CASCADE = 3
+SYS_BATONS = 3
 SYS_SWARMLINE = 4
 
 # system descriptor: (count, sides, edges/shape est, size, speed mult)
@@ -40,7 +47,7 @@ SYSTEMS = {
     SYS_NETS:     (2, 4, 0, 1.00, 1.00),   # closed polygons, big
     SYS_TRIADS:   (6, 3, 0, 0.16, 1.60),   # small triangles, frantic
     SYS_ORBS:     (5, 1, 0, 0.10, 0.70),  # 12-gon rings, lazy drift
-    SYS_CASCADE:  (5, 4, 0, 1.00, 0.55),   # nested squares, stately
+    SYS_BATONS:   (12, 0, 0, 1.00, 0.55),  # 12 radial batons, band-spoked
     SYS_SWARMLINE:(14, 2, 0, 0.22, 2.20),  # 2-point dashes, fast
 }
 
@@ -57,9 +64,19 @@ SHAPE_PAD = 0.08            # size in uv units per system-size unit
 ORBS_PULSE_GAIN = 0.5       # band -> ring radius swell
 ORBS_PULSE_BASE = 1.0
 
-# --- CASCADE specifics ---
-CASCADE_PHASE_STEP = 0.37   # nested-shape rotation offset
-CASCADE_SIZE_FAN = 1.0      # size divisor fan
+# --- BATONS specifics (Q mode 4: replaces CASCADE) ---
+BATON_COUNT = 12            # radial batons; bands wrap around 5 groups
+BATON_RADIUS = 0.20         # hub radius in uv units (stays constant)
+BATON_LEN_MIN = 0.66        # baton length at zero band level,
+                            # as a multiple of the NET edge length
+BATON_LEN_MAX = 1.25        # ...at full band level
+BATON_ATK = 14.0            # spring envelope attack (1/s): juicy snap
+BATON_REL = 3.2             # spring envelope release (1/s): juicy fall
+BATON_OVERSHOOT = 1.35      # spring overshoot clamp on the envelope
+BATON_ROT_HZ = 0.05         # slow rotation of the whole baton fan
+BATON_REF_LEN = 0.28        # baton-length reference: the average NET
+                            # edge measured in uv units, so the
+                            # MIN/MAX factors are relative to NETS
 
 # --- TRIADS specifics ---
 TRIAD_SPIN = 1.9            # rad/s self-spin
@@ -73,6 +90,8 @@ GRID_FAN = 0.0
 GRID_RINGS = 1.0
 GRID_LATTICE = 2.0
 GRID_SPIRAL = 3.0
+GRID_HEX = 4.0
+GRID_WAVES = 5.0
 GRID_SCROLL = 0.35
 GRID_ROWS = 12
 GRID_HORIZON = 0.0
@@ -86,6 +105,16 @@ GRID_TINT_HUE = 0.62
 GRID_HUE_BEAT = 0.10
 GRID_ROW_PERSP = 0.55
 GRID_BASS_FLOW = 0.9
+# --- HEX specifics ---
+HEX_SIZE = 0.045            # hex cell radius (uv y units)
+HEX_LIT_GAIN = 0.55         # beat/bass -> lit-cell brightness add
+HEX_LIT_BASE = 0.30         # resting wire brightness
+# --- WAVES specifics ---
+WAVES_COUNT = 7.0           # number of horizontal wave lines
+WAVES_AMP = 0.05            # resting wave amplitude (uv)
+WAVES_MUSIC_AMP = 0.16      # added amplitude at full band level
+WAVES_HZ = 0.35             # resting drift rate of the wave phase
+WAVES_LINE_TIGHT = 260.0    # line thinness (higher = thinner)
 
 # --- R GHOST modes ---
 GHOST_STREAK = 0.0
@@ -126,14 +155,14 @@ CAP_VALUE = 1.0
 
 OPTS = [
     {"name": "SYSTEM",
-     "labels": ["NETS", "TRIADS", "ORBS", "CASCADE", "SWARMLINE"],
-     "values": [SYS_NETS, SYS_TRIADS, SYS_ORBS, SYS_CASCADE,
+     "labels": ["NETS", "TRIADS", "ORBS", "BATONS", "SWARMLINE"],
+     "values": [SYS_NETS, SYS_TRIADS, SYS_ORBS, SYS_BATONS,
                 SYS_SWARMLINE]},                        # slot 0 (Q)
     {"name": "RECOLOR", "labels": ["-"], "values": [0.0]},  # W action
     {"name": "GRID",
-     "labels": ["FAN", "RINGS", "LATTICE", "SPIRAL"],
-     "values": [GRID_FAN, GRID_RINGS, GRID_LATTICE, GRID_SPIRAL]},
-                                                            # slot 2 (E)
+     "labels": ["FAN", "RINGS", "LATTICE", "SPIRAL", "HEX", "WAVES"],
+     "values": [GRID_FAN, GRID_RINGS, GRID_LATTICE, GRID_SPIRAL,
+                GRID_HEX, GRID_WAVES]},                # slot 2 (E)
     {"name": "GHOSTS",
      "labels": ["STREAK", "SMEAR", "PULL", "SHIMMER"],
      "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 3 (R)
@@ -163,6 +192,14 @@ _GLSL_DEFS = """
 #define GRID_HUE_BEAT   %.3f
 #define GRID_ROW_PERSP  %.3f
 #define GRID_BASS_FLOW  %.3f
+#define HEX_SIZE        %.3f
+#define HEX_LIT_GAIN    %.3f
+#define HEX_LIT_BASE    %.3f
+#define WAVES_COUNT     %.3f
+#define WAVES_AMP       %.3f
+#define WAVES_MUSIC_AMP %.3f
+#define WAVES_HZ        %.3f
+#define WAVES_TIGHT     %.3f
 #define HUE_SAT         %.3f
 #define GRADIENT_AGE    %.3f
 #define BEAT_PAINT_LIFT %.3f
@@ -172,7 +209,9 @@ _GLSL_DEFS = """
 """ % (MAXE, FRESH_PAINT, GRID_SCROLL, GRID_ROWS, GRID_HORIZON,
        GRID_BASE, GRID_RESP, GRID_BASS_GAIN, GRID_BEAT_GAIN, GRID_BEAT_FLASH,
        GRID_RMS_GAIN, GRID_TINT_HUE, GRID_HUE_BEAT, GRID_ROW_PERSP,
-       GRID_BASS_FLOW, HUE_SAT, GRADIENT_AGE, BEAT_PAINT_LIFT,
+       GRID_BASS_FLOW, HEX_SIZE, HEX_LIT_GAIN, HEX_LIT_BASE,
+       WAVES_COUNT, WAVES_AMP, WAVES_MUSIC_AMP, WAVES_HZ,
+       WAVES_LINE_TIGHT, HUE_SAT, GRADIENT_AGE, BEAT_PAINT_LIFT,
        BAND_PAINT_GAIN, SHOULDER_GAIN, CAP_VALUE)
 
 FRAG_SRC = """
@@ -247,9 +286,71 @@ void main() {
     float spMask = smoothstep(0.90, 1.0, 1.0 - spiral)
                  * smoothstep(0.88, 1.0, 1.0 - frows) * below;
 
+    // ---- HEX: concentric honeycomb rings; cells light on beat ----
+    // axial-ish hex lattice around the vanishing point, scaled by
+    // distance so it reads as a receding honeycomb floor
+    vec2 hp = vec2(gx * aspect / max(persp, 0.05),
+                   1.0 / max(persp, 0.05)) * HEX_SIZE;
+    hp += vec2(u_time * 0.05, u_time * GRID_SCROLL
+               * (1.0 + GRID_BASS_FLOW * gridLv));
+    // hex distance: two offset rectangular grids interleaved
+    vec2 hhalf = vec2(1.5, 0.866) * 1.0;
+    vec2 ha = fract(hp) - 0.5;
+    vec2 hb = fract(hp + 0.5 * hhalf) - 0.5;
+    // approximate hex cell metric: distance to nearest cell center
+    // in a stretched hex norm
+    float dxa = abs(ha.x) * 1.5 + abs(ha.y) * 0.866;
+    float dxb = abs(hb.x) * 1.5 + abs(hb.y) * 0.866;
+    vec2 hbest = (dxa < dxb) ? ha : hb;
+    float dcell = min(dxa, dxb);
+    // hexagon edge distance (0 at edge, 1 at center), classic trick
+    float hexEdge = 1.0 - smoothstep(0.30, 0.52, dcell);
+    // band selection via ternary chain (GLSL cannot index uniform
+    // arrays dynamically — scenes.md §3)
+    float ringSel = min(floor(length(hp) * 0.5), 4.0);
+    float ringBand = (ringSel < 0.5) ? u_ch[0] * u_amt[0]
+                   : (ringSel < 1.5) ? u_ch[1] * u_amt[1]
+                   : (ringSel < 2.5) ? u_ch[2] * u_amt[2]
+                   : (ringSel < 3.5) ? u_ch[3] * u_amt[3]
+                                     : u_ch[4] * u_amt[4];
+    float cellPop = HEX_LIT_BASE + HEX_LIT_GAIN * ringBand
+                  + GRID_BEAT_FLASH * u_beat * ringBand;
+    // sparkle: on strong beats a few cells flare via hash
+    float spark = step(0.93, hash21(floor(hbest * 57.0)
+                  + floor(u_time * 8.0)))
+                * GRID_BEAT_FLASH * u_beat * 1.5;
+    float hexMask = hexEdge * (cellPop + spark) * below;
+
+    // ---- WAVES: oscilloscope sea of horizontal lines ----
+    float waveAmp = WAVES_AMP + WAVES_MUSIC_AMP
+                  * (gridLv * GRID_BASS_GAIN + u_rms * 0.5) * 3.0;
+    float wmask = 0.0;
+    for (int wi = 0; wi < 7; wi++) {
+        float fw = float(wi);
+        float wy = (fw + 0.5) / WAVES_COUNT;       // line's rest y
+        float phase = u_time * WAVES_HZ * 6.2831853
+                    + fw * 1.7;
+        // each line rides its own frequency band
+        float wb = u_ch[wi] * u_amt[wi];
+        float amp = waveAmp * (0.55 + wb);
+        float waveY = wy + amp * sin(v_uv.x * (5.0 + fw)
+                      * 6.2831853 * 0.35 + phase);
+        // secondary chop for texture
+        waveY += amp * 0.4 * sin(v_uv.x * (11.0 - fw * 0.7)
+                   * 6.2831853 - phase * 1.6);
+        float dline = abs(v_uv.y - waveY);
+        // lowest lines = bass = hottest: brightness by band
+        float lineGlow = WAVES_TIGHT;
+        wmask += exp(-dline * dline * lineGlow)
+               * (0.30 + BAND_PAINT_GAIN * 2.0 * wb);
+    }
+    float wavesMask = wmask * below;
+
     float gmask = (u_gstyle < 0.5) ? fanMask
                 : (u_gstyle < 1.5) ? ringMask
-                : (u_gstyle < 2.5) ? latMask : spMask;
+                : (u_gstyle < 2.5) ? latMask
+                : (u_gstyle < 3.5) ? spMask
+                : (u_gstyle < 4.5) ? hexMask : wavesMask;
 
     float depthFade = smoothstep(0.0, 0.05, dy)
                     * smoothstep(1.2, 0.35, dy);
@@ -517,22 +618,62 @@ class DazzleScene(Scene):
                                    now * 0.2 + ag.spinPhase,
                                    segs, ebris, ehues, bri, hue_base)
 
-        elif sys_id == SYS_CASCADE:
-            # five nested squares, shared orbit center, phased spin
-            cx = self.agents[0][0].x
-            cy = self.agents[0][0].y
+        elif sys_id == SYS_BATONS:
+            # twelve radial batons on a shared drifting hub; each
+            # baton is mapped to a frequency band (wrapping around
+            # the 5 groups) and its LENGTH springs between
+            # BATON_LEN_MIN and BATON_LEN_MAX of the NET edge length
+            # with that band's level. Hub radius stays constant;
+            # length change is the show.
+            cxag = self.agents[0][0]
             spd0 = speed * (1.0 + BAND_SPEED_GAIN * sens * bass)
-            self._step_agent(self.agents[0][0], spd0, dt, ssize * 0.3)
-            band0 = bass
-            for k in range(count):
-                size = ssize * 0.55 * (1.0 - k * 0.16)
-                rot = now * (0.25 + 0.11 * k) + k * CASCADE_PHASE_STEP
-                bri = paint * (0.8 - k * 0.09)
-                hue_base = (self.net_phase[k % len(self.net_phase)]
-                            + self.hues[k % len(self.hues)]
-                            + k * 0.07 + sys_hue) % 1.0
-                self._emit_polygon(cx, cy, size, 4, rot,
-                                   segs, ebris, ehues, bri, hue_base)
+            self._step_agent(cxag, spd0, dt, 0.05)
+            cx, cy = cxag.x, cxag.y
+
+            # per-baton spring envelopes (persistent state)
+            envs = getattr(self, "baton_env", None)
+            if envs is None or len(envs) != BATON_COUNT:
+                envs = self.baton_env = [0.0] * BATON_COUNT
+            vels = getattr(self, "baton_vel", None)
+            if vels is None or len(vels) != BATON_COUNT:
+                vels = self.baton_vel = [0.0] * BATON_COUNT
+
+            edge_len = BATON_REF_LEN            # NET edge reference
+            rot0 = now * BATON_ROT_HZ * 2.0 * math.pi
+            for b in range(BATON_COUNT):
+                bi = b % 5
+                band = groups[bi] * amts[bi]
+                # spring envelope: fast snap up, elastic settle down
+                target = band
+                k = min(1.0, (BATON_ATK if band > envs[b]
+                              else BATON_REL) * dt)
+                # critically-damped-ish spring toward the band with
+                # overshoot: velocity carried across frames
+                force = (target - envs[b]) * (BATON_ATK
+                          if band > envs[b] else BATON_REL)
+                vels[b] = (vels[b] + force * dt) * 0.92
+                envs[b] += vels[b] * dt
+                envs[b] = min(max(envs[b], 0.0), BATON_OVERSHOOT)
+
+                length = edge_len * (BATON_LEN_MIN
+                          + (BATON_LEN_MAX - BATON_LEN_MIN)
+                          * min(envs[b], 1.2))
+                ang = rot0 + 2.0 * math.pi * b / BATON_COUNT
+                # inner point sits ON the constant hub radius ring,
+                # outer point extends outward by the spring length
+                ix = cx + BATON_RADIUS * math.cos(ang)
+                iy = cy + BATON_RADIUS * math.sin(ang)
+                ox = cx + (BATON_RADIUS + length) * math.cos(ang)
+                oy = cy + (BATON_RADIUS + length) * math.sin(ang)
+                if len(segs) >= MAXE:
+                    break
+                bri = paint * (0.55 + BAND_PAINT_GAIN * sens * band)
+                hue_b = (self.net_phase[b % len(self.net_phase)]
+                         + self.hues[b % len(self.hues)]
+                         + b * 0.075 + sys_hue) % 1.0
+                segs.append((ix, iy, ox, oy))
+                ebris.append(bri)
+                ehues.append(hue_b)
 
         else:  # SYS_SWARMLINE
             for s in range(count):

@@ -23,6 +23,21 @@ import numpy as np
 from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 DECAYS = [0.9960, 0.9985, 0.99955, 0.99985, 1.0]
+
+# ---- anti-static discipline (user-directed) ----
+# ~40% of the field is black AT ANY MOMENT, but WHICH cells are
+# black SWEEPS through the scene in a slow coherent wave — like
+# the lighting source keeps changing position. Gives the eye
+# negative space and a moving sense of illumination.
+BLACK_POP = 0.40         # fraction dark at any instant
+BLACK_SWEEP_SCALE = 2.3  # sweep band frequency across the frame
+BLACK_SWEEP_HZ = 0.045   # sweep drift rate (very slow, cinematic)
+BLACK_JITTER = 3.0       # per-cell phase jitter (ragged band edge)
+# power-law brightness: lit cells span near-black to full blaze
+# (exponent >1 concentrates most cells dim, few at full fire —
+# strong dynamic range between colors)
+VAL_POWER = 2.6
+DIM_FLOOR = 0.04         # brightest-dimming floor for the dimmest lit
 TRAIL_NAMES = ["SHORT", "MID", "LONG", "VERYLONG", "FOREVER"]
 
 # W color families: (name, kind, hue_a, hue_b, sat, val)
@@ -64,7 +79,14 @@ ACTIONS = {}
 
 _GLSL_DEFS = """
 #define N_COLORS %d
-""" % len(COLORS)
+#define BLACK_POP    %.3f
+#define BLACK_SWEEP_SCALE %.2f
+#define BLACK_SWEEP_HZ  %.4f
+#define BLACK_JITTER  %.2f
+#define VAL_POWER    %.2f
+#define DIM_FLOOR    %.3f
+""" % (len(COLORS), BLACK_POP, BLACK_SWEEP_SCALE, BLACK_SWEEP_HZ,
+       BLACK_JITTER, VAL_POWER, DIM_FLOOR)
 
 FRAG_SRC = """
 #version 330
@@ -99,10 +121,10 @@ float shapeMask(vec2 f, float shape, float rot) {
     float c = cos(rot), s = sin(rot);
     vec2 q = abs(vec2(c * f.x - s * f.y, s * f.x + c * f.y));
     if (shape < 2.5)  return 1.0;                       // PIXEL/CHUNK/BLOB
-    if (shape < 3.5) {                                  // SEQUIN: rotated
-        return max(q.x, q.y) < 0.42 ? 1.0 : 0.0;
-    }
-    if (shape < 4.5) {                                  // ROUND
+    if (shape < 3.5) {                                  // SEQUIN: big round
+        return 1.0 - smoothstep(0.40, 0.48, length(f)); // disc — BIGGER
+    }                                                   // than BLOB/ROUND
+    if (shape < 4.5) {                                  // ROUND: small dot
         return 1.0 - smoothstep(0.30, 0.42, length(f));
     }
     // CROSS
@@ -114,8 +136,18 @@ void main() {
     // cell size in uv: 2 px tall equivalent
     vec2 res = vec2(u_res.x, u_res.y);
     float cellPx = 2.0;
-    float big = 1.0 + 2.0 * step(0.5, u_shape) * step(u_shape, 2.5);
-    if (u_shape > 2.5) big = 2.0;              // sequin/round/cross 4px
+    // sizes: PIXEL 2px; CHUNK/BLOB 6px (full-cell squares); SEQUIN
+    // is the BIGGEST flake — 4x cell (8px) with a circular disc
+    // (~7px diameter), decisively larger than BLOB. ROUND/CROSS
+    // stay at 4px.
+    float big;
+    if (u_shape > 2.5 && u_shape < 3.5) {
+        big = 4.0;                       // SEQUIN: 8px cell, round
+    } else if (u_shape > 2.5) {
+        big = 2.0;                       // ROUND/CROSS: 4px
+    } else {
+        big = 1.0 + 2.0 * step(0.5, u_shape) * step(u_shape, 2.5);
+    }
     cellPx *= big;
     vec2 cells = floor(res / cellPx);
     vec2 cid = floor(p * cells);
@@ -133,6 +165,17 @@ void main() {
     // master density gate: a cell is only a candidate when its
     // stable random passes the Q setting — applies to every pattern
     float cand = step(cr.w, dens);
+
+    // ANTI-STATIC, SWEEPING: ~BLACK_POP of the field is dark at
+    // any instant, but the dark REGION drifts through the scene —
+    // a coherent wave front with ragged per-cell edges, like the
+    // key light keeps relocating. Reads as lighting, not static.
+    float swAng = t * 0.11 + 1.3;              // slow direction drift
+    vec2  swDir = vec2(cos(swAng), sin(swAng));
+    float swPh  = dot(p, swDir) * BLACK_SWEEP_SCALE
+                + cr.x * BLACK_JITTER - t * BLACK_SWEEP_HZ * 6.2831;
+    float dead = step(fract(swPh), BLACK_POP);
+    cand *= dead;
 
     // ---------------- pattern: on/off gate ----------------
     float on = 0.0;
@@ -225,11 +268,16 @@ void main() {
     float sat = (kind < 2.5) ? u_ca.z : 0.0;
     float val;
     if (kind < 0.5) {
-        val = 0.65 + 0.35 * cr.w;                // solid: brightness var
+        // solid: power-law brightness var — most cells sit dim,
+        // a few blaze. Strong dynamic range, no mid-grey soup.
+        val = DIM_FLOOR + (1.0 - DIM_FLOOR)
+              * pow(cr.w, VAL_POWER);
     } else if (kind < 2.5) {
-        val = 0.8 + 0.2 * cr.w;                  // pair / random
+        val = DIM_FLOOR + (1.0 - DIM_FLOOR)
+              * pow(cr.w, VAL_POWER);
     } else {
-        val = 1.0;                               // white
+        val = DIM_FLOOR + (1.0 - DIM_FLOOR)
+              * pow(cr.w, VAL_POWER * 0.8);       // white: slightly softer
     }
     val *= on * (0.4 + 0.6 * lvl) * resp;
 

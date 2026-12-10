@@ -4,10 +4,10 @@
 # Design (agreed with the user):
 #   * soft, glowy comets: big music-responsive heads, tapered trails
 #   * faint ambient nebula background behind the glow
-#   * seven Q movement modes: DRIFT, METEORS, ORBIT (mini-wells),
-#     FOUNTAIN, VORTEX, BOUNCE, LISSAJOUS
+#   * six Q movement modes: DRIFT, ORBIT (mini-wells),
+#     VORTEX, BOUNCE, FAN
 #   * W color schemes incl. RANDOM rollers; E tail length;
-#     R = music drives movement speed; T glow; Y count (16..96)
+#     R = music drives movement speed; T glow; Y count (32..256)
 #   * PERFORMANCE MODEL (the old scene's fatal flaw was a fragment
 #     shader evaluating every tail segment per pixel): comets are
 #     now drawn as instanced soft sprites into a low-resolution
@@ -45,7 +45,7 @@ from pyglet.window import key as K
 from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS, VERT_SRC
 
 # ---------------- population ----------------
-COUNTS = [16, 32, 64, 96]                 # Y presets
+COUNTS = [32, 64, 128, 256]               # Y presets
 N_MAX = COUNTS[-1]
 PUFFS = 12                                # sprite puffs per comet trail
 HIST_MAX = 128                            # history samples per comet
@@ -63,7 +63,7 @@ HERO_SIZE = 2.4           # hero size multiplier
 HERO_SLOW = 0.65          # hero speed multiplier (majestic, not faster)
 HEAD_ALPHA = 1.0
 TAIL_ALPHA = 0.30         # tail-end alpha (tapers up to the head)
-GLOW_DIV = 3              # glow buffer = framebuffer / GLOW_DIV (lean)
+GLOW_DIV = 4              # glow buffer = framebuffer / GLOW_DIV (lean)
 GLOW_TEX_SLOT = 3         # stay clear of app-reserved units
 
 TAILS = [0.30, 0.55, 0.9, 1.4]            # E: tail length multipliers
@@ -92,18 +92,11 @@ OW_VMAX = 1.9                             # hard speed ceiling
 OW_RMIN = 0.06                            # min orbit radius around well
 OW_WHEEL = 0.05                           # well carrier angular speed
 
-# FOUNTAIN
-FOUNT_G = 0.9                             # downward gravity
-FOUNT_UP = 1.15                           # launch speed
-FOUNT_SPREAD = 0.35                       # lateral launch spread
+# FOUNTAIN & METEORS removed — mode list is DRIFT/ORBIT/VORTEX/BOUNCE/FAN
 
 # VORTEX
 VORT_W = 1.4                              # base angular speed (rad/s)
 VORT_RMAXF = 0.92
-
-# LISSAJOUS
-LISS_FREQS_A = [1.0, 1.0, 2.0, 2.0, 3.0]
-LISS_FREQS_B = [2.0, 3.0, 3.0, 1.0, 2.0]
 
 # color
 HUE_DRIFT = 0.010                         # shared hue drift (cycles/s)
@@ -120,8 +113,12 @@ PALETTES = {
     "CANDY":  (0.83, 0.47, 0.33, 0.52, 0.38, 0.66),
 }
 
-MODE_NAMES = ["DRIFT", "METEORS", "ORBIT",
-              "FOUNTAIN", "VORTEX", "BOUNCE", "LISSAJOUS"]
+MODE_NAMES = ["DRIFT", "ORBIT",
+              "VORTEX", "BOUNCE", "FAN"]
+
+FAN_W = 0.55                              # FAN sweep angular speed (rad/s)
+FAN_RAD_MIN = 0.45                        # min beam radius (screen radii)
+FAN_RAD_MAX = 1.05                        # max beam radius
 
 OPTS = [
     {"name": "MODE", "labels": MODE_NAMES,
@@ -190,31 +187,20 @@ in vec3  v_color;
 in float v_alpha;
 out vec4 frag;
 void main() {
-    float i;
-    // ONE-SHAPE COMET BODY: teardrop whose spine bends toward
-    // the tail. u = along (-1 tail .. +1 head), v = across —
-    // BOTH scaled by the quad's world extent, so features keep
-    // physical size regardless of streak length.
-    float u = v_uv2.x * v_lw;        // world units, +head
+    // BEAM PROFILE (laser-lines redesign): one constant-width line
+    // per quad — hot core with a tight halo, no hot head, no blob.
+    // u = along (-1 tail .. +1 head), v = across (both in quad units)
+    float u = v_uv2.x;
     float v = v_uv2.y;
-    float along = clamp(u * 0.5 / v_lw + 0.5, 0.0, 1.0);
-    // spine was geometrically displaced by v_bend widths at this
-    // along-position (vertex stage) — align the cross-mask with it
     float v_spine = v - v_bend;
-    // head: an ELONGATED nose seated exactly AT the +u end (the
-    // head end of the quad), stretched backward into the ribbon
-    // so nose and tail form one continuous teardrop
-    float hd = length(vec2((u - v_lw) * 0.6, v * 1.3));
-    float head = exp(-hd * hd * 2.0);
-    // tail: smooth taper from the head backward; narrows as it
-    // goes and dies out before the very tip
-    float across = 1.0 - abs(v_spine);
-    float tail = (0.55 + 0.45 * along)
-               * smoothstep(0.0, 0.75, across)
-               * smoothstep(0.0, 0.15, along);
-    // duck the ribbon under the head ellipse so the summed
-    // profile is ONE smooth teardrop (no additive hotspot)
-    i = v_alpha * (head * 2.0 + tail * 1.5 * (1.0 - 0.55 * head));
+    // fade the last few percent of the tail tip so lines dissolve
+    // instead of being chopped off
+    float tip = smoothstep(-1.0, -0.86, u);
+    // constant-width cross-section: bright Gaussian core + soft halo
+    float core  = exp(-v_spine * v_spine * 22.0);
+    float halo  = exp(-v_spine * v_spine * 3.5) * 0.18;
+    float along = 0.9 + 0.1 * u;             // faint sheen toward head
+    float i = v_alpha * (core + halo) * along * tip;
     frag = vec4(v_color * i, 1.0);               // premult, additive
 }
 """
@@ -301,8 +287,6 @@ class LaserShowScene(Scene):
         self.hero = np.zeros(N_MAX, dtype=bool)
         self.phase = np.zeros(N_MAX, dtype="f8")
         self.well = np.zeros(N_MAX, dtype=np.int64)   # ORBIT assignment
-        self.liss_a = np.zeros(N_MAX, dtype="f8")
-        self.liss_b = np.zeros(N_MAX, dtype="f8")
         self.theta = np.zeros(N_MAX, dtype="f8")      # VORTEX angle
         self.radi = np.zeros(N_MAX, dtype="f8")       # VORTEX radius
         # history ring (shared by all modes for trail sampling)
@@ -318,6 +302,10 @@ class LaserShowScene(Scene):
         self.rand_pick = 2.0      # last RANDOM roll (BAND MAP)
         self._now = 0.0
         self._dbg_t = -1.0
+        self.fan = False          # FAN mode: tails point radially inward
+        self.sm_beat = 0.0        # smoothed audio (attack fast, decay slow)
+        self.sm_rms = 0.0
+        self._bind_t = -1.0       # last bind_uniforms time (for dt)
         # GL objects (lazy)
         self._spr_prog = None
         self._spr_vao = None
@@ -385,8 +373,6 @@ class LaserShowScene(Scene):
         self.phase[lo:hi] = np.random.uniform(0.0, 6.2831853, n)
         idx = np.arange(lo, hi)
         self.well[idx] = idx % OW_N
-        self.liss_a[idx] = np.random.choice(LISS_FREQS_A, n)
-        self.liss_b[idx] = np.random.choice(LISS_FREQS_B, n)
         self.theta[idx] = np.random.uniform(0.0, 6.2831853, n)
         self.radi[idx] = np.random.uniform(0.15, 0.85, n)
         now = self._now
@@ -395,14 +381,20 @@ class LaserShowScene(Scene):
         self.hist[lo:hi, :, 1] = self.pos[lo:hi, 1:2]
         self._reset_mask[lo:hi] = False
 
-    def _seed_fountain(self, n, hw, hh):
-        """FOUNTAIN starts with a live plume already arcing."""
-        self.pos[:n, 0] = np.random.uniform(-0.1, 0.1, n)
-        self.pos[:n, 1] = -hh * 0.85
-        ang = np.random.uniform(-FOUNT_SPREAD, FOUNT_SPREAD, n)
-        sp = FOUNT_UP * np.random.uniform(0.8, 1.25, n)
-        self.vel[:n, 0] = np.sin(ang) * sp
-        self.vel[:n, 1] = np.cos(ang) * sp
+    def _seed_fan(self, n, hw, hh, now):
+        """FAN: rays spread on rings sweeping around the centre."""
+        rings = np.linspace(FAN_RAD_MIN, FAN_RAD_MAX,
+                            max(n // 8, 1))
+        k = np.arange(n)
+        self.radi[:n] = rings[k % len(rings)]
+        self.phase[:n] = (k % 32) / 32.0      # banded ray angles
+        th = now * FAN_W + self.phase[:n] * 6.2831853
+        rad = self.radi[:n]
+        self.pos[:n, 0] = np.cos(th) * rad * hw
+        self.pos[:n, 1] = np.sin(th) * rad * hh
+        tangential = 1.0
+        self.vel[:n, 0] = -np.sin(th) * FAN_W * rad * tangential
+        self.vel[:n, 1] = np.cos(th) * FAN_W * rad * tangential
 
     def _seed_orbit(self, n, wells, hh):
         """Place each comet on a small circle around its own well."""
@@ -453,35 +445,48 @@ class LaserShowScene(Scene):
 
         if mode != self.mode:
             self.mode = mode
-            if mode == 3:                       # FOUNTAIN
-                self._seed_fountain(n, hw, hh)
-                self._stamp_hist(n, now, self._reset_mask[:n] | True)
-            elif mode == 2:                     # ORBIT
+            # CONTINUITY POLICY: never teleport the flock on a mode
+            # shift. Convert each agent's current position/velocity
+            # into the new mode's parameterisation instead, so the
+            # same lines stay on screen across shifts.
+            if mode == 2:                       # VORTEX
+                cur = np.arctan2(self.pos[:n, 1] / (hh * 1.6),
+                                 self.pos[:n, 0] / np.maximum(hw, 1e-4))
+                cur = np.mod(cur, 6.2831853)
+                rad = np.hypot(self.pos[:n, 0] / np.maximum(hw, 1e-4),
+                               self.pos[:n, 1] / (hh * 1.6))
+                self.theta[:n] = cur
+                self.radi[:n] = np.clip(rad, 0.05, VORT_RMAXF)
+            elif mode == 4:                     # FAN
+                cur = np.arctan2(self.pos[:n, 1],
+                                 self.pos[:n, 0] / np.maximum(hw, 1e-4))
+                cur = np.mod(cur, 6.2831853)
+                self.phase[:n] = (cur - now * FAN_W) / 6.2831853
+                rad = np.hypot(self.pos[:n, 0] / np.maximum(hw, 1e-4),
+                               self.pos[:n, 1] / np.maximum(hh, 1e-4))
+                self.radi[:n] = np.clip(rad, FAN_RAD_MIN, FAN_RAD_MAX)
+            elif mode == 1:                     # ORBIT
+                # keep positions; assign wells by proximity so lines
+                # near a well keep orbiting it
                 wells = self._wells(now, hw, hh)
-                self._seed_orbit(n, wells, hh)
-                self._stamp_hist(n, now, self._reset_mask[:n] | True)
-            elif mode == 0:                     # METEORS
-                # seeded mid-fall so the rain is instantly alive
-                self.pos[:n, 0] = np.random.uniform(-hw, hw, n)
-                self.pos[:n, 1] = np.random.uniform(-hh, hh, n)
-                sp = BASE_SPEED * np.random.uniform(1.6, 2.6, n) \
-                    + 0.55
-                ang = np.random.uniform(-0.28, 0.28, n)
-                self.vel[:n, 0] = np.sin(ang) * sp
-                self.vel[:n, 1] = -np.cos(ang) * sp
-                self._stamp_hist(n, now, self._reset_mask[:n] | True)
-            if mode == 3:                       # FOUNTAIN
-                self._seed_fountain(n, hw, hh)
-                self._stamp_hist(n, now, self._reset_mask[:n] | True)
-            elif mode == 2:                     # ORBIT
-                wells = self._wells(now, hw, hh)
-                self._seed_orbit(n, wells, hh)
-                self._stamp_hist(n, now, self._reset_mask[:n] | True)
+                d2 = ((self.pos[:n, 0][:, None]
+                       - wells[:, 0][None, :]) ** 2
+                      + (self.pos[:n, 1][:, None]
+                         - wells[:, 1][None, :]) ** 2)
+                self.well[:n] = np.argmin(d2, axis=1)
         if n == 0:
             return
 
-        # music drives movement speed (R)
-        audio_sp = 1.0 + resp * float(getattr(app, "last_rms", 0.0)) * 1.6
+        # music drives movement speed (R) — smoothed so lines don't
+        # twitch frame-to-frame: attacks fast, decays slowly.
+        # Time-based exponential (works identically at any fps):
+        # decay time constant ~0.55s, attack ~0.045s.
+        target_rms = float(getattr(app, "last_rms", 0.0))
+        k_dec = 1.0 - math.exp(-dt / 1.8)
+        k_att = 1.0 - math.exp(-dt / 0.25)
+        self.sm_rms += (target_rms - self.sm_rms) * (k_att
+                        if target_rms > self.sm_rms else k_dec)
+        audio_sp = 1.0 + resp * self.sm_rms * 0.5
         self.spd_mul = audio_sp
         sdt = dt * audio_sp
         edge = EDGE
@@ -491,7 +496,7 @@ class LaserShowScene(Scene):
         vx = self.vel[:n, 0]
         vy = self.vel[:n, 1]
 
-        if mode == 1:                           # DRIFT
+        if mode == 0:                           # DRIFT
             px += vx * sdt
             py += vy * sdt
             over_x = px > hw + edge
@@ -505,24 +510,7 @@ class LaserShowScene(Scene):
             self._reset_mask[:n] |= (over_x | under_x
                                      | over_y | under_y)
 
-        elif mode == 0:                         # METEORS
-            # Missile-command energy: fast steep falls, streaking
-            vy -= 0.42 * sdt                    # steeper gravity
-            px += vx * sdt
-            py += vy * sdt
-            out = py < -(hh + edge)
-            k = int(out.sum())
-            if k:
-                px[out] = np.random.uniform(-hw, hw, k)
-                py[out] = hh + edge
-                sp = BASE_SPEED * np.random.uniform(1.6, 2.6, k) \
-                    + 0.55                      # urgent entry speed
-                ang = np.random.uniform(-0.28, 0.28, k)
-                vx[out] = np.sin(ang) * sp
-                vy[out] = -np.cos(ang) * sp
-                self._reset_mask[:n] |= out
-
-        elif mode == 2:                         # ORBIT (mini-wells)
+        elif mode == 1:                         # ORBIT (mini-wells)
             wells = self._wells(now, hw, hh)
             wxy = wells[self.well[:n]]
             dx = wxy[:, 0] - px
@@ -555,24 +543,7 @@ class LaserShowScene(Scene):
                 vy[far] = np.cos(a_) * v_
                 self._reset_mask[:n] |= far
 
-        elif mode == 3:                         # FOUNTAIN
-            vy -= FOUNT_G * sdt
-            px += vx * sdt
-            py += vy * sdt
-            out = (py < -(hh + edge)) | (np.abs(px) > hw + edge) \
-                | (py > hh + edge * 6.0)
-            k = int(out.sum())
-            if k:
-                ang = np.random.uniform(-FOUNT_SPREAD,
-                                        FOUNT_SPREAD, k)
-                sp = FOUNT_UP * np.random.uniform(0.8, 1.25, k)
-                px[out] = np.random.uniform(-0.1, 0.1, k)
-                py[out] = -hh * 0.85
-                vx[out] = np.sin(ang) * sp
-                vy[out] = np.cos(ang) * sp
-                self._reset_mask[:n] |= out
-
-        elif mode == 4:                         # VORTEX
+        elif mode == 2:                         # VORTEX
             self.theta[:n] += (VORT_W /
                                (0.18 + self.radi[:n])) * sdt
             wob = np.sin(now * 0.4 + self.phase[:n]) * 0.04
@@ -585,7 +556,7 @@ class LaserShowScene(Scene):
             vx[:] = -np.sin(self.theta[:n]) * r_t
             vy[:] = np.cos(self.theta[:n]) * r_t
 
-        elif mode == 5:                         # BOUNCE
+        elif mode == 3:                         # BOUNCE
             px += vx * sdt
             py += vy * sdt
             limx = hw - BOUNCE_M
@@ -600,17 +571,26 @@ class LaserShowScene(Scene):
             vy[hity] *= -1.0
             self._reset_mask[:n] |= (hitx | hity)
 
-        else:                                   # LISSAJOUS
-            th = now * 0.55 + self.phase[:n]
-            px[:] = np.sin(th * self.liss_a[:n]) * hw * 0.85
-            py[:] = np.sin(th * self.liss_b[:n]) * hh * 1.55
+        else:                                   # FAN
+            th = now * FAN_W + self.phase[:n] * 6.2831853
+            rad = self.radi[:n]
+            px[:] = np.cos(th) * rad * hw
+            py[:] = np.sin(th) * rad * hh
+            vx[:] = -np.sin(th) * FAN_W * rad
+            vy[:] = np.cos(th) * FAN_W * rad
+            self.fan = True
+        if mode != 4:
+            self.fan = False
 
         # commit state
         self.pos[:n, 0] = px
         self.pos[:n, 1] = py
         self.vel[:n, 0] = vx
         self.vel[:n, 1] = vy
-        self._stamp_hist(n, now, self._reset_mask[:n])
+        # NOTE: no more _stamp_hist on wraps/bounces/escapees —
+        # wiping the history ring made tails vanish and regrow
+        # abruptly ("twitchy"). Old positions age out of the ring
+        # naturally, so tails shorten smoothly and regrow.
 
         # push new positions into the history ring
         h = self._hhead
@@ -620,17 +600,37 @@ class LaserShowScene(Scene):
         self._hhead = (h + 1) % HIST_MAX
 
     def _wells(self, now, hw, hh):
-        """Five slowly-circling mini-wells inside the frame."""
+        """Five wandering mini-wells. Each well circles the screen
+        centre on its own tilted orbit (carrier), then adds a slower
+        secondary lissajous wander so wells roam rather than just
+        spin in place."""
         i = np.arange(OW_N)
         base = i * (6.2831853 / OW_N)
         ang = base + now * OW_WHEEL
         wx = np.cos(ang) * hw * 0.55
         wy = np.sin(ang * 1.3 + base) * hh * 0.55
+        # slow secondary wander (different rates per well) — the
+        # wells visibly migrate around the frame over time
+        wobble_speed = 0.11 + 0.05 * i
+        wx += np.sin(now * wobble_speed + base * 2.0) * hw * 0.30
+        wy += np.cos(now * (wobble_speed * 0.83) + base) * hh * 0.30
         return np.stack([wx, wy], axis=1)
 
     # ---------------- colors ----------------
     def _colors(self, n, scheme_idx, now, band_vals):
-        """Per-comet RGB array (n,3) for the active W scheme."""
+        """Per-comet RGB array (n,3) for the active W scheme.
+        PERF: SOLID/GRADIENT hues drift very slowly (HUE_DRIFT), so
+        the HSV->RGB conversion is cached and refreshed at most every
+        0.25s or when the scheme changes — 4 conversions/sec instead
+        of 60+. PALETTE/BAND schemes skip the cache only because
+        their inputs are the same as the cached key anyway."""
+        if scheme_idx == 6:
+            scheme_idx = int(self.rand_pick)
+        # cache key: scheme + quantised shared hue + count
+        key = (scheme_idx, n, round((self.hue + now * HUE_DRIFT) * 8.0)
+               if scheme_idx <= 2 else 0)
+        if getattr(self, "_col_cache_key", None) == key:
+            return self._col_cache
         hue = np.empty(n, dtype="f8")
         if scheme_idx == 6:
             scheme_idx = int(self.rand_pick)
@@ -655,6 +655,8 @@ class LaserShowScene(Scene):
         if scheme_idx >= PALETTE_FIRST and scheme_idx != 6:
             sat[:] = 0.9
         rgb = _hsv2rgb(hue, sat, np.ones(n))
+        self._col_cache_key = key
+        self._col_cache = rgb
         return rgb
 
     def action_color(self, app=None):
@@ -708,51 +710,70 @@ class LaserShowScene(Scene):
         # ---- build instance data (2 streak segments + head per
         # comet; the mid joint comes from the history ring so curved
         # paths draw as smooth arcs, Missile-Command + comet) ----
-        beat = pow(float(data.get("beat", 0.0)), 1.3)
+        dt_bind = (now - self._bind_t) if self._bind_t >= 0 else 0.016
+        dt_bind = min(max(dt_bind, 0.001), 0.1)
+        self._bind_t = now
+        raw_beat = pow(float(data.get("beat", 0.0)), 1.3)
+        # smooth the beat signal: pop in fast, fade out slowly —
+        # kills the harsh on/off flicker of line brightness.
+        # Time-based: attack instant, decay tau ~0.75s at any fps.
+        if raw_beat > self.sm_beat:
+            self.sm_beat = raw_beat
+        self.sm_beat *= math.exp(-dt_bind / 2.2)
+        beat = self.sm_beat
         rms = float(data.get("rms", 0.0))
-        band = np.array([float(v) for v in app.channel_levels[:5]])
+        band = np.asarray(app.channel_levels[:5], dtype="f8")
         rgb = self._colors(n, scheme_idx, now, band)
         hw = max(self.hw, 1e-4)
         inv_ar = float(h) / float(w)
 
-        # effective speed per comet -> sampled arc duration
-        eff = np.hypot(self.vel[:n, 0], self.vel[:n, 1]) * self.spd_mul
         hero_sz = np.where(self.hero[:n], HERO_SIZE, 1.0)
-        dur = np.clip(0.28 * streak * self.szvar[:n] * hero_sz
-                      / np.maximum(eff, 1e-3),
-                      TAIL_DUR_MIN * streak, TAIL_DUR_MAX * streak)
 
-        # sample TWO points back along the history ring: half-arc and
-        # full-arc. Joint = midpoint pair; gives a 3-point polyline.
-        spacing = np.full(n, 1.0 / 60.0)
-        hh_ = (self._hhead - 1) % HIST_MAX
-        hp_ = (self._hhead - 2) % HIST_MAX
-        d = self.hist_t[:n, hh_] - self.hist_t[:n, hp_]
-        spacing = np.where(d > 1e-4, d, spacing)
+        if not self.fan:
+            # effective speed per comet -> sampled arc duration
+            eff = np.hypot(self.vel[:n, 0], self.vel[:n, 1]) * self.spd_mul
+            dur = np.clip(0.28 * streak * self.szvar[:n] * hero_sz
+                          / np.maximum(eff, 1e-3),
+                          TAIL_DUR_MIN * streak, TAIL_DUR_MAX * streak)
 
-        def _sample(frac):
-            age = (dur * frac) / spacing
-            i0 = np.clip(np.floor(age).astype(np.int64), 0, HIST_MAX - 1)
-            i1 = np.clip(i0 + 1, 0, HIST_MAX - 1)
-            f = age - i0
-            r0 = (hh_ - i0) % HIST_MAX
-            r1 = (hh_ - i1) % HIST_MAX
-            x0 = np.take_along_axis(self.hist[:n, :, 0],
-                                    r0[:, None], 1)[:, 0]
-            y0 = np.take_along_axis(self.hist[:n, :, 1],
-                                    r0[:, None], 1)[:, 0]
-            x1 = np.take_along_axis(self.hist[:n, :, 0],
-                                    r1[:, None], 1)[:, 0]
-            y1 = np.take_along_axis(self.hist[:n, :, 1],
-                                    r1[:, None], 1)[:, 0]
-            return x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
+            # sample TWO points back along the history ring: half-arc
+            # and full-arc. Joint = midpoint pair; 3-point polyline.
+            spacing = np.full(n, 1.0 / 60.0)
+            hh_ = (self._hhead - 1) % HIST_MAX
+            hp_ = (self._hhead - 2) % HIST_MAX
+            d = self.hist_t[:n, hh_] - self.hist_t[:n, hp_]
+            spacing = np.where(d > 1e-4, d, spacing)
 
-        mxw, myw = _sample(0.68)     # joint: 68% toward the tail —
-                                     # segment A (head side) carries
-                                     # most of the trail so the eye
-                                     # reads ONE streak, B is the
-                                     # faint tail continuation
-        twx, twy = _sample(1.0)      # tail end
+            def _sample(frac):
+                age = (dur * frac) / spacing
+                i0 = np.clip(np.floor(age).astype(np.int64),
+                             0, HIST_MAX - 1)
+                i1 = np.clip(i0 + 1, 0, HIST_MAX - 1)
+                f = age - i0
+                r0 = (hh_ - i0) % HIST_MAX
+                r1 = (hh_ - i1) % HIST_MAX
+                x0 = np.take_along_axis(self.hist[:n, :, 0],
+                                        r0[:, None], 1)[:, 0]
+                y0 = np.take_along_axis(self.hist[:n, :, 1],
+                                        r0[:, None], 1)[:, 0]
+                x1 = np.take_along_axis(self.hist[:n, :, 0],
+                                        r1[:, None], 1)[:, 0]
+                y1 = np.take_along_axis(self.hist[:n, :, 1],
+                                        r1[:, None], 1)[:, 0]
+                return x0 + (x1 - x0) * f, y0 + (y1 - y0) * f
+
+            mxw, myw = _sample(0.68)     # joint: 68% toward the tail
+            twx, twy = _sample(1.0)      # tail end
+        else:
+            # FAN: the trail is the straight ray toward the centre
+            # (radial), not the tangential arc the history ring
+            # would give. Tail = head pulled 72% toward origin.
+            # (PERF: skip the whole history-sampling block.)
+            pull = 0.72 * self.szvar[:n] * streak
+            twx = self.pos[:n, 0] * (1.0 - pull)
+            twy = self.pos[:n, 1] * (1.0 - pull)
+            mxw = twx * 0.5
+            myw = twy * 0.5
 
         # ndc transforms (x spans +-hw scene units, y +-0.5)
         hx = self.pos[:n, 0] / hw
@@ -761,16 +782,9 @@ class LaserShowScene(Scene):
         my = myw * 2.0
         sx_ = twx / hw
         sy_ = twy * 2.0
-        hx = np.asarray(hx).reshape(-1)
-        hy = np.asarray(hy).reshape(-1)
-        mx = np.asarray(mx).reshape(-1)
-        my = np.asarray(my).reshape(-1)
-        sx_ = np.asarray(sx_).reshape(-1)
-        sy_ = np.asarray(sy_).reshape(-1)
 
         ar = w / float(h)
         halfw = np.maximum(TAIL_R * self.szvar[:n] * hero_sz, 0.005)
-        streak_a = np.clip(0.6 + 0.3 * rms, 0.0, 1.0)
 
         # one comet-body instance per comet: a single teardrop quad
         # oriented along head->tail, with spine curvature from the
@@ -802,28 +816,29 @@ class LaserShowScene(Scene):
         # half-width, so bend = 2*dev/seg converts correctly.)
         bend = np.clip(2.0 * dev / np.maximum(seg, 1e-4), -2.5, 2.5)
 
-        head_a = HEAD_ALPHA * (0.55 + 0.45 * beat + 0.3 * rms)
-        hf = 0.6 * beat
-        hr = np.minimum(rgb[:n, 0] * (1.0 + hf) + 0.3 * beat, 1.0)
-        hg = np.minimum(rgb[:n, 1] * (1.0 + hf) + 0.3 * beat, 1.0)
-        hb = np.minimum(rgb[:n, 2] * (1.0 + hf) + 0.3 * beat, 1.0)
+        head_a = HEAD_ALPHA * (0.55 + 0.10 * beat + 0.08 * rms)
+        # beat brightness: reduced peak boost and a floor so the
+        # beam's core brightness never collapses between beats
+        floor = 0.92
+        hf = 0.6 * beat * 0.12
+        rgbm = rgb[:n]
+        hr = np.minimum(rgbm[:, 0] * (floor + hf) + 0.05 * beat, 1.0)
+        hg = np.minimum(rgbm[:, 1] * (floor + hf) + 0.05 * beat, 1.0)
+        hb = np.minimum(rgbm[:, 2] * (floor + hf) + 0.05 * beat, 1.0)
 
         inst = self._inst[:n]
-        inst[...] = 0.0
         inst[:, 0] = (hx + sx_) * 0.5            # quad centre: the
         inst[:, 1] = (hy + sy_) * 0.5            # head↔tail MIDPOINT,
                                                  # so the quad spans
                                                  # exactly head→tail
         inst[:, 2] = np.maximum(seg, 1e-3)       # half-length
-        inst[:, 3] = np.maximum(TAIL_R * self.szvar[:n] * hero_sz,
-                                0.005)
+        inst[:, 3] = halfw
         inst[:, 4] = angle
         inst[:, 5] = bend
         inst[:, 6] = hr
         inst[:, 7] = hg
         inst[:, 8] = hb
         inst[:, 9] = head_a
-        # kind = 0 (comet body) stays zero
 
         # ---- render into the glow buffer ----
         ctx = prog.ctx
@@ -833,7 +848,7 @@ class LaserShowScene(Scene):
         fbo.clear(0.0, 0.0, 0.0, 1.0)
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.ONE, moderngl.ONE
-        self._inst_buf.write(inst.tobytes())
+        self._inst_buf.write(self._inst[:n])
         self._spr_prog["u_inv_ar"].value = inv_ar
         self._spr_vao.render(moderngl.TRIANGLE_STRIP,
                              instances=n)
@@ -845,3 +860,4 @@ class LaserShowScene(Scene):
         self._set(prog, "u_glow", glow)
         self._set(prog, "u_hueShift", self.hue)
         self._set(prog, "u_bgAmt", 1.0)
+

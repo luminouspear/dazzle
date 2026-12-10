@@ -13,15 +13,13 @@
 #   R RESP      — brightness/audio-reactivity level (shape is never
 #                 touched): STILL / TICKING / GROOVING / PUMPING /
 #                 OVERDRIVE
-#   T RING      — expanding beat-ring intensity (beat-driven):
-#                 OFF / FAINT / PULSE / RIPPLE
 #   Y DUST      — nebula dust density/brightness:
 #                 BARREN / DUSTY / SPARKLY / STORM
 import random
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ------------------------------------------------------------------
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
@@ -47,19 +45,21 @@ FLOW_WARP_DRIFT = 0.35           # fbm drift speed (original)
 
 # --- E BODY: thickness controls ---
 BODY_PRESETS = [0.0, 1.0, 2.0, 3.0]   # SILK/FULL/PLUSH/HEAVY
-BODY_TIGHT = 11.0                # base falloff (original)
+BODY_TIGHT = 10.5                # base falloff: plush, wide silk
 BODY_TIGHT_PER = 3.0             # falloff relief per body preset
-BODY_TIGHT_FLOOR = 2.5           # falloff never drops below this —
+BODY_TIGHT_FLOOR = 3.4           # falloff never drops below this —
                                  # HEAVY stays a ribbon, not a flood
 BODY_BAND_TIGHT = 1.5            # falloff relief per band level (orig)
 BODY_HUE_STEP = 0.12             # hue step per ribbon (original)
 BODY_HUE_WOBBLE = 0.10           # hue wobble amplitude (original)
 BODY_HUE_WOBBLE_HZ = 0.13        # hue wobble rate (original)
-BODY_SAT = 0.85                  # curtain saturation (original)
-BODY_V_GAIN = 2.2                # band brightness gain (raised for
-                                 # punchier ribbons; §6 caps hold)
-BODY_V_FLOOR = 0.75              # band brightness floor (raised so
-                                 # quiet bands still show curtain body)
+BODY_SAT = 0.95                  # curtain saturation (original)
+BODY_V_GAIN = 5.2                # band brightness gain: loud bands
+                                 # blaze, well clear of the floor
+BODY_V_FLOOR = 0.26              # band brightness floor = the
+                                 # MINIMUM visibility: a silent
+                                 # ribbon still reads this dim but
+                                 # unmistakable teal sheen
 
 # --- R RESP: brightness/audio-reactivity (intensity only; the
 # curtain geometry is deliberately NOT touched by this dial) ---
@@ -68,8 +68,8 @@ RESP_PRESETS = [0.0, 0.3, 0.6, 0.9, 1.2]
                                  # OVERDRIVE
 RESP_BAND_KICK = 3.0             # extra band->brightness gain at
                                  # resp 1: the main juice lever
-RESP_BEAT_KICK = 1.0             # full-curtain flash on each beat
-RESP_FLASH_KICK = 1.5            # extra band->brightness while the
+RESP_BEAT_KICK = 2.1             # full-curtain flash on each beat
+RESP_FLASH_KICK = 2.9            # extra band->brightness while the
                                  # beat envelope is hot (attack feel)
 BAND_CURVE = 0.65                # band energy exponent: <1 = ribbons
                                  # light up early (responsive feel),
@@ -78,36 +78,31 @@ BAND_CURVE = 0.65                # band energy exponent: <1 = ribbons
 # --- sheen (baked-in highlight shimmer; no longer a user dial) ---
 SHEEN_WAVE_FREQ = 12.0           # sheen spatial frequency (original)
 SHEEN_WAVE_HZ = 1.5              # sheen wave rate (original)
-SHEEN_FLOOR = 0.55               # sheen floor (original)
-SHEEN_CEIL = 0.45                # sheen swing (original)
+SHEEN_FLOOR = 0.42               # sheen floor (dimmed: was lifting
+                                 # every pixel of the curtain)
+SHEEN_CEIL = 0.58                # sheen swing (peaks retained)
 SHEEN_EXP = 1.8                  # highlight exponent (original)
-
-# --- T RING: beat-ring gain ---
-RING_PRESETS = [0.0, 0.45, 0.9, 1.6]   # OFF/FAINT/PULSE/RIPPLE
-RING_BASE = 0.15                 # ring brightness floor (original)
-RING_GAIN = 0.55                 # ring gain per preset unit (original)
-RING_HZ = 0.5                    # ring expansion rate (original)
-RING_RADIUS = 1.2                # ring max radius (original)
-RING_SHARP = 14.0                # ring falloff sharpness (original)
-RING_HUE_OFFSET = 0.5            # ring hue offset (original)
-RING_SAT = 0.7                   # ring saturation (original)
 
 # --- Y DUST: nebula-dust gain ---
 DUST_PRESETS = [0.0, 1.0, 2.2, 3.5]   # BARREN/DUSTY/SPARKLY/STORM
-DUST_GAIN_MAX = 1.3              # dust brightness multiplier ceiling
+DUST_GAIN_MAX = 0.40             # dust brightness multiplier ceiling
                                  # at STORM (pre-soft-saturation)
 DUST_LAYERS = 3                  # independent mote fields; each layer
                                  # runs its own cell grid + full
                                  # randomization so nothing repeats
-DUST_SCALE_MIN = 18.0            # layer grid scales span this range
-DUST_SCALE_STEP = 14.0           # per-layer scale increment
-DUST_SIZE_MIN = 0.25             # per-mote size range (squared curve:
-DUST_SIZE_RANGE = 0.85           # many tiny, a few fat blobs)
+DUST_SCALE_MIN = 46.0            # layer grid scales span this range:
+                                 # many cells = dense pinpoint field
+DUST_SCALE_STEP = 30.0           # per-layer scale increment
+DUST_SIZE_MIN = 0.045            # per-mote size range: the largest
+DUST_SIZE_RANGE = 0.075          # mote is still a pinpoint
 DUST_SPEED_MIN = 0.35            # per-mote wind speed range...
 DUST_SPEED_RANGE = 1.9           # ...so streams lap each other
 DUST_TWINK_HZ = 1.2              # twinkle rate ceiling
-DUST_BRIGHT_LO = 0.55            # per-mote brightness range floor
-DUST_BRIGHT_RANGE = 0.45
+DUST_BRIGHT_LO = 0.20            # per-mote brightness: most are faint
+DUST_BRIGHT_RANGE = 0.80         # a lucky few shine bright (power law)
+DUST_BRIGHT_POW = 3.0            # squared-curve exponent for brightness
+DUST_STAGGER = 0.92              # full-cell random seat (kills the
+                                 # regular-grid look entirely)
 DUST_RISE = 0.10                 # slow buoyant rise added to wind
 DUST_STREAK = 1.6                # horizontal stretch of motes along
                                  # the wind (loose comet-tail feel)
@@ -117,18 +112,56 @@ DUST_HUE_SCALE = 7.0             # coarse hue patches (coarser reads as
                                  # nebula gas, not noise)
 DUST_HUE_WANDER = 0.20           # per-mote hue offset range
 DUST_SAT = 0.55                  # dust saturation (original)
-DUST_RMS_FLOOR = 0.3             # rms response floor (original)
+DUST_RMS_FLOOR = 0.08            # rms response floor (original)
 DUST_RMS_GAIN = 1.0              # rms response gain (original)
 
 # --- ambience / global (originals) ---
-CORE_GLOW_HUE = 0.15             # center glow hue offset (original)
-CORE_GLOW_SAT = 0.6              # center glow saturation (original)
-CORE_GLOW_RAD = 4.5              # center glow falloff (original)
-CORE_GLOW_BASE = 0.10            # center glow floor (original)
-CORE_GLOW_GAIN = 0.75            # center glow gain (original)
 MASTER_LO = 0.65                 # master dim floor (original)
 MASTER_GAIN = 0.55               # master rms gain (original)
 HUE_DRIFT = 0.01                 # slow global hue drift (original)
+
+# --- Q PATH modes: how the ribbon lane centres move ---
+# geometry families; all preserve the silk roll, differing only in
+# how each curtain's y-centre evolves over time
+PATH_LANES = 0.0     # today's fixed five-lane composition
+PATH_WEAVE = 1.0     # ribbons braid: slow vertical lane swaps
+PATH_SURGE = 2.0     # band energy heaves each ribbon vertically
+PATH_ORBIT = 3.0     # ribbons arc gently around frame centre
+PATH_NAMES = ["LANES", "WEAVE", "SURGE", "ORBIT"]
+# weave: lane-swap cycle length (s) and braid depth (y units)
+WEAVE_CYCLE = 18.0
+WEAVE_DEPTH = 0.16
+# surge: vertical gain per band energy + smoothing (anti-jerk)
+SURGE_GAIN = 0.34
+SURGE_ATTAU = 0.30   # s, ride-up on hits
+SURGE_RELTAU = 1.1   # s, settle-back
+# orbit: arc radius + spread (y units around centre)
+ORBIT_BOW = 0.18
+ORBIT_SPIN = 0.05    # rad/s slow rotation of the whole arc
+
+# --- crossing-energy: intersections pool light additively ---
+XPOOL_GAIN = 0.95    # extra brightness where ribbons cross
+XPOOL_SHARP = 34.0   # how tight the crossing highlight is
+
+# --- band-map: hue-by-position patterns across the five ribbons ---
+BANDMAP_NAMES = ["ROLE", "ASCEND", "DESCEND", "CYCLE", "NEBULA"]
+# ROLE = today's per-band hue step; ASCEND/DESCEND sweep hue across
+# the ribbon index; CYCLE rotates continuously; NEBULA = coarse
+# random patch per ribbon (deep-space variety)
+BANDMAP_STEP = 0.12  # hue step per ribbon (role/ascend/descend)
+CYCLE_RATE = 0.045   # hue rotation speed in CYCLE (cycles/s)
+BANDMAP_PRESETS = [0.0, 1.0, 2.0, 3.0, 4.0]
+
+# --- dust bursts: beat-triggered brightness pulses ---
+DUST_BURST_GAIN = 1.6   # extra dust brightness on beat edge
+DUST_BURST_REL = 2.4    # s, burst decay after a hit
+
+# --- guaranteed minimum visibility (user-calibrated) ---
+# A ribbon at ZERO band energy must still read at roughly the
+# brightness of the calibration screenshot (lum ~65/255 across
+# the field). Enforced with a max() AFTER the intensity chain so
+# floor * plateau * sheen * master can't crush it.
+V_MIN_VIS = 0.40                  # minimum curtain value pre-master
 
 # --- anti-blowout (scenes.md §6) ---
 CURTAIN_CEILING = 3.2            # per-curtain value cap before the
@@ -136,7 +169,7 @@ CURTAIN_CEILING = 3.2            # per-curtain value cap before the
                                  # band flares keep climbing; the
                                  # shoulder still stops white
 DUST_CEILING = 1.8               # dust value cap (same soft-sat)
-SHOULDER_GAIN = 0.38             # global soft-shoulder strength;
+SHOULDER_GAIN = 0.45             # global soft-shoulder strength;
                                  # higher = stronger roll-off near white
 
 # --- W recolor ---
@@ -145,9 +178,9 @@ SCHEME_GRADIENT = 1.0
 GRADIENT_SWEEP = 0.30            # gradient hue sweep across x
 
 OPTS = [
-    {"name": "FLOW",
-     "labels": ["DRIFT", "CRUISE", "SWIFT", "RUSH"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 0 (Q)
+    {"name": "PATH",
+     "labels": PATH_NAMES,
+     "values": [float(i) for i in range(len(PATH_NAMES))]}, # slot 0 (Q)
     {"name": "RECOLOR", "labels": ["-"], "values": [0.0]},  # W action
     {"name": "BODY",
      "labels": ["SILK", "FULL", "PLUSH", "HEAVY"],
@@ -156,9 +189,9 @@ OPTS = [
      "labels": ["STILL", "TICKING", "GROOVING", "PUMPING",
                 "OVERDRIVE"],
      "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                  # slot 3 (R)
-    {"name": "RING",
-     "labels": ["OFF", "FAINT", "PULSE", "RIPPLE"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 4 (T)
+    {"name": "BAND MAP",
+     "labels": BANDMAP_NAMES,
+     "values": BANDMAP_PRESETS},                            # slot 4 (T)
     {"name": "DUST",
      "labels": ["BARREN", "DUSTY", "SPARKLY", "STORM"],
      "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 5 (Y)
@@ -204,14 +237,6 @@ _GLSL_DEFS = """
 #define SHEEN_FLOOR      %.3f
 #define SHEEN_CEIL       %.3f
 #define SHEEN_EXP        %.3f
-#define RING_PRESET      %.3f
-#define RING_BASE        %.3f
-#define RING_GAIN        %.3f
-#define RING_HZ          %.3f
-#define RING_RADIUS      %.3f
-#define RING_SHARP       %.3f
-#define RING_HUE_OFF     %.3f
-#define RING_SAT         %.3f
 #define DUST_GAIN_MAX    %.3f
 #define DUST_LAYERS      %.0f
 #define DUST_SCALE_MIN   %.3f
@@ -231,47 +256,119 @@ _GLSL_DEFS = """
 #define DUST_SAT         %.3f
 #define DUST_RMS_FLOOR   %.3f
 #define DUST_RMS_GAIN    %.3f
-#define CORE_GLOW_HUE    %.3f
-#define CORE_GLOW_SAT    %.3f
-#define CORE_GLOW_RAD    %.3f
-#define CORE_GLOW_BASE   %.3f
-#define CORE_GLOW_GAIN   %.3f
 #define MASTER_LO        %.3f
 #define MASTER_GAIN      %.3f
 #define HUE_DRIFT        %.3f
 #define CURTAIN_CEILING  %.3f
+#define V_MIN_VIS        %.3f
 #define DUST_CEILING     %.3f
 #define SHOULDER_GAIN    %.3f
 #define GRADIENT_SWEEP   %.3f
-""" % (FLOW_PRESETS[0], FLOW_BASE, FLOW_GAIN, FLOW_CURVE_MIN,
-       FLOW_CURVE_STEP, FLOW_SPEED_MIN, FLOW_SPEED_STEP,
-       FLOW_PHASE_STEP, FLOW_YC_SCALE, FLOW_ENVELOPE_LO,
-       FLOW_ENVELOPE_HI, FLOW_Y_SPREAD, FLOW_Y_CENTER, FLOW_WARP,
-       FLOW_WARP_SCALE, FLOW_WARP_DRIFT, BODY_PRESETS[0], BODY_TIGHT,
-       BODY_TIGHT_PER, BODY_TIGHT_FLOOR, BODY_BAND_TIGHT, BODY_HUE_STEP,
-       BODY_HUE_WOBBLE, BODY_HUE_WOBBLE_HZ, BODY_SAT, BODY_V_GAIN,
-       BODY_V_FLOOR, RESP_BAND_KICK, RESP_BEAT_KICK, RESP_FLASH_KICK,
-       BAND_CURVE, SHEEN_WAVE_FREQ, SHEEN_WAVE_HZ, SHEEN_FLOOR,
-       SHEEN_CEIL, SHEEN_EXP, RING_PRESETS[0],
-       RING_BASE, RING_GAIN, RING_HZ, RING_RADIUS, RING_SHARP,
-       RING_HUE_OFFSET, RING_SAT, DUST_GAIN_MAX, DUST_LAYERS,
-       DUST_SCALE_MIN, DUST_SCALE_STEP, DUST_SIZE_MIN, DUST_SIZE_RANGE,
-       DUST_SPEED_MIN, DUST_SPEED_RANGE, DUST_TWINK_HZ, DUST_BRIGHT_LO,
-       DUST_BRIGHT_RANGE, DUST_RISE, DUST_STREAK, DUST_SWIRL,
-       DUST_HUE_SCALE, DUST_HUE_WANDER, DUST_SAT, DUST_RMS_FLOOR,
-       DUST_RMS_GAIN, CORE_GLOW_HUE, CORE_GLOW_SAT, CORE_GLOW_RAD,
-       CORE_GLOW_BASE, CORE_GLOW_GAIN, MASTER_LO, MASTER_GAIN,
-       HUE_DRIFT, CURTAIN_CEILING, DUST_CEILING, SHOULDER_GAIN,
-       GRADIENT_SWEEP)
-
+#define PATH_PRESET      %.3f
+#define WEAVE_CYCLE      %.3f
+#define WEAVE_DEPTH      %.3f
+#define SURGE_GAIN       %.3f
+#define SURGE_ATTAU      %.3f
+#define SURGE_RELTAU     %.3f
+#define ORBIT_BOW        %.3f
+#define ORBIT_SPIN       %.3f
+#define XPOOL_GAIN       %.3f
+#define XPOOL_SHARP      %.3f
+#define BANDMAP_STEP     %.3f
+#define CYCLE_RATE       %.3f
+#define DUST_BURST_GAIN  %.3f
+#define DUST_BURST_REL   %.3f
+#define DUST_BRIGHT_POW  %.3f
+#define DUST_STAGGER     %.3f
+""" % (FLOW_PRESETS[0],
+       FLOW_BASE,
+       FLOW_GAIN,
+       FLOW_CURVE_MIN,
+       FLOW_CURVE_STEP,
+       FLOW_SPEED_MIN,
+       FLOW_SPEED_STEP,
+       FLOW_PHASE_STEP,
+       FLOW_YC_SCALE,
+       FLOW_ENVELOPE_LO,
+       FLOW_ENVELOPE_HI,
+       FLOW_Y_SPREAD,
+       FLOW_Y_CENTER,
+       FLOW_WARP,
+       FLOW_WARP_SCALE,
+       FLOW_WARP_DRIFT,
+       BODY_PRESETS[0],
+       BODY_TIGHT,
+       BODY_TIGHT_PER,
+       BODY_TIGHT_FLOOR,
+       BODY_BAND_TIGHT,
+       BODY_HUE_STEP,
+       BODY_HUE_WOBBLE,
+       BODY_HUE_WOBBLE_HZ,
+       BODY_SAT,
+       BODY_V_GAIN,
+       BODY_V_FLOOR,
+       RESP_BAND_KICK,
+       RESP_BEAT_KICK,
+       RESP_FLASH_KICK,
+       BAND_CURVE,
+       SHEEN_WAVE_FREQ,
+       SHEEN_WAVE_HZ,
+       SHEEN_FLOOR,
+       SHEEN_CEIL,
+       SHEEN_EXP,
+       DUST_GAIN_MAX,
+       DUST_LAYERS,
+       DUST_SCALE_MIN,
+       DUST_SCALE_STEP,
+       DUST_SIZE_MIN,
+       DUST_SIZE_RANGE,
+       DUST_SPEED_MIN,
+       DUST_SPEED_RANGE,
+       DUST_TWINK_HZ,
+       DUST_BRIGHT_LO,
+       DUST_BRIGHT_RANGE,
+       DUST_RISE,
+       DUST_STREAK,
+       DUST_SWIRL,
+       DUST_HUE_SCALE,
+       DUST_HUE_WANDER,
+       DUST_SAT,
+       DUST_RMS_FLOOR,
+       DUST_RMS_GAIN,
+       MASTER_LO,
+       MASTER_GAIN,
+       HUE_DRIFT,
+       CURTAIN_CEILING,
+       DUST_CEILING,
+       SHOULDER_GAIN,
+       GRADIENT_SWEEP, V_MIN_VIS,
+       PATH_LANES,
+       WEAVE_CYCLE,
+       WEAVE_DEPTH,
+       SURGE_GAIN,
+       SURGE_ATTAU,
+       SURGE_RELTAU,
+       ORBIT_BOW,
+       ORBIT_SPIN,
+       XPOOL_GAIN,
+       XPOOL_SHARP,
+       BANDMAP_STEP,
+       CYCLE_RATE,
+       DUST_BURST_GAIN,
+       DUST_BURST_REL,
+       DUST_BRIGHT_POW,
+       DUST_STAGGER)
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
-uniform float u_flow;      // Q: drift speed preset
+uniform float u_flow;      // Q: flow speed scalar (mode-internal)
 uniform float u_body;      // E: thickness preset
 uniform float u_resp;      // R: responsiveness level (0..1.2)
-uniform float u_ring;      // T: beat-ring gain
 uniform float u_dust;      // Y: sparkle gain
+uniform float u_path;      // Q: motion-family preset
+uniform float u_bmap;      // T: band-map pattern
+uniform float u_surge;     // CPU: smoothed surge displacement
+uniform float u_burst;     // CPU: dust-burst envelope
 uniform float u_scheme;    // W: 0 solid / 1 gradient hue scheme
 uniform float u_hueRoll;   // W: random hue base per recolor press
 in  vec2 v_uv;
@@ -291,20 +388,23 @@ float moteCell(vec2 g, float layer, float tm,
     float spdR  = hash21(cell * 3.71 + layer * 97.1 + u_seed);
     float brtR  = hash21(cell * 5.19 + layer * 131.7 + u_seed);
     rndHue  = hash21(cell * 7.93 + layer * 211.3 + u_seed);
-    bright  = DUST_BRIGHT_LO + DUST_BRIGHT_RNG * brtR;
-    float size  = DUST_SIZE_MIN
-                + DUST_SIZE_RANGE * sizeR * sizeR;   // many small,
-                                                     // a few fat blobs
+    // power-law brightness: most motes whisper, a rare few gleam
+    bright = DUST_BRIGHT_LO
+           + DUST_BRIGHT_RNG * pow(brtR, DUST_BRIGHT_POW);
+    float size = DUST_SIZE_MIN + DUST_SIZE_RANGE * sizeR * sizeR;
     float speedM = DUST_SPEED_MIN + DUST_SPEED_RANGE * spdR;
-    // irregular seat inside the cell + slow individual bobbing
+    // fully-random seat anywhere in the cell (no lattice rhythm) +
+    // slow individual bobbing
     float bob = sin(tm * (0.3 + 0.5 * offs.y) * speedM
                     + offs.x * 6.28) * size * 0.4;
-    vec2 ctr = cell + 0.15 + 0.7 * offs
+    vec2 ctr = cell + mix(vec2(0.5), offs, DUST_STAGGER)
              + vec2(0.0, bob);
     vec2 dd = g - ctr;
     // comet-tail: motes smear along their own direction of travel
     dd.x /= DUST_STREAK * (0.5 + spdR);
-    return exp(-dot(dd, dd) / (size * size));
+    // pinpoint core: tight gaussian, 1/x^2 tail keeps it starlike
+    float r2 = dot(dd, dd) / (size * size);
+    return exp(-r2) + 0.08 * exp(-r2 * 0.18);
 }
 
 // dust field: three non-uniform layers bent by an audio swirl.
@@ -358,42 +458,70 @@ void main() {
 
     vec3 col = vec3(0.0);
 
-    // five curtains, each bound to its own frequency band (invariant)
+    float ribbonLight = 0.0;   // total curtain emission (drives the
+                               // master-dim exemption below)
+    // five curtains, each bound to its own frequency band.
+    // Q PATH selects how the lane centre moves; every family keeps
+    // the silk roll (sine x-path + fbm warp) — only the y anchor
+    // evolves differently per mode.
+    // CPU-side smoothed surge displacement rides in via u_surge.
+    // track ribbon centre ys for crossing-energy pooling
+    float ys[5];
     for (int i = 0; i < 5; i++) {
         float fi = float(i);
         float band = u_ch[i] * u_amt[i];
-        // geometry is deliberately untouched by RESP: the curtain
-        // keeps its shape; only brightness reacts below
+        float laneOff = 0.0;
+        if (u_path > 0.5 && u_path < 1.5)
+            laneOff = WEAVE_DEPTH
+                    * sin(6.2831853 * t / WEAVE_CYCLE
+                          + fi * 1.2566);
+        else if (u_path > 1.5 && u_path < 2.5)
+            laneOff = SURGE_GAIN * u_surge * (0.6 + 0.8 * band);
+        else if (u_path > 2.5)
+            laneOff = ORBIT_BOW * (uv.x * uv.x)
+                      * (fi - 2.0) * 0.4
+                      + ORBIT_BOW * 0.35
+                        * sin(uv.x * 0.9 + t * ORBIT_SPIN * 6.0
+                              + fi * 0.8);
         float yc = FLOW_YC_SCALE
                  * sin(uv.x * (FLOW_CURVE_MIN + FLOW_CURVE_STEP * fi)
                        + t * (FLOW_SPEED_MIN + FLOW_SPEED_STEP * fi)
                          * speed
                        + fi * FLOW_PHASE_STEP)
                  * (FLOW_ENVELOPE_LO + FLOW_ENVELOPE_HI * band)
-                 + FLOW_Y_CENTER - FLOW_Y_SPREAD * fi;
+                 + FLOW_Y_CENTER - FLOW_Y_SPREAD * fi + laneOff;
+        ys[i] = yc;
         float d = uv.y - yc
                 - FLOW_WARP * fbm(vec3(uv.x * FLOW_WARP_SCALE, fi,
                                        t * FLOW_WARP_DRIFT));
         float tight = max(BODY_TIGHT - BODY_TIGHT_PER * u_body
                           - BODY_BAND_TIGHT * band, BODY_TIGHT_FLOOR);
-        float body = exp(-abs(d) * tight);
+        // lush core + fast tail: body stays plush near the
+        // centre line but dies off quickly after it
+        float dd = abs(d) * tight;
+        float body = 0.34 + 0.66 / (1.0 + dd * dd * 3.5)
+                   * exp(-dd * 0.55);
         // sheen: baked-in travelling highlights, no longer a dial
         float sheenWave = 0.5 + 0.5
             * sin(uv.x * SHEEN_WAVE_FREQ + t * SHEEN_WAVE_HZ + fi);
         float sheenVal = SHEEN_FLOOR
               + SHEEN_CEIL * pow(sheenWave, SHEEN_EXP);
+        // T BAND MAP: hue-by-position patterns across the ribbons
+        float bmHue = BODY_HUE_STEP * fi;                 // ROLE
+        if (u_bmap > 0.5 && u_bmap < 1.5)                // ASCEND
+            bmHue = BANDMAP_STEP * fi;
+        else if (u_bmap > 1.5 && u_bmap < 2.5)           // DESCEND
+            bmHue = BANDMAP_STEP * (4.0 - fi);
+        else if (u_bmap > 2.5 && u_bmap < 3.5)           // CYCLE
+            bmHue = fract(fi * 0.2 + t * CYCLE_RATE) * 0.55;
+        else if (u_bmap > 3.5)                           // NEBULA
+            bmHue = hash21(vec2(fi * 3.71, u_seed)) * 0.9;
         // W scheme: gradient sweeps hue across x; solid is uniform
-        float hue = fract(hueA + BODY_HUE_STEP * fi
+        float hue = fract(hueA + bmHue
                         + BODY_HUE_WOBBLE * sin(t * BODY_HUE_WOB_HZ
                                                 + fi * 2.3)
                         + u_scheme * uv.x * GRADIENT_SWEEP);
         // intensity chain (RESP acts here and ONLY here):
-        //   1. band energy passes through BAND_CURVE, a sub-1
-        //      exponent so even medium bands light up brightly
-        //   2. RESP_BAND_KICK scales band->brightness with the dial
-        //   3. RESP_BEAT_KICK flashes every curtain on each beat
-        //   4. RESP_FLASH_KICK adds attack: band gain boosted while
-        //      the beat envelope is hot, so hits pop, sustain settles
         float bandE = pow(band, BAND_CURVE)
                     * (1.0 + resp * RESP_BAND_KICK
                             + u_beat * resp * RESP_FLASH_KICK);
@@ -401,13 +529,31 @@ void main() {
                    * (BODY_V_FLOOR + BODY_V_GAIN * bandE)
                    * sheenVal * glow
                    * (1.0 + resp * RESP_BEAT_KICK * u_beat);
-        // per-curtain soft saturation (§6): value tops out at
-        // CURTAIN_CEILING and rolls off smoothly, so beat flashes
-        // bloom richly instead of clipping to white
+        // SILENCE FLOOR: quiet passages hold the ribbons at a
+        // calm visible floor (deeper than before); loud passages
+        // drop the floor entirely — brightness belongs to the
+        // music, not to a guarantee
+        float quiet = 1.0 - smoothstep(0.15, 0.55, u_rms);
+        vRaw = max(vRaw, V_MIN_VIS * body * quiet);
+        // skirt rolloff: the outer falloff tail yields to black
+        // instead of stacking with neighbours into a wash
+        vRaw *= smoothstep(0.0, 0.55, body);
+        // per-curtain soft saturation (§6)
         float vSat = CURTAIN_CEILING * vRaw
                    / (CURTAIN_CEILING + vRaw);
         vec3 term = hsv(hue, BODY_SAT, vSat);
+        // CROSSING ENERGY: brighten where this ribbon's centre is
+        // close to another ribbon's centre (weaving lanes glow)
+        float xpool = 0.0;
+        for (int j2 = 0; j2 < 5; j2++) {
+            if (j2 == i) continue;
+            float dxc = abs(yc - ys[j2]);
+            xpool += exp(-dxc * XPOOL_SHARP);
+        }
+        xpool = min(xpool * XPOOL_GAIN, 0.22);
+        term *= 1.0 + xpool;
         col += term / (1.0 + max(max(term.r, term.g), term.b));
+        ribbonLight += vSat * body;
     }
 
     float r = length(uv);
@@ -418,30 +564,30 @@ void main() {
     float hueOff = 0.0;
     float bright = 0.0;
     float motes = dustField(uv, t, speed, hueOff, bright);
+    float burst = DUST_BURST_GAIN * u_burst;
     float dRaw = motes * DUST_GAIN_MAX * u_dust
-               * (DUST_RMS_FLOOR + DUST_RMS_GAIN * u_rms);
+               * (DUST_RMS_FLOOR + DUST_RMS_GAIN * u_rms)
+               * (1.0 + burst);
     float dSat = DUST_CEILING * dRaw / (DUST_CEILING + dRaw);
     col += hsv(fract(hueA + huePatch * 0.1 + hueOff),
                DUST_SAT,
                dSat);
 
     // soft expanding ring rides T (beat-driven, capped below flash)
-    float ringPh = fract(t * RING_HZ);
-    col += hsv(fract(hueA + RING_HUE_OFF), RING_SAT,
-               exp(-abs(r - ringPh * RING_RADIUS) * RING_SHARP)
-               * (RING_BASE + RING_GAIN * u_ring) * u_beat);
 
-    col += hsv(fract(hueA + CORE_GLOW_HUE), CORE_GLOW_SAT,
-               exp(-r * CORE_GLOW_RAD)
-               * (CORE_GLOW_BASE + CORE_GLOW_GAIN * u_body));
+    // backlight removed: the curtains and their star dust are the
+    // ONLY light sources in the scene now
 
-    col *= MASTER_LO + MASTER_GAIN * u_rms;
+    // bands are the light source: the master dim crushes the
+    // background in silence, but the curtains push back through it
+    col *= MASTER_LO * 0.30 + MASTER_GAIN * u_rms
+         + min(ribbonLight, 1.2) * 0.20;
 
     // global soft shoulder (§6): nothing can reach white
     col = col / (1.0 + SHOULDER_GAIN
                  * max(max(col.r, col.g), col.b));
 
-    frag = vec4(clamp(col, vec3(0.0), vec3(0.92)), 1.0);
+    frag = vec4(clamp(col, vec3(0.0), vec3(0.95)), 1.0);
 }
 """
 
@@ -458,6 +604,10 @@ class RibbonsScene(Scene):
         super().__init__()
         self.scheme = SCHEME_SOLID
         self.hue_roll = random.random()
+        # CPU state: smoothed per-band surge heave + dust burst
+        self._surge = [0.0] * 5
+        self._burst = 0.0
+        self._last_beat = 0.0
 
     def action_recolor(self, app):
         self.scheme = (SCHEME_GRADIENT if self.scheme == SCHEME_SOLID
@@ -466,21 +616,63 @@ class RibbonsScene(Scene):
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
+            return "%s" % ("GRADIENT"
                                     if self.scheme == SCHEME_GRADIENT
                                     else "SOLID")
         return "-"
 
+    def update_cpu(self, app, vals, dt, now):
+        # SURGE path: each band's energy heaves its ribbon upward;
+        # smoothing is time-based (fast attack, slow settle) so
+        # hits read as a ride-up, not a jerk. Runs every frame.
+        try:
+            path_i = int(round(app.mode_value(0))) % len(PATH_NAMES)
+        except Exception:
+            path_i = 0
+        surge_on = (path_i == int(PATH_SURGE))
+        for i in range(5):
+            target = 0.0
+            if surge_on:
+                try:
+                    amt = getattr(app, "channel_amounts", None)
+                    e = app.channel_levels[i] * (amt[i] if amt else 1.0)
+                except Exception:
+                    e = 0.0
+                target = min(e * SURGE_GAIN * 8.0, 1.4)
+            k = (dt / SURGE_ATTAU if target > self._surge[i]
+                 else dt / SURGE_RELTAU)
+            k = min(k, 1.0)
+            self._surge[i] += (target - self._surge[i]) * k
+        # dust burst: rising-edge beat fires, decays steadily
+        try:
+            beat = max(0.0, float(getattr(app, "last_beat", 0.0)))
+        except Exception:
+            beat = 0.0
+        if beat >= 0.25 and beat > self._last_beat:
+            self._burst = 1.0
+        self._last_beat = beat
+        self._burst = max(0.0,
+                          self._burst - dt / DUST_BURST_REL)
+
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
-        q = int(round(app.mode_value(0))) % len(FLOW_PRESETS)
-        self._set(prog, "u_flow", FLOW_PRESETS[q])
+        # PATH speed: derived from which path family (LANES keeps
+        # the speed feel via a mild scalar; others use base pace)
+        q = int(round(app.mode_value(0))) % len(PATH_NAMES)
+        flow_scalar = [0.8, 1.0, 1.0, 0.75][q]
+        self._set(prog, "u_flow", flow_scalar)
+        self._set(prog, "u_path", float(q))
+        ti = int(round(app.mode_value(4))) % len(BANDMAP_PRESETS)
+        self._set(prog, "u_bmap", BANDMAP_PRESETS[ti])
+        # surge: pass the RMS-weighted smoothed heave (scalar blend
+        # of the 5 smoothed bands — the shader adds per-band shape)
+        self._set(prog, "u_surge",
+                  sum(self._surge) / max(len(self._surge), 1))
+        self._set(prog, "u_burst", self._burst)
         e = int(round(app.mode_value(2))) % len(BODY_PRESETS)
         self._set(prog, "u_body", BODY_PRESETS[e])
         r = int(round(app.mode_value(3))) % len(RESP_PRESETS)
         self._set(prog, "u_resp", RESP_PRESETS[r])
-        ti = int(round(app.mode_value(4))) % len(RING_PRESETS)
-        self._set(prog, "u_ring", RING_PRESETS[ti])
         y = int(round(app.mode_value(5))) % len(DUST_PRESETS)
         self._set(prog, "u_dust", DUST_PRESETS[y])
         self._set(prog, "u_scheme", self.scheme)

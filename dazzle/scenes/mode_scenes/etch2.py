@@ -39,7 +39,7 @@ DRAW_STEP = 1.0 / 30.0
 HIST_TELEPORT = 0.15
 
 LIFE_S = 30.0
-START_JITTER = 1.5
+START_JITTER = 5.0
 DEATH_JITTER = 5.0
 FREEZE_S = 10.0
 HEAD_SPEED = 0.22
@@ -103,23 +103,45 @@ VERT_FLOATS = NPENS * 24 * 6 * 6     # small: only NEW path is emitted
 WIDTHS = [("HAIR", 1.0), ("THIN", 2.0), ("MEDIUM", 3.5),
           ("BOLD", 6.0), ("MARKER", 8.0)]
 
+# W COLOR — doubled palette families (10)
+COLOR_MODES = [
+    "BAND MAP", "MONO GREEN", "SINGLE TONE", "RANDOM", "AUTO 10s",
+    "WARM BANDS", "COOL BANDS", "PASTEL BANDS", "NEON", "AUTO 5s",
+]
+N_CM = len(COLOR_MODES)
+CM_WARM, CM_COOL, CM_PASTEL, CM_NEON, CM_AUTO5 = 5, 6, 7, 8, 9
+
+# R RESPONSE — encoding: 0 none; mode*3 + level for the rest
+RESP_NAMES = ["NONE",
+              "JAG LOW", "JAG MID", "JAG HIGH",
+              "JAG+W LOW", "JAG+W MID", "JAG+W HIGH",
+              "WIDTH LOW", "WIDTH MID", "WIDTH HIGH"]
+N_RESP = len(RESP_NAMES)
+
+# E QUANTITY
+QUANTITIES = [("5", 5.0), ("10", 10.0), ("20", 20.0),
+              ("40", 40.0), ("60", 60.0)]
+QTY_NAMES = [q[0] for q in QUANTITIES]
+QTY_VALUES = [q[1] for q in QUANTITIES]
+
+# Y GLOW
+GLOW_MODES = ["HEAD+TRAIL", "HEAD", "TRAIL", "NONE"]
+N_GM = len(GLOW_MODES)
+
 OPTS = [
     {"name": "PATH", "labels": ["BAND ROWS", "REBOUND", "ARCS",
                                 "PLOTTER", "ALL", "SILKY", "SPIRO"],
      "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]},
-    {"name": "COLOR", "labels": ["BAND MAP", "MONO GREEN",
-                                 "SINGLE TONE", "RANDOM", "AUTO 10s"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
-    {"name": "WIDTH", "labels": ["HAIR", "THIN", "MEDIUM",
-                                 "BOLD", "WIDE"],
-     "values": [1.0, 2.0, 3.0, 4.0, 6.0]},
-    {"name": "JAG", "labels": ["STRAIGHT", "FAINT", "LIGHT",
-                               "LIVELY", "SEISMO"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0]},
+    {"name": "COLOR", "labels": COLOR_MODES,
+     "values": [float(i) for i in range(N_CM)]},
+    {"name": "QUANTITY", "labels": QTY_NAMES,
+     "values": QTY_VALUES},
+    {"name": "RESPONSE", "labels": RESP_NAMES,
+     "values": [float(i) for i in range(N_RESP)]},
     {"name": "TRAIL", "labels": [t[0] for t in TRAILS],
      "values": [t[1] for t in TRAILS]},
-    {"name": "LINES", "labels": ["5", "10", "20", "40", "60"],
-     "values": [5.0, 10.0, 20.0, 40.0, 60.0]},
+    {"name": "GLOW", "labels": GLOW_MODES,
+     "values": [float(i) for i in range(N_GM)]},
 ]
 ACTIONS = {}
 
@@ -137,8 +159,20 @@ def hsv_rgb(h):
             (p, q, 1.0), (t, p, 1.0), (1.0, p, q)][i]
 
 
+# extra W families (5..9): per-band hue ramps
+WARM_BANDS = [0.00, 0.05, 0.10, 0.93, 0.98]   # red→orange→gold
+COOL_BANDS = [0.50, 0.56, 0.62, 0.70, 0.80]   # cyan→blue→violet
+PASTEL_BANDS = [0.02, 0.18, 0.42, 0.58, 0.80] # soft spread
+NEON_BANDS = [0.86, 0.30, 0.50, 0.16, 0.62]   # magenta/green/pink
+EXTRA_FAMILIES = {5: WARM_BANDS, 6: COOL_BANDS,
+                  7: PASTEL_BANDS, 8: NEON_BANDS}
+
+
 def _assign_hue(p, cm):
-    if cm == COL_BAND:
+    fam = EXTRA_FAMILIES.get(cm)
+    if fam is not None:
+        p.hue = fam[p.band]
+    elif cm == COL_BAND:
         p.hue = BAND_HUES[p.band]
     elif cm == COL_MONO:
         p.hue = MONO_HUE
@@ -312,18 +346,24 @@ class Etch2Scene(Scene):
     # ---------------- pen simulation (same contract as etch) --------
     def update_cpu(self, app, vals, dt, now):
         q = int(round(app.mode_value(0))) % 7
-        cm = int(round(app.mode_value(1))) % 5
-        target = int(round(app.mode_value(5)))
+        cm = int(round(app.mode_value(1))) % N_CM
+        target = int(round(app.mode_value(2)))       # E QUANTITY
         trail_s = app.mode_value(4)
+        resp_i = min(range(N_RESP),
+                     key=lambda k: abs(float(k)
+                                       - float(app.mode_value(3))))
+        glow_m = min(range(N_GM),
+                     key=lambda k: abs(float(k)
+                                       - float(app.mode_value(5))))
 
-        # AUTO 10s: rotate the color scheme every AUTO_COLOR_S seconds.
-        # Scheme 4 resolves to whichever of 0..3 is currently active.
-        if cm == 4:
+        # AUTO colour rotation: 10s (cm 4) and 5s (cm 9)
+        auto_period = {4: AUTO_COLOR_S, CM_AUTO5: 5.0}.get(cm)
+        if auto_period is not None:
             if not hasattr(self, "_auto_at"):
                 self._auto_at = now
                 self._auto_cm = random.randrange(4)
             elif now >= self._auto_at:
-                self._auto_at = now + AUTO_COLOR_S
+                self._auto_at = now + auto_period
                 self._auto_cm = (self._auto_cm + 1) % 4
             cm_eff = self._auto_cm
         else:
@@ -353,13 +393,27 @@ class Etch2Scene(Scene):
                 self._spawn_one(q, cm_eff, now)
             del self.pens[target:]
 
-        jag_lvl = JAG_LEVELS[int(round(app.mode_value(3))) % 5]
         groups = list(app.channel_levels)
         amts = getattr(app, "channel_amounts", [1.0] * 5)
         rms = getattr(app, "last_rms", 0.0)
         live = sum(g * a for g, a in zip(groups, amts)) / 5.0
-        jag = (JAG_MAX * jag_lvl
-               + JAG_AUDIO * jag_lvl * (rms * 1.8 + live * 0.6))
+        audio = rms * 1.8 + live * 0.6
+
+        # RESPONSE state machine: resp 0 = NONE (baseline wiggle +
+        # neutral width). Otherwise mode = (resp-1)//3, level=(resp-1)%3
+        if resp_i == 0:
+            jag = JAG_MAX * 0.25            # gentle constant wiggle
+            width_mul = 1.0
+        else:
+            mode = (resp_i - 1) // 3        # 0 jag, 1 jag+w, 2 width
+            lvl = (resp_i - 1) % 3          # 0 low, 1 mid, 2 high
+            lvl_k = [0.5, 1.0, 1.8][lvl]
+            jag_a = 0.0 if mode == 2 else JAG_AUDIO * lvl_k * audio
+            jag = JAG_MAX * 0.15 + jag_a
+            width_mul = 1.0 if mode == 0 else \
+                (1.0 + 0.85 * lvl_k * min(audio, 1.2))
+        self.width_mul = width_mul
+        self.glow_m = glow_m
 
         self.acc += dt
         stepped = False
@@ -388,6 +442,15 @@ class Etch2Scene(Scene):
                 if p.x > 1.0:
                     p.x = 0.0
                     p.px = p.x
+                    # respawn at a RANDOM row, not the same height —
+                    # returning lines scatter across the screen
+                    p.y = random.uniform(0.05, 0.95)
+                    p.py = p.y
+                    p.band = min(4, int(round((0.9 - p.y) / 0.175)))
+                    p.hist = deque([(now, p.x, p.y)],
+                                   maxlen=HIST_MAX)
+                    p.lx = None          # never draw across the wrap
+                    p.ly = None
                 p.y += random.uniform(-jag, jag)
                 p.y = max(0.015, min(0.985, p.y))
             elif steer == MODE_REBOUND:
@@ -583,7 +646,8 @@ class Etch2Scene(Scene):
         gl = self._gl
         ctx = app.ctx
         ext = app._extent()[0] * 2.0
-        hw = max(app.mode_value(2), 0.5) / float(h)   # half-width (px)
+        wm = getattr(self, "width_mul", 1.0)
+        hw = max(LINE_HW * wm, 0.5) / float(h)        # half-width (px)
         trail_s = app.mode_value(4) or 0.0
         groups = list(app.channel_levels)
         amts = getattr(app, "channel_amounts", [1.0] * 5)
@@ -636,6 +700,14 @@ class Etch2Scene(Scene):
             nv, base = self._emit_polyline(cx, r, g, b, val, hw, ext,
                                            arr, base)
             total += nv
+            # Y GLOW: TRAIL (+HEAD+TRAIL) imprints a wide soft halo
+            # under the fresh ink so the path glows where it was drawn
+            gm = getattr(self, "glow_m", 0)
+            if gm in (0, 2) and nv > 0 and base < arr.size - 36:
+                gv = val * 0.30
+                nv2, base = self._emit_polyline(
+                    cx, r, g, b, gv, hw * 3.5, ext, arr, base)
+                total += nv2
             # record commit point (head = latest sample)
             lx, ly = pts_uv[-1]
             p.lx, p.ly = lx, ly
@@ -658,14 +730,24 @@ class Etch2Scene(Scene):
 
         # ---- pen-head dressing: glow/sparkle uniforms (composite
         # ---- pass, additive, never committed to paper)
+        gm = getattr(self, "glow_m", 0)   # 0 head+trail 1 head 2 trail
         heads = []
         hcols = []
         for p in self.pens:
+            # waiting pens are INVISIBLE: no head glow until the pen
+            # has started drawing
+            if now < p.start_at:
+                heads.append((0.0, 0.0))
+                hcols.append((0.0, 0.0, 0.0))
+                continue
             cx = (p.x - 0.5) * ext
             cy = p.y - 0.5
             heads.append((cx, cy))
-            hcols.append(hsv_rgb(p.hue) if p.hue is not None
-                         else TONE_COL)
+            if gm == 2:                   # TRAIL only: no head glow
+                hcols.append((0.0, 0.0, 0.0))
+            else:
+                hcols.append(hsv_rgb(p.hue) if p.hue is not None
+                             else TONE_COL)
         nh = min(len(heads), 60)
         heads.extend([(0.0, 0.0)] * (60 - len(heads)))
         hcols.extend([(0.0, 0.0, 0.0)] * (60 - len(hcols)))

@@ -5,8 +5,13 @@
 # mode contract. The original look is preserved at defaults.
 #
 # CONTROLS:
-#   Q ROLL      — stripe scroll speed: GLACIAL / DRIFT / STREAM / RACE
-#   W RECOLOR   — action: solid <-> gradient hue scheme, fresh roll
+#   Q FLOW      — stripe direction AND scroll speed:
+#                 DOWN / LEFT / RIGHT / DIAG (vertical scroll mirroring
+#                 horizontally, plus a diagonal cascade) x
+#                 GLACIAL / DRIFT / STREAM / RACE (press Q to advance
+#                 direction; scroll speed follows the ROLL preset ladder)
+#   W COLOR     — action: palette families, fresh roll each press:
+#                 SOLID / GRADIENT / ACID / TIE-DYE / OIL-SLICK
 #   E WAVY      — boundary waviness depth: SMOOTH / RIPPLE / WAVY / ROUGH
 #   R PULSE     — overall brightness breathing: STILL / BREATH / SWELL /
 #                 SURGE (rides live RMS)
@@ -18,7 +23,7 @@ import random
 
 from pyglet.window import key as K
 
-from .base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
+from ..base import Scene, COMMON_GLSL, INTERACT_UNIFORMS
 
 # ------------------------------------------------------------------
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
@@ -109,16 +114,50 @@ GLOW_GAIN = 0.45             # glow gain (original)
 GLOW_RMS_FLOOR = 0.3         # rms response floor (original)
 GLOW_RMS_GAIN = 0.7          # rms response gain (original)
 
-# --- W recolor ---
+# --- Q FLOW: direction (0=DOWN, 1=LEFT, 2=RIGHT, 3=DIAG) ---
+FLOW_PRESETS = [0.0, 1.0, 2.0, 3.0]   # DOWN/LEFT/RIGHT/DIAG
+ROLL_PRESETS = [0.4, 1.0, 1.8, 3.0]   # GLACIAL/DRIFT/STREAM/RACE speed
+ROLL_BASE = 0.08             # original roll rate
+DIAG_X_WOBBLE = 0.12         # diagonal wobble of the rotated bands
+
+# --- W COLOR: palette families ---
 SCHEME_SOLID = 0.0
 SCHEME_GRADIENT = 1.0
+SCHEME_ACID = 2.0
+SCHEME_TIEDYE = 3.0
+SCHEME_OIL = 4.0
+SCHEME_COUNT = 5
 GRADIENT_SWEEP = 0.18        # gradient hue sweep across x
+# acid: electric lime/lemon/magenta clusters on near-black
+ACID_SAT = 1.0               # full saturation
+ACID_V_FLOOR = 0.62          # bright floor — acid is LOUD
+ACID_V_GAIN = 0.38
+ACID_DARK_FLOOR = 0.06       # near-black between stripes
+ACID_DARK_SAT = 0.9
+ACID_HUE_PACK = 0.16         # hues cluster into 3 packs (lime/cyan/pink)
+ACID_HUE_SPREAD = 0.34       # spread of the bright hue around pack base
+ACID_WOB = 0.05              # per-stripe hue buzz
+ACID_GLOW_SAT = 1.0
+ACID_GLOW_BOOST = 1.3        # dark-glow gain boost in acid mode
+# tie-dye: spiralled folds of 3 hot hues, warped by the stripe fbm
+TIEDYE_SWIRL = 2.6           # fold tightness (higher = tighter folds)
+TIEDYE_SPREAD = 0.30         # hue separation between dye lots
+TIEDYE_SAT = 0.95
+TIEDYE_V_FLOOR = 0.55
+TIEDYE_V_GAIN = 0.45
+# oil-slick: iridescent thin-film rainbow over dark base
+OIL_HUE_RATE = 0.10          # sheen crawl speed
+OIL_BANDS = 5.5              # thin-film stripe density
+OIL_SAT = 0.9
+OIL_V_FLOOR = 0.42
+OIL_V_GAIN = 0.5
+OIL_DARK = 0.22              # dark base brightness multiplier
 
 OPTS = [
-    {"name": "ROLL",
-     "labels": ["GLACIAL", "DRIFT", "STREAM", "RACE"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 0 (Q)
-    {"name": "RECOLOR", "labels": ["-"], "values": [0.0]},  # W action
+    {"name": "FLOW",
+     "labels": ["DOWN", "LEFT", "RIGHT", "DIAG"],
+     "values": FLOW_PRESETS},                                # slot 0 (Q)
+    {"name": "COLOR", "labels": ["-"], "values": [0.0]},    # W action
     {"name": "WAVY",
      "labels": ["SMOOTH", "RIPPLE", "WAVY", "ROUGH"],
      "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 2 (E)
@@ -201,6 +240,28 @@ _GLSL_DEFS = """
 #define GLOW_GAIN       %.3f
 #define GLOW_RMS_FLOOR  %.3f
 #define GLOW_RMS_GAIN   %.3f
+#define DIAG_X_WOBBLE     %.3f
+#define ACID_SAT          %.3f
+#define ACID_V_FLOOR      %.3f
+#define ACID_V_GAIN       %.3f
+#define ACID_DARK_FLOOR   %.3f
+#define ACID_DARK_SAT     %.3f
+#define ACID_HUE_PACK     %.3f
+#define ACID_HUE_SPREAD   %.3f
+#define ACID_WOB          %.3f
+#define ACID_GLOW_SAT     %.3f
+#define ACID_GLOW_BOOST   %.3f
+#define TIEDYE_SWIRL      %.3f
+#define TIEDYE_SPREAD     %.3f
+#define TIEDYE_SAT        %.3f
+#define TIEDYE_V_FLOOR    %.3f
+#define TIEDYE_V_GAIN     %.3f
+#define OIL_HUE_RATE      %.3f
+#define OIL_BANDS         %.3f
+#define OIL_SAT           %.3f
+#define OIL_V_FLOOR       %.3f
+#define OIL_V_GAIN        %.3f
+#define OIL_DARK          %.3f
 #define GRADIENT_SWEEP  %.3f
 """ % (ROLL_PRESETS[0], ROLL_BASE, WAVY_PRESETS[0], WAVY_BASE,
        WAVY_GAIN, WAVY_SCALE, WAVY_STRIDE, WAVY_DRIFT,
@@ -216,12 +277,21 @@ _GLSL_DEFS = """
        HUE_COMPLEMENT, MASK_IN, MASK_OUT_START, RADIAL_FLOOR,
        RADIAL_GAIN, RADIAL_FALLOFF, GLOW_SEG, GLOW_HUE_STRIDE,
        GLOW_BLEND_START, GLOW_SAT, GLOW_FLOOR, GLOW_GAIN,
-       GLOW_RMS_FLOOR, GLOW_RMS_GAIN, GRADIENT_SWEEP)
+       GLOW_RMS_FLOOR, GLOW_RMS_GAIN, GRADIENT_SWEEP,
+       DIAG_X_WOBBLE,
+       ACID_SAT, ACID_V_FLOOR, ACID_V_GAIN, ACID_DARK_FLOOR,
+       ACID_DARK_SAT, ACID_HUE_PACK, ACID_HUE_SPREAD, ACID_WOB,
+       ACID_GLOW_SAT, ACID_GLOW_BOOST,
+       TIEDYE_SWIRL, TIEDYE_SPREAD, TIEDYE_SAT, TIEDYE_V_FLOOR,
+       TIEDYE_V_GAIN,
+       OIL_HUE_RATE, OIL_BANDS, OIL_SAT, OIL_V_FLOOR, OIL_V_GAIN,
+       OIL_DARK)
 
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
 uniform float u_roll;      // Q: scroll speed preset
+uniform float u_flowDir;   // Q: 0 DOWN / 1 LEFT / 2 RIGHT / 3 DIAG
 uniform float u_wavy;      // E: boundary waviness preset
 uniform float u_pulse;     // R: breathing preset
 uniform float u_shim;      // T: edge highlight preset
@@ -242,9 +312,32 @@ void main() {
                            STRIPE_MIN, float(STRIPE_MAX));
     float glow = u_s[3];
 
-    // scroll is CONSTANT (never volume-driven) — core scene rule
-    float roll = t * ROLL_BASE * speed * ROLL_PRESET;
-    float ypix = 1.0 - (uv.y * 0.5 + 0.5) - roll;
+    // scroll is CONSTANT (never volume-driven) — core scene rule.
+    // Q FLOW sets the axis: DOWN (original), LEFT/RIGHT (horizontal
+    // mirror), DIAG (diagonal cascade). Same roll clock for all.
+    float roll = t * ROLL_BASE * speed;
+    vec2 axisPos = uv;
+    // rotate sampling coordinate so "row" runs along the chosen axis
+    if (u_flowDir > 0.5 && u_flowDir < 1.5) {
+        // LEFT: rows are vertical, marching left — swap axes
+        axisPos = vec2(uv.y, -(uv.x));
+    } else if (u_flowDir > 1.5 && u_flowDir < 2.5) {
+        // RIGHT: mirrored horizontal
+        axisPos = vec2(uv.y, uv.x);
+    } else if (u_flowDir > 2.5) {
+        // DIAG: rotate the coordinate system 45 degrees — BOTH axes
+        // feed the row coordinate so stripes run corner-to-corner and
+        // the scroll marches along the tilted normal. Downstream fbm
+        // (waviness, warp) samples the same rotated coords, keeping
+        // noise coherent with the tilted bands. A slow wobble lets
+        // the diagonal breathe instead of sitting dead-straight.
+        float c45 = 0.7071;
+        float marched = roll * c45;
+        axisPos = vec2(uv.x * c45 - uv.y * c45
+                       + DIAG_X_WOBBLE * sin(t * 0.3),
+                       uv.x * c45 + uv.y * c45 - marched);
+    }
+    float ypix = 1.0 - (axisPos.y * 0.5 + 0.5) - roll;
 
     float total = 0.0;
     for (int i = 0; i < STRIPE_MAX; i++) {
@@ -271,7 +364,7 @@ void main() {
         // boundary waviness: E preset depth, Y preset agitation rate
         float edge = (acc + wi) / total;
         edge += (WAVY_BASE + WAVY_GAIN * u_wavy)
-              * (fbm(vec3(uv.x * WAVY_SCALE, float(i) * WAVY_STRIDE,
+              * (fbm(vec3(axisPos.x * WAVY_SCALE, float(i) * WAVY_STRIDE,
                           t * WAVY_DRIFT * u_temper)) - 0.5);
         if (fracYP < edge) { fi = float(i); yTop = edge; break; }
         acc += wi;
@@ -284,21 +377,75 @@ void main() {
     // band invariant: stripe i rides frequency band i
     float band = u_ch[int(mod(fi, 5.0))] * u_amt[int(mod(fi, 5.0))];
 
-    float w1 = fbm(vec3(uv.x * WARP_SCALE_A + fi * WARP_STRIDE,
-                        uv.y * WARP_SCALE_Y, t * WARP_TIME_A * speed));
-    float v = fbm(vec3(uv.x * WARP_SCALE_B + w1 * WARP_FEED
+    float w1 = fbm(vec3(axisPos.x * WARP_SCALE_A + fi * WARP_STRIDE,
+                        axisPos.y * WARP_SCALE_Y, t * WARP_TIME_A * speed));
+    float v = fbm(vec3(axisPos.x * WARP_SCALE_B + w1 * WARP_FEED
                        + fi * WARP_OFFSET,
-                       uv.y * WARP_SCALE_Y2, t * WARP_TIME_B * speed));
+                       axisPos.y * WARP_SCALE_Y2, t * WARP_TIME_B * speed));
 
     float gate = v + GATE_DEPTH * band * sin(t * GATE_HZ + fi);
     float tone = step(TONE_SPLIT, gate);
-    // W scheme: gradient sweeps hue across x; solid is uniform
-    float hueP = fract(u_hueRoll + HUE_SPAN * hash11(fi * 3.3 + u_seed)
-                       + HUE_WOBBLE * sin(t * HUE_WOB_HZ + fi)
-                       + u_scheme * uv.x * GRADIENT_SWEEP);
-    vec3 ca = hsv(hueP, CA_SAT, CA_V_FLOOR + CA_V_GAIN * glow);
-    vec3 cb = hsv(fract(hueP + HUE_COMPLEMENT), CB_SAT,
-                  CB_V_FLOOR + CB_V_GAIN * glow);
+
+    // base hue: per-stripe family hue from the original roll
+    float hueBase = fract(u_hueRoll + HUE_SPAN * hash11(fi * 3.3 + u_seed)
+                          + HUE_WOBBLE * sin(t * HUE_WOB_HZ + fi));
+    vec3 ca;   // bright tone
+    vec3 cb;   // dark tone
+    vec3 glowCol;
+    float glowBoost = 1.0;
+
+    if (u_scheme > 1.5 && u_scheme < 2.5) {
+        // ACID: hues snapped to 3 packs (lime 0.25 / cyan 0.5 /
+        // magenta 0.85) with a razor-bright stripe tone over
+        // near-black; dark-region glow burns harder
+        float pack = fract(floor(hash11(fi * 7.7 + u_seed) * 3.0)
+                           / 3.0 + 0.001);
+        float packHue = pack < 0.34 ? 0.25 : (pack < 0.67 ? 0.5 : 0.85);
+        float hueA = fract(packHue
+                           + ACID_HUE_SPREAD * (hash11(fi * 2.9) - 0.5)
+                           + ACID_WOB * sin(t * 3.0 + fi * 2.0));
+        ca = hsv(hueA, ACID_SAT, ACID_V_FLOOR + ACID_V_GAIN * glow);
+        cb = hsv(fract(hueA + HUE_COMPLEMENT), ACID_DARK_SAT,
+                 ACID_DARK_FLOOR + 0.05 * glow);
+        glowCol = hsv(hueA, ACID_GLOW_SAT, 1.0);
+        glowBoost = ACID_GLOW_BOOST;
+    } else if (u_scheme > 2.5 && u_scheme < 3.5) {
+        // TIE-DYE: dye folds — hue swirls along the stripe-normal with
+        // 3 hot lots, warped by the stripe fbm so folds are organic
+        float foldPos = axisPos.x * TIEDYE_SWIRL + v * 4.0
+                        + t * 0.15;
+        float lot = fract(floor(hash11(fi * 5.1 + u_seed) * 3.0)
+                          / 3.0 + 0.001);
+        float lotHue = fract(u_hueRoll + lot * TIEDYE_SPREAD * 3.0);
+        float hueA = fract(lotHue
+                           + TIEDYE_SPREAD
+                             * sin(foldPos * 3.14159) * 0.5);
+        ca = hsv(hueA, TIEDYE_SAT, TIEDYE_V_FLOOR + TIEDYE_V_GAIN * glow);
+        cb = hsv(fract(hueA + TIEDYE_SPREAD), TIEDYE_SAT,
+                 0.25 + 0.2 * glow);
+        glowCol = hsv(lotHue, 1.0, 1.0);
+    } else if (u_scheme > 3.5) {
+        // OIL-SLICK: iridescent thin-film rainbow crawling over a
+        // dark base — hue from high-frequency x bands plus sheen crawl
+        float film = fract(axisPos.x * OIL_BANDS
+                           + v * 2.0 + t * OIL_HUE_RATE);
+        float hueA = fract(film + u_hueRoll);
+        ca = hsv(hueA, OIL_SAT, OIL_V_FLOOR + OIL_V_GAIN * glow);
+        cb = hsv(fract(hueA + 0.1), OIL_SAT * 0.8,
+                 OIL_DARK * (0.6 + 0.4 * glow));
+        glowCol = hsv(fract(hueA + 0.5), 0.9, 1.0);
+    } else {
+        // original two-tone: SOLID (uniform) / GRADIENT (sweep across x)
+        float hueP = fract(hueBase
+                           + max(u_scheme, 0.0) * uv.x * GRADIENT_SWEEP);
+        ca = hsv(hueP, CA_SAT, CA_V_FLOOR + CA_V_GAIN * glow);
+        cb = hsv(fract(hueP + HUE_COMPLEMENT), CB_SAT,
+                 CB_V_FLOOR + CB_V_GAIN * glow);
+        glowCol = hsv(fract(u_hueRoll
+                            + hash11(floor(t / GLOW_SEG) * GLOW_STRIDE
+                                    + u_seed)),
+                      GLOW_SAT, 1.0);
+    }
     vec3 sc = mix(cb, ca, tone);
 
     float edge = smoothstep(EDGE_LO, EDGE_CORE, gate)
@@ -315,15 +462,18 @@ void main() {
     // breathing brightness rides R (smooth, capped)
     sc *= PULSE_FLOOR + PULSE_GAIN * u_pulse + PULSE_RMS * u_rms;
 
-    // volume glow on DARK regions: hue re-rolls every GLOW_SEG s
-    float glowSeg = floor(t / GLOW_SEG);
-    float gh0 = hash11(glowSeg * GLOW_STRIDE + u_seed);
-    float gh1 = hash11((glowSeg + 1.0) * GLOW_STRIDE + u_seed);
-    float gb = smoothstep(GLOW_BLEND, GLOW_SEG, mod(t, GLOW_SEG));
-    float glowHue = fract(mix(gh0, gh1, gb));
-    vec3 glowCol = hsv(glowHue, GLOW_SAT, 1.0);
+    // volume glow on DARK regions (colour set by the W family above;
+    // original families keep the timed re-roll blend)
+    if (u_scheme < 0.5 || u_scheme > 1.5) {
+        float glowSeg = floor(t / GLOW_SEG);
+        float gh0 = hash11(glowSeg * GLOW_STRIDE + u_seed);
+        float gh1 = hash11((glowSeg + 1.0) * GLOW_STRIDE + u_seed);
+        float gb = smoothstep(GLOW_BLEND, GLOW_SEG, mod(t, GLOW_SEG));
+        glowCol = hsv(fract(mix(gh0, gh1, gb)), GLOW_SAT, 1.0);
+    }
     float dark = 1.0 - tone;
     sc += glowCol * dark * (GLOW_FLOOR + GLOW_GAIN * u_pulse)
+        * glowBoost
         * (GLOW_RMS_FLOOR + GLOW_RMS_GAIN * u_rms);
 
     frag = vec4(clamp(sc, vec3(0.0), vec3(0.92)), 1.0);
@@ -345,21 +495,30 @@ class PlasmaTideScene(Scene):
         self.hue_roll = random.random()
 
     def action_recolor(self, app):
-        self.scheme = (SCHEME_GRADIENT if self.scheme == SCHEME_SOLID
-                       else SCHEME_SOLID)
+        # cycle SOLID -> GRADIENT -> ACID -> TIE-DYE -> OIL-SLICK,
+        # re-rolling the hue base each press for a fresh family pick
+        nxt = {SCHEME_SOLID: SCHEME_GRADIENT,
+               SCHEME_GRADIENT: SCHEME_ACID,
+               SCHEME_ACID: SCHEME_TIEDYE,
+               SCHEME_TIEDYE: SCHEME_OIL,
+               SCHEME_OIL: SCHEME_SOLID}
+        self.scheme = nxt[self.scheme]
         self.hue_roll = random.random()
 
     def action_slot_label(self, slot):
         if slot == 1:
-            return "RECOLOR: %s" % ("GRADIENT"
-                                    if self.scheme == SCHEME_GRADIENT
-                                    else "SOLID")
+            names = {SCHEME_SOLID: "SOLID", SCHEME_GRADIENT: "GRADIENT",
+                     SCHEME_ACID: "ACID", SCHEME_TIEDYE: "TIE-DYE",
+                     SCHEME_OIL: "OIL-SLICK"}
+            return names[self.scheme]
         return "-"
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
-        q = int(round(app.mode_value(0))) % len(ROLL_PRESETS)
-        self._set(prog, "u_roll", ROLL_PRESETS[q])
+        q = int(round(app.mode_value(0))) % len(FLOW_PRESETS)
+        self._set(prog, "u_flowDir", FLOW_PRESETS[q])
+        self._set(prog, "u_roll",
+                  ROLL_PRESETS[min(q, len(ROLL_PRESETS) - 1)])
         e = int(round(app.mode_value(2))) % len(WAVY_PRESETS)
         self._set(prog, "u_wavy", WAVY_PRESETS[e])
         r = int(round(app.mode_value(3))) % len(PULSE_PRESETS)

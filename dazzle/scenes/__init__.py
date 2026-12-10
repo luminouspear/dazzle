@@ -61,7 +61,7 @@ _PROBLEMS = []      # (scene_id, [problems]) collected during the scan
 
 def _scan_module(mod, source_name):
     """Register every Scene subclass with a scene_id in `mod`."""
-    for _attr in vars(mod).values():
+    for _attr in list(vars(mod).values()):
         if (isinstance(_attr, type)
                 and issubclass(_attr, Scene)
                 and getattr(_attr, "scene_id", None)

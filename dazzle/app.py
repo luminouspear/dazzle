@@ -874,6 +874,13 @@ class App:
         if not hasattr(self, "_perf"):
             self._perf = {}
         self.last_dt = dt
+        # ---- frame-time ring (microstutter instrument; see
+        # glmonitor.report_frame_times) — O(1) per frame
+        try:
+            from .glmonitor import record_frame as _rf
+            _rf(dt)
+        except Exception:
+            pass
         # ---- benchmark sweep (--bench / DAZZLE_BENCH env): steps the
         # scene tour before this frame is rendered; dt of THIS frame
         # belongs to the scene loaded last step, so step() runs first
@@ -959,7 +966,13 @@ class App:
             if now_mono - getattr(self, "_glmon_last", 0.0) > 300.0:
                 self._glmon_last = now_mono
                 try:
-                    from .glmonitor import sample as _glmon_sample
+                    from .glmonitor import (sample as _glmon_sample,
+                                            report_frame_times as _rft)
+                    # frame times FIRST (covers the last ~10 s),
+                    # then the (heavier) gc-walk sample
+                    _rft("idx=%d %s" % (self.vis_index,
+                                        getattr(self.vis, "get",
+                                                lambda *_: "")("name", "?")))
                     self._glmon_prev = _glmon_sample(
                         "idx=%d %s" % (self.vis_index,
                                        getattr(self.vis, "get", lambda *_: "")
@@ -1167,6 +1180,13 @@ class App:
             except Exception:
                 traceback.print_exc()
                 print("!! screenshot failed — continuing", flush=True)
+            # The readback can leave a sticky GL error (0x1282 on some
+            # drivers when reading the screen target); drain it here so
+            # the fault doesn't surface at the first pyglet text draw
+            # below (toast/HUD) as a misleading traceback.
+            for _ in range(8):
+                if self.ctx.error is None:
+                    break
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
         elif self.editor_open:
@@ -1189,22 +1209,30 @@ class App:
             self._menu_rect = None
         if not self.list_open:
             # toast only when the HUD is visible: stray text on clean
-            # artwork is worse than no confirmation
+            # artwork is worse than no confirmation. Capture BEFORE the
+            # toast pass: toasts (including "SCREENSHOT SAVED" from a
+            # previous shot, and any toast set by the shot itself) must
+            # never be baked into the image.
             if self.show_hud:
+                if self._screenshot_requested:
+                    self._screenshot_requested = False
+                    self._screenshot_last = time.monotonic()
+                    try:
+                        screenshots_mod.take_screenshot(self)
+                    except Exception:
+                        traceback.print_exc()
+                        print("!! screenshot failed — continuing",
+                              flush=True)
+                    # Same drain rationale as the HUD-off branch above:
+                    # clear any sticky error the readback raised before
+                    # draw_toast makes the next checked GL call.
+                    for _ in range(8):
+                        if self.ctx.error is None:
+                            break
                 self.overlays.draw_toast(self)
-        # ---- screenshot (Ctrl+S / Cmd+S): captured after overlays so
-        # the shot matches what's presented. Capture point follows the
-        # HUD state: with show_hud on, overlays are composited and the
-        # shot includes them; with show_hud off, the shot is clean
-        # artwork only (no HUD/clock/toast baked in).
-        if self._screenshot_requested:
-            self._screenshot_requested = False
-            self._screenshot_last = time.monotonic()
-            try:
-                screenshots_mod.take_screenshot(self)
-            except Exception:
-                traceback.print_exc()
-                print("!! screenshot failed — continuing", flush=True)
+        # ---- screenshot capture is complete (HUD on: before the toast
+        # pass above; HUD off: before overlays drew at all). Toasts and
+        # overlay text are never baked into shots.
         # ---- mirror windows: expose the presented frame ----
         self.last_present_tex = present_fbo.color_attachments[0]
         # first frame drawn: dismiss the launch splash
@@ -1242,8 +1270,26 @@ def run():
         print("Removed %d stale builtin visualization file(s)." % removed)
 
     app = App()
-    app.win.set_visible(True)
 
+    # Show the launch splash (dazzle logo, primary monitor) while
+    # warm-up runs. The window itself stays HIDDEN (see note below)
+    # until reconcile_window reveals it after the deferred monitor
+    # move + first real render — the splash is what the user sees in
+    # that window instead of a white rectangle. splash_show() is
+    # Windows-only (win32/GDI layered window) and self-guards on
+    # other platforms. Dismissal happens on the first drawn frame
+    # (render() -> splash_dismiss()).
+    try:
+        from .windowing import splash_show
+        splash_show()
+    except Exception as e:
+        print("[diag] splash unavailable: %s" % e)
+
+    # NOTE: run() must NOT call app.win.set_visible(True) here. The
+    # window is created hidden by create_window(); reconcile_window
+    # performs the deferred monitor move and reveals it afterwards.
+    # Revealing earlier shows an unpositioned, unrendered white
+    # window during warm-up (regression observed 2026-12-11).
 
     # warm-up: compile every scene program up front, one at a time,
     # with markers — a driver stall points at a named scene instead
@@ -1272,7 +1318,7 @@ def run():
             print("filter warmup FAILED for %s: %s" % (fname, e), flush=True)
 
     app.load_index(app.vis_index, reseed=True)
-    app.win.set_visible(True)
+    # (reveal stays in reconcile_window — see note above)
 
     # ---- benchmark sweep (--bench / DAZZLE_BENCH env): after the
     # initial load so the runner starts from a clean known state.
@@ -1391,7 +1437,20 @@ def run():
                 time.sleep(1.0)
                 with _hb_lock:
                     stale = time.monotonic() - _hb["t"]
-                if stale > 5.0 and time.monotonic() - last_dump > 30.0:
+                # Grace period: stalls RIGHT AFTER a window/display
+                # geometry change are usually the driver settling a
+                # fullscreen/mode transition (observed: 5s stall
+                # blocked in wglSwapBuffers on a manual-fullscreen
+                # entry to a second monitor). The app marks every
+                # move/resize via note_window_changed; dump no stacks
+                # within 8s of one, and only force-exit after double
+                # the usual threshold. A genuinely wedged loop that
+                # never issued a geometry change is unaffected.
+                geom_age = time.monotonic() - \
+                    app.win_geom.get("last_change", 0.0)
+                grace = geom_age < 8.0
+                if stale > 5.0 and not grace \
+                        and time.monotonic() - last_dump > 30.0:
                     last_dump = time.monotonic()
                     print("[watchdog] render loop stalled %.0fs — "
                           "dumping all thread stacks:" % stale,
@@ -1401,7 +1460,7 @@ def run():
                 # recovery in sight. Bail out hard (and clean up the
                 # audio worker) instead of hanging until a manual
                 # Ctrl+C — critical for unattended --bench runs.
-                if stale > 15.0:
+                if stale > (30.0 if grace else 15.0):
                     print("[watchdog] stall exceeded 15s — forcing "
                           "exit (audio worker cleanup).", flush=True)
                     try:

@@ -30,20 +30,20 @@ rem current Windows 11). Matches any process whose executable lives
 rem inside THIS dazzle checkout: the app itself AND orphaned audio
 rem workers spawned from .venv - both lock .venv files. Unrelated
 rem python processes elsewhere are never matched.
+rem LOOPED: one enumeration can miss a process (Path query fails
+rem transiently, or a spawn child registers late) - observed when two
+rem dazzle processes existed but only one was found. Kill, re-enumerate,
+rem repeat until clean (max 3 rounds).
+set ATTEMPT=0
+
+:process_round
+set /a ATTEMPT+=1
 set RUNNING_PIDS=
 for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith('%CD%', 'OrdinalIgnoreCase') } | Select-Object -ExpandProperty Id" 2^>nul`) do (
     call :collect_pid %%P
 )
 
-if defined RUNNING_PIDS goto offer_kill
-echo No running dazzle processes found.
-goto check_venv
-
-:collect_pid
-set RUNNING_PIDS=%RUNNING_PIDS% %1
-goto :eof
-
-:offer_kill
+if not defined RUNNING_PIDS goto check_venv
 echo Running dazzle process(es) found:%RUNNING_PIDS%
 choice /c YN /m "Close them now"
 if errorlevel 2 goto check_venv
@@ -51,13 +51,22 @@ for %%P in (%RUNNING_PIDS%) do taskkill /pid %%P /f /t >nul 2>&1
 rem /t kills child trees too (audio workers are children).
 timeout /t 2 /nobreak >nul
 echo Closed.
+if %ATTEMPT% lss 3 goto process_round
+echo NOTE: processes may still be spawning - continuing anyway.
 
 :check_venv
-rem ---- 2) remove the virtualenv ----
+rem ---- 2) remove the virtualenv (retry — locks can linger briefly) --
 if not exist ".venv" goto no_venv
 echo Removing .venv ...
-rd /s /q ".venv"
+rd /s /q ".venv" 2>nul
+if not exist ".venv" goto venv_ok
+timeout /t 2 /nobreak >nul
+rd /s /q ".venv" 2>nul
+if not exist ".venv" goto venv_ok
+timeout /t 3 /nobreak >nul
+rd /s /q ".venv" 2>nul
 if exist ".venv" goto venv_fail
+:venv_ok
 echo Virtualenv removed.
 goto ask_pycache
 

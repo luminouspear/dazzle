@@ -1421,6 +1421,14 @@ def reconcile_window(app):
                     lambda dt2: _focus_hwnd(hwnd), 1.0)
 
         pyglet.clock.schedule_once(_apply_move, 0.25)
+    elif not app.win.visible:
+        # NO deferred move (non-Windows, or monitor unresolved):
+        # nothing else will reveal the window — run() no longer calls
+        # set_visible(True) (that regressed to showing the unready
+        # white window during warm-up). Reveal here at the first
+        # reconciled, rendered frame instead.
+        app.win.set_visible(True)
+        print("[diag] window revealed (no deferred move)")
 
     try:
         pos = tuple(app.win.get_location())

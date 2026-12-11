@@ -468,7 +468,9 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     source_is_mic = False     # published in slot SOURCE_SLOT
     adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
     floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
-    rel_med = 1.0               # anti-peg: recent typical rel level
+    rel_own = np.ones(N_GROUPS, dtype=np.float64)
+    # per-band own-history normalizer (option B): EMA of each band's
+    # rel; replaces the single cross-band rel_med tracker
     peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
     loud_env = 0.0              # slow loudness envelope (tier input)
     helper = _find_mac_helper()
@@ -483,7 +485,7 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
         nonlocal ring, groups, beat, bass_hist, gain, grp_avg
         nonlocal silent_since, silent_reported, silent_loud_run
         nonlocal last_warn_time, dbg_last, source_is_mic
-        nonlocal adaptive, floor, gated_run, rel_med, peg_pull, loud_env
+        nonlocal adaptive, floor, gated_run, rel_own, peg_pull, loud_env
         ring.extend(mono)
         buf = np.asarray(ring, dtype=np.float32)
         if len(buf) < FFT_SIZE:
@@ -574,13 +576,35 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                 grp_avg[gi] += (lv - grp_avg[gi]) * a_alpha
                 grp_avg[gi] = max(grp_avg[gi], AVG_FLOOR)
             rel = raw / grp_avg
-            # anti-peg: renormalize by recent typical rel so a loud
-            # dynamic source keeps its dynamics instead of pegging
-            rel_med += (float(np.median(rel)) - rel_med) \
-                * REL_PEG_MEDIAN_ALPHA
-            divisor = max(rel_med, 1.0) ** REL_PEG_EXP
-            adj = np.tanh((rel / divisor)
-                          * (REL_SCALAR * a_scale) * g_eff)
+            # PER-BAND OWN-HISTORY NORMALIZATION (option B, 2026-12-11):
+            # each band is divided by ITS OWN recent typical rel level,
+            # so the bars show relative-to-itself variation. Previously
+            # the divisor was a single cross-band median — loud mastered
+            # music pushed every band past tanh's knee simultaneously
+            # (all bars pegged at 1.0, variation destroyed; the
+            # screenshot-reported failure). Now a band that is
+            # consistently loud shows its own dynamics against its own
+            # baseline instead of saturating. Intensity is discarded,
+            # dynamics kept — matching the loudness-tier design goal.
+            # REL_PEG_MEDIAN_ALPHA intentionally reused as the tracker
+            # alpha: same tracking horizon as grp_avg, so rel_own
+            # hovers at the band's recent typical rel and
+            # rel/rel_own oscillates around ~1 for typical content.
+            # RE-CENTERED DRIVE: after own-history division the ratio
+            # is ~1.0, so the tanh argument is remapped — ratio 1.0
+            # sits at REL_OWN_BIAS, and relative musical variation is
+            # amplified by REL_OWN_SLOPE before the soft clip. This
+            # restores a working knee: swells push toward 1.0, lulls
+            # fall toward the floor, per band, regardless of absolute
+            # loudness. (First-cut bug, caught in simulation: keeping
+            # the old REL_SCALAR drive left tanh on its flat mid-
+            # section AND deadlocked peg_pull — post-pull bars never
+            # re-registered as pegged, so the pull never relaxed.)
+            rel_own += (rel - rel_own) * REL_PEG_MEDIAN_ALPHA
+            ratio = rel / np.maximum(rel_own, AVG_FLOOR * 10.0)
+            adj = np.tanh((ratio - 1.0) * REL_OWN_SLOPE
+                          + REL_OWN_BIAS)
+            adj = np.clip(adj, 0.0, 1.0)
             # ALL-BANDS-PEGGED pull-down: biased against the wall
             # state. Ramp while every band is pegged; relax fast when
             # any band shows variation.
@@ -774,9 +798,30 @@ _PS_REAP = (
     " }"
 )
 
+# Same sweep, extended: ALSO kill fork-children whose parent is a
+# GIVEN pid (used at shutdown — the caller is exiting, so its own
+# still-alive children are orphans-in-waiting; the plain sweep's
+# parent-alive rule would skip them and leak the worker).
+_PS_REAP_OWN = (
+    "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" |"
+    " Where-Object { $_.CommandLine -like '*--multiprocessing-fork*' } |"
+    " ForEach-Object {"
+    "  $p=$_;"
+    "  $par=Get-CimInstance Win32_Process -Filter \"ProcessId=$($p.ParentProcessId)\";"
+    "  $bad = $false;"
+    "  if (-not $par) { $bad = $true };"
+    "  elseif ($par.ProcessId -eq %d) { $bad = $true };"
+    "  elseif ($par.CommandLine -notmatch 'dazzle|main\\.py|multiprocessing')"
+    "           { $bad = $true };"
+    "  if ($bad) { Stop-Process -Id $p.ProcessId -Force"
+    "                      -ErrorAction SilentlyContinue;"
+    "              Write-Output $p.ProcessId }"
+    " }"
+)
 
-def reap_orphan_workers(timeout=30.0):
-    """Kill leftover dazzle multiprocessing-fork children whose parent
+
+def reap_orphan_workers(timeout=30.0, own_pid=None):
+    r"""Kill leftover dazzle multiprocessing-fork children whose parent
     no longer exists. A previous session that crashed or was killed
     leaves its capture child alive forever: silent, invisible, holding
     the loopback endpoint, and accumulating across launches (seen in
@@ -786,15 +831,25 @@ def reap_orphan_workers(timeout=30.0):
     whose parent is DEAD are killed — anything whose parent is alive
     belongs to a running instance (possibly this one). Never raises.
     `timeout` bounds the PowerShell/WMIC calls — shutdown passes a
-    short one so Ctrl+C isn't held hostage by a slow CIM query."""
+    short one so Ctrl+C isn't held hostage by a slow CIM query.
+    `own_pid`: during OUR shutdown, children whose parent is this
+    very process are orphans-in-waiting (the process is exiting);
+    kill them too. Without this, a worker that survived _kill_process
+    is skipped by the parent-alive rule and outlives the session —
+    the observed 'lingering process after Ctrl+C' bug."""
     killed = 0
     pids = []
     try:
         if not sys.platform.startswith("win"):
             return 0
+        ps_cmd = _PS_REAP
+        if own_pid:
+            # also reap our OWN fork-children: we are about to exit,
+            # so anything still pointing at us is an orphan-in-waiting
+            ps_cmd = _PS_REAP_OWN % own_pid
         out = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive",
-             "-Command", _PS_REAP],
+             "-Command", ps_cmd],
             capture_output=True, text=True, timeout=timeout,
             creationflags=_CREATE_NO_WINDOW)
         for tok in (out.stdout or "").split():
@@ -1102,7 +1157,18 @@ MIC_SILENCE_HOLD = 10           # consecutive gated blocks before the
 # recent norm drives the bars — intensity discarded, dynamics kept.
 # The exponent softens the effect (1.0 = full normalization).
 REL_PEG_MEDIAN_ALPHA = 0.02     # EMA speed of the rel level tracker
-REL_PEG_EXP = 0.5               # divisor = rel_median^EXP
+REL_PEG_EXP = 0.5               # (retired: was divisor exponent)
+
+# ---- per-band own-history normalization (option B, 2026-12-11) ----
+# Each band is divided by its OWN recent typical rel level, then the
+# ratio is re-centered: ratio 1.0 (typical) maps to REL_OWN_BIAS on
+# the bar, and relative variation is amplified by REL_OWN_SLOPE
+# before the tanh soft clip. Loud mastered music can no longer peg
+# all bars — intensity is discarded, dynamics kept.
+REL_OWN_SLOPE = 2.6             # bar swing per unit of relative change
+                                # (raised from 2.2 after listen test:
+                                # "a liiitle more dynamism")
+REL_OWN_BIAS = 0.62             # bar height for "at its own average"
 
 # ---- all-bands-peaked pull-down ----
 # If ALL 5 groups are pegged at once (the solid peaked-out wall
@@ -1372,7 +1438,9 @@ def _capture_worker(device_substr, shared, worker_settings=None):
     centroid = flux = 0.0
     adaptive = _AdaptiveNorm()  # adaptive responsiveness supervisor
     floor = _NoiseFloor()       # mic ambient-floor learner (mic mode)
-    rel_med = 1.0               # anti-peg: recent typical rel level
+    rel_own = np.ones(N_GROUPS, dtype=np.float64)
+    # per-band own-history normalizer (option B): EMA of each band's
+    # rel; replaces the single cross-band rel_med tracker
     peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
     loud_env = 0.0              # slow loudness envelope (tier input)
 
@@ -1481,7 +1549,7 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             nonlocal last_warn_time, dbg_last
             nonlocal bal_smooth, prev_mag
             nonlocal l_rms, r_rms, corr, side_rms, centroid, flux
-            nonlocal adaptive, floor, rel_med, peg_pull, loud_env
+            nonlocal adaptive, floor, rel_own, peg_pull, loud_env
 
             ring.extend(mono)
 
@@ -1614,13 +1682,17 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                         grp_avg[gj] = max(grp_avg[gj],
                                           AVG_FLOOR)
                     rel = raw / grp_avg
-                    # anti-peg (see thread-mode note)
-                    rel_med += (float(np.median(rel)) - rel_med) \
-                        * REL_PEG_MEDIAN_ALPHA
-                    divisor = max(rel_med, 1.0) ** REL_PEG_EXP
-                    adj = np.tanh((rel / divisor)
-                                  * (REL_SCALAR * a_scale)
-                                  * g_eff_arr)
+                    # PER-BAND OWN-HISTORY NORMALIZATION (option B, see
+                    # thread-mode note in _feed): re-centered per-band
+                    # drive — ratio 1.0 at REL_OWN_BIAS, variation
+                    # scaled by REL_OWN_SLOPE (see thread-mode note
+                    # for the first-cut bug this supersedes).
+                    rel_own += (rel - rel_own) * REL_PEG_MEDIAN_ALPHA
+                    ratio = rel / np.maximum(rel_own,
+                                             AVG_FLOOR * 10.0)
+                    adj = np.tanh((ratio - 1.0) * REL_OWN_SLOPE
+                                  + REL_OWN_BIAS)
+                    adj = np.clip(adj, 0.0, 1.0)
                     # ALL-BANDS-PEGGED pull-down (see thread-mode note)
                     if bool(np.all(adj >= PEG_PEG_THRESHOLD)):
                         peg_pull = min(peg_pull + PEG_PULL_RISE,
@@ -2138,7 +2210,13 @@ class AudioTap:
         p = self.proc
         self.proc = None
         _kill_process(p)
-        reap_orphan_workers(timeout=3.0)
+        # own_pid: we ARE shutting down — any fork-child still pointing
+        # at us is an orphan-in-waiting. _kill_process handles the
+        # healthy case; this backstop catches a worker that ignored
+        # terminate() (device mid-reconnect, kernel call) so it can
+        # never outlive the session. Belt and braces vs the plain
+        # reaper, whose parent-alive rule would skip it.
+        reap_orphan_workers(timeout=3.0, own_pid=os.getpid())
 
     @staticmethod
     def _zero_data():

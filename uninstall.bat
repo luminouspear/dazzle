@@ -3,14 +3,16 @@ rem uninstall.bat - reverses install.bat for dazzle on Windows.
 rem
 rem install.bat creates only: the .venv folder (deps live inside it)
 rem and, at app runtime, per-user data under
-rem     %LOCALAPPDATA%\dazzle  and/or  %USERPROFILE%\.local\share\dazzle
+rem     %USERPROFILE%\.local\share\dazzle
 rem (settings.json, scene_settings.json, saved visualizations,
-rem screenshots). Nothing is written to the registry, Program Files,
-rem or the Start Menu, so there is nothing to unregister.
+rem screenshots). Frozen exe builds keep data beside the executable.
+rem Nothing is written to the registry, Program Files, or the Start
+rem Menu, so there is nothing to unregister.
 rem
-rem This script: 1) closes a running dazzle, 2) removes .venv,
-rem 3) optionally removes cached bytecode, 4) optionally removes
-rem per-user data. Flat goto-style like install.bat.
+rem This script: 1) closes running dazzle processes (with permission),
+rem 2) removes .venv, 3) optionally removes cached bytecode,
+rem 4) optionally removes per-user data. Flat goto-style like
+rem install.bat.
 
 setlocal
 cd /d "%~dp0"
@@ -19,26 +21,35 @@ echo dazzle uninstaller
 echo ==================
 echo This will remove the virtualenv (.venv) created by install.bat.
 echo Your source code and .json scene files are NOT touched unless
-rem you answer yes to the data-removal questions below.
+echo you answer yes to the data-removal questions below.
 echo.
 
-rem ---- 1) close a running dazzle, if any ----
-rem Matches only python processes whose command line runs dazzle's
-rem main.py, so unrelated python work is never killed.
-set FOUND_RUNNING=0
-for /f "tokens=*" %%P in ('wmic process where "name='python.exe'" get ProcessId,CommandLine /format:list 2^>nul ^| findstr /i "dazzle"') do (
-    set FOUND_RUNNING=1
+rem ---- 1) find running dazzle processes, offer to close them ----
+rem Detection via PowerShell Get-Process Path (wmic is removed on
+rem current Windows 11). Matches any process whose executable lives
+rem inside THIS dazzle checkout: the app itself AND orphaned audio
+rem workers spawned from .venv - both lock .venv files. Unrelated
+rem python processes elsewhere are never matched.
+set RUNNING_PIDS=
+for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith('%CD%', 'OrdinalIgnoreCase') } | Select-Object -ExpandProperty Id" 2^>nul`) do (
+    call :collect_pid %%P
 )
-if "%FOUND_RUNNING%"=="1" goto kill_running
+
+if defined RUNNING_PIDS goto offer_kill
+echo No running dazzle processes found.
 goto check_venv
 
-:kill_running
-echo A dazzle process appears to be running.
-choice /c YN /m "Close it now"
+:collect_pid
+set RUNNING_PIDS=%RUNNING_PIDS% %1
+goto :eof
+
+:offer_kill
+echo Running dazzle process(es) found:%RUNNING_PIDS%
+choice /c YN /m "Close them now"
 if errorlevel 2 goto check_venv
-for /f "tokens=2 delims=," %%P in ('wmic process where "name='python.exe'" get ProcessId,CommandLine /format:csv 2^>nul ^| findstr /i "dazzle"') do (
-    taskkill /pid %%P /f >nul 2>&1
-)
+for %%P in (%RUNNING_PIDS%) do taskkill /pid %%P /f /t >nul 2>&1
+rem /t kills child trees too (audio workers are children).
+timeout /t 2 /nobreak >nul
 echo Closed.
 
 :check_venv

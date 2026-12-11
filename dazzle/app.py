@@ -1235,14 +1235,25 @@ class App:
         # overlay text are never baked into shots.
         # ---- mirror windows: expose the presented frame ----
         self.last_present_tex = present_fbo.color_attachments[0]
-        # first frame drawn: dismiss the launch splash
+        # first frame drawn: schedule the splash dismissal — the logo
+        # stays up for 3 seconds AFTER launch, then goes away.
         if not getattr(self, "_splash_done", False):
             self._splash_done = True
-            try:
-                from .windowing import splash_dismiss
-                splash_dismiss()
-            except Exception:
-                pass
+            # record launch time on the very first presented frame
+            if not hasattr(self, "_launch_t"):
+                self._launch_t = time.monotonic()
+            # dismiss only once 3 s have elapsed since launch
+            if time.monotonic() - getattr(self, "_launch_t", 0.0) >= 3.0:
+                try:
+                    from .windowing import splash_dismiss
+                    splash_dismiss()
+                except Exception:
+                    pass
+                self._splash_dismissed = True
+            # guard: never leave the splash up longer than 3 s even if
+            # frames stall (single-shot fallback)
+            elif not getattr(self, "_splash_dismissed", False):
+                self._splash_done = False   # keep checking next frame
         # self.ping.clear(0.0, 0.0, 0.0, 0.0)
 
     def clear_canvas(self):

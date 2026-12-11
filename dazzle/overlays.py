@@ -609,7 +609,9 @@ class Overlays:
     def _hud_eq_lines(self, app, vals):
         from .constants import N_GROUPS, OPTIONS
         lines = []
-        for i in range(N_GROUPS):
+        # reversed so HIGH reads at the TOP of the on-screen list,
+        # LOW at the bottom (physical-speaker mental model)
+        for i in reversed(range(N_GROUPS)):
             frozen = " FROZEN" if app.band.freeze[i] else ""
             opt_line = ""
             if i == app.band.sel_band:
@@ -658,7 +660,9 @@ class Overlays:
 
         if show_eq:
             lines.append("CHANNEL LEVELS")
-            for i in range(N_GROUPS):
+            # reversed so HIGH reads at the TOP of the on-screen list,
+            # LOW at the bottom (physical-speaker mental model)
+            for i in reversed(range(N_GROUPS)):
                 lines.append("%-8s %s" %
                              (CHANNEL_NAMES[i],
                               self._bar(app.channel_levels[i])))

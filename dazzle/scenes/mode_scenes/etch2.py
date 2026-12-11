@@ -20,7 +20,8 @@
 #   W COLOR  — BAND MAP / MONO GREEN / SINGLE TONE / RANDOM
 #   E BACK   — (unused slot; kept for layout)
 #   R JAG    — STRAIGHT / FAINT / LIGHT / LIVELY / SEISMO
-#   T TRAIL  — INFINITE (paper never fades) / SHORT / MEDIUM / LONG
+#   T TRAIL  — INFINITE (paper persists ~3 min then fades) / SHORT /
+#              MEDIUM / LONG
 #   Y LINES  — 5 / 10 / 20 / 40 / 60 pens
 #
 # User plugins must import absolutely:
@@ -34,9 +35,11 @@ import moderngl
 import numpy as np
 
 NPENS = 60                     # max pens (LINES option caps the count)
-HIST_MAX = 10800               # history samples per pen (30 Hz => 360 s)
+HIST_MAX = 5400                # history samples per pen (30 Hz => 180 s)
 DRAW_STEP = 1.0 / 30.0
 HIST_TELEPORT = 0.15
+PERSIST_S = 180.0                # INFINITE trail persistence cap (was:
+                                 # unbounded; paper now fades over 3 min)
 
 LIFE_S = 30.0
 START_JITTER = 5.0
@@ -649,6 +652,8 @@ class Etch2Scene(Scene):
         wm = getattr(self, "width_mul", 1.0)
         hw = max(LINE_HW * wm, 0.5) / float(h)        # half-width (px)
         trail_s = app.mode_value(4) or 0.0
+        if trail_s <= 0.0:
+            trail_s = PERSIST_S      # INFINITE -> 180 s persistence
         groups = list(app.channel_levels)
         amts = getattr(app, "channel_amounts", [1.0] * 5)
 
@@ -661,7 +666,9 @@ class Etch2Scene(Scene):
                 p.lx = None
 
         # TRAIL fade: exponential decay so the tail vanishes ~trail_s
-        # behind the head. INFINITE (trail_s == 0): never faded.
+        # behind the head. INFINITE now maps to PERSIST_S (180 s) so
+        # the paper cannot accumulate ink forever (hour-long sessions
+        # were degrading).
         if trail_s > 0.0:
             f = math.exp(-(app.last_dt if app.last_dt > 0 else 1 / 60)
                          / max(trail_s, 0.05))
@@ -682,10 +689,16 @@ class Etch2Scene(Scene):
             if not p.hist:
                 continue
             # new stretch: from last committed sample to the current
-            # interpolated head. Collect history samples after drawn_t.
-            since = [e for e in p.hist if e[0] > p.drawn_t]
+            # interpolated head. Walk BACKWARD from the newest sample
+            # and stop at drawn_t — O(new samples), not O(history).
+            since = []
+            for e in reversed(p.hist):
+                if e[0] <= p.drawn_t:
+                    break
+                since.append(e)
             if not since:
                 continue
+            since.reverse()
             pts_uv = [(e[1], e[2]) for e in since]
             # connect from the previous committed point if there is one
             if p.lx is not None:

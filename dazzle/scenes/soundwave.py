@@ -126,8 +126,6 @@ FRAG_SRC = """
 uniform float u_look;     // 0 waveform / 1 harmonics / 2 mono /
                           // 3 spectrum / 4 oscilloscope
 uniform float u_fill;     // fill mode (E): 0 none / 1 glow / 2 dither
-uniform float u_cshift;   // color-shift mode (T)
-uniform float u_bloom;    // bloom mode (R)
 uniform float u_bend;     // bend style (Y): 0 silky 1 jagged 2 stepped 3 square
 uniform float u_pal;      // palette family index (W): 0..7
 uniform float u_palSeed;  // fresh random seed per palette roll
@@ -615,11 +613,20 @@ class SoundwaveScene(Scene):
         self.pal = (self.pal + 1.0) % PAL_COUNT
         self.pal_seed = random.random()
 
+    def action_slot_label(self, slot):
+        if slot == 1:
+            return "PALETTE: %s" % PALETTE_NAMES[
+                int(round(self.pal)) % len(PALETTE_NAMES)]
+        return "-"
+
     def update_cpu(self, app, vals, dt, now):
         # frame-rate-corrected echo decay, slewed so toggling the
-        # mode fades gracefully instead of snapping
+        # mode fades gracefully instead of snapping. Modes: 0 OFF,
+        # 1 SOFT, 2 HARD, 3 SHIFT (no burst), 4 SOFT+SHIFT,
+        # 5 HARD+SHIFT — burst strength derives from the burst decay
+        # value alone (SHIFT adds palette rotation, bound separately).
         mode = int(round(app.mode_value(3)))
-        mode = min(max(mode, 0), 2)
+        mode = min(max(mode, 0), 5)
         base = ECHO_DECAY[mode]
         target = min(max(base, 0.0), 0.99)
         self.echo_s += (target - self.echo_s) * min(1.0, dt * 8.0)
@@ -631,7 +638,11 @@ class SoundwaveScene(Scene):
         self._set(prog, "u_look", app.mode_value(0))
         self._set(prog, "u_fill", app.mode_value(2))
         self._set(prog, "u_bloom", 0.0)   # retired (slot 3 = ECHO now)
-        self._set(prog, "u_cshift", app.mode_value(4))
+        # slot 3 (R) ECHO: burst strength from decay state; color
+        # shift folded in — SHIFT variants (3..5) rotate the palette
+        self._set(prog, "u_shift",
+                  (app.mode_value(3) >= 3.0) * 0.4)
+        self._set(prog, "u_drift", app.mode_value(4))
         self._set(prog, "u_bend", app.mode_value(5))
         self._set(prog, "u_pal", self.pal)
         self._set(prog, "u_palSeed", self.pal_seed)

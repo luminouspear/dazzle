@@ -18,7 +18,7 @@ APP_NAME = "dazzle"
 try:
     from ._version import APP_VERSION   # stamped from git tag at build time
 except ImportError:
-    APP_VERSION = "1.0.0-alpha"         # dev default: untagged source checkouts
+    APP_VERSION = "1.0.1-alpha"         # dev default: untagged source checkouts
 
 # FROZEN PATH POLICY: in a PyInstaller build __file__ points inside the
 # bundle, so ROOT_DIR is derived from sys.executable there.
@@ -185,22 +185,22 @@ BUILTINS = [
           "params": {"dist": 0.42, "thickness": 0.07, "gain": 5.0}},
          {"band": 4, "type": "ring", "hue": 0.82,
           "params": {"dist": 0.56, "thickness": 0.07, "gain": 5.0}}]},
-    {"name": "Vortex Storm (Classic)", "scene": "vortexstorm",
-     "stem": "vortex_storm",          # historical filename for slot 21
-     "params": {"speed": 1.0, "hue": 0.75, "complexity": 0.5, "glow": 1.0},
-     "warp": {"zoom": 0.97, "spin": 0.0, "pull": 0.004, "hue_rot": 0.0,
-              "kaleido": 0.0},
-     "parts": [
-         {"band": 0, "type": "core", "hue": 0.00,
-          "params": {"radius": 8.0, "gain": 5.0}},
-         {"band": 1, "type": "streaks", "hue": 0.40,
-          "params": {"count": 14.0, "sharpness": 4.0, "gain": 5.0}},
-         {"band": 2, "type": "spiral", "hue": 0.60,
-          "params": {"arms": 3.0, "tightness": 5.0, "gain": 5.0}},
-         {"band": 3, "type": "shell", "hue": 0.80,
-          "params": {"dist": 0.55, "thickness": 0.08, "gain": 5.0}},
-         {"band": 4, "type": "sparks", "hue": 0.00,
-          "params": {"density": 0.98, "gain": 5.0}}]},
+    # {"name": "Vortex Storm (Classic)", "scene": "vortexstorm",
+    #  "stem": "vortex_storm",          # historical filename for slot 21
+    #  "params": {"speed": 1.0, "hue": 0.75, "complexity": 0.5, "glow": 1.0},
+    #  "warp": {"zoom": 0.97, "spin": 0.0, "pull": 0.004, "hue_rot": 0.0,
+    #           "kaleido": 0.0},
+    #  "parts": [
+    #      {"band": 0, "type": "core", "hue": 0.00,
+    #       "params": {"radius": 8.0, "gain": 5.0}},
+    #      {"band": 1, "type": "streaks", "hue": 0.40,
+    #       "params": {"count": 14.0, "sharpness": 4.0, "gain": 5.0}},
+    #      {"band": 2, "type": "spiral", "hue": 0.60,
+    #       "params": {"arms": 3.0, "tightness": 5.0, "gain": 5.0}},
+    #      {"band": 3, "type": "shell", "hue": 0.80,
+    #       "params": {"dist": 0.55, "thickness": 0.08, "gain": 5.0}},
+    #      {"band": 4, "type": "sparks", "hue": 0.00,
+    #       "params": {"density": 0.98, "gain": 5.0}}]},
     {"name": "Black Hole", "scene": "blackhole",
      "stem": "black_hole",
      "params": {"speed": 0.8, "hue": 0.62, "complexity": 0.5, "glow": 1.0}},

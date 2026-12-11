@@ -955,6 +955,18 @@ class App:
             self._poll_last = now_mono
             reconcile_window(self)
             self.poll_hot_reload()
+            # ---- GL/resource soak monitoring (5-minute cadence) ----
+            if now_mono - getattr(self, "_glmon_last", 0.0) > 300.0:
+                self._glmon_last = now_mono
+                try:
+                    from .glmonitor import sample as _glmon_sample
+                    self._glmon_prev = _glmon_sample(
+                        "idx=%d %s" % (self.vis_index,
+                                       getattr(self.vis, "get", lambda *_: "")
+                                       ("name", "?")),
+                        ctx=self.ctx)
+                except Exception:
+                    pass
         # self.update_lyrics()
 
         if self.confirm_quit and time.monotonic() - self.confirm_stamp > 5.0:
@@ -1143,6 +1155,18 @@ class App:
                 break
 
         # (pre-overlay capture retired; live capture runs after overlays)
+        # Screenshot capture point: with show_hud ON, capture AFTER the
+        # overlay pass below (shot matches what's presented, HUD in).
+        # With show_hud OFF, capture NOW, before any overlay text
+        # (clock/confirm/editor) draws — clean artwork only.
+        if self._screenshot_requested and not self.show_hud:
+            self._screenshot_requested = False
+            self._screenshot_last = time.monotonic()
+            try:
+                screenshots_mod.take_screenshot(self)
+            except Exception:
+                traceback.print_exc()
+                print("!! screenshot failed — continuing", flush=True)
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
         elif self.editor_open:
@@ -1168,9 +1192,11 @@ class App:
             # artwork is worse than no confirmation
             if self.show_hud:
                 self.overlays.draw_toast(self)
-        # ---- screenshot (Ctrl+S / Cmd+S): the screen now holds the
-        # fully composited frame (scene + filter + HUD/clock/toast
-        # overlays), so the shot matches what's presented.
+        # ---- screenshot (Ctrl+S / Cmd+S): captured after overlays so
+        # the shot matches what's presented. Capture point follows the
+        # HUD state: with show_hud on, overlays are composited and the
+        # shot includes them; with show_hud off, the shot is clean
+        # artwork only (no HUD/clock/toast baked in).
         if self._screenshot_requested:
             self._screenshot_requested = False
             self._screenshot_last = time.monotonic()

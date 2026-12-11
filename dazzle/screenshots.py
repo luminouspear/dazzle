@@ -91,6 +91,12 @@ def take_screenshot(app):
     if n_px == fbw * fbh:
         w, h = fbw, fbh
     else:
+        # Size mismatch: reported geometry disagrees with the actual
+        # back buffer (Windows fractional scaling lag). Log loudly —
+        # silent guessing produced wrongly-strided PNGs — then pick
+        # the divisor pair closest to the reported aspect ratio.
+        print("[shot] back-buffer %d px != reported %dx%d — guessing "
+              "dimensions" % (n_px, fbw, fbh), flush=True)
         candidates = []
         if fbh and n_px % fbh == 0:
             candidates.append((n_px // fbh, fbh))
@@ -118,6 +124,11 @@ def take_screenshot(app):
             w, h = fbw, fbh  # will fail; preserves the old error path
     arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
     arr = arr[::-1]            # flip vertically for PNG
+    # Force opaque alpha. The back buffer's alpha channel after scene +
+    # filter rendering is arbitrary (often near-zero); viewers that
+    # honour alpha then composite their own background into the image,
+    # manufacturing ghosting/striping that was never on screen.
+    arr[..., 3] = 255
     write_png(path, w, h, arr.tobytes())
     app.preset_toast("SCREENSHOT SAVED")
     print("Screenshot saved: %s" % path, flush=True)

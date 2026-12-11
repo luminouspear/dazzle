@@ -2,24 +2,25 @@
 
 A music visualizer for Windows, macOS, and Linux, inspired by the classic Winamp-era visualizers. Forever free, open source, no gimmicks, no telemetry, no data mining.
 
-dazzle listens to whatever is currently playing on your machine via audio loopback and renders a set of fully customizable, GPU-accelerated visualizations in sync with the music.
+dazzle listens to whatever is currently playing on your machine via audio loopback and renders a set of fully customizable, GPU-accelerated visualizations in sync with the music through either your playing audio (default) or default mic input.
 
 ![dazzle](docs/screenshot.png)
 
 ## Features
 
-- **Over 30 built-in visualizations** — a synthwave drive, an oscilloscope sound wave, tunnels, a hypertube and a black hole, plasma fields (swirl, warp, tide), comets and nebula ribbons, a fractal flight, pipe dreams, starfields, an aurora, a laser rave, a vortex storm, etch-a-sketch, the matrix, digital fire, the storm, color bars, dots, parametric beats, the signature Dazzle effect, kaleidoscope, big brother, and more
-- **Real-time audio reactivity** — captures system loopback audio, splits it into five frequency groups (sub/bass → treble), and drives every scene from smoothed band levels, RMS, and beat detection; running-average normalization keeps scenes lively at any volume
-- **Customizable** — Use `Q W E R T Y` to select six per-scene option slots (each scene decides what they mean: look, density, arm count, sun intensity, hue-shift…); arrows adjust and cycle; fine-tunable slots accept continuous values; selections persist per scene
-- **Full-frame post-filters** — a global filter chain (cycled with `F`/`D`, cleared with `S`) applied over any scene, with the rendered frame kept out of feedback history so feedback scenes stay clean
-- **Config presets & favorites** — ten numbered save/load slots per visualization (long-press to save), `-`/`+` ring through saved configs, plus global favorites (`Alt`+`-`/`+`) and a one-key random config roll
-- **Auto-randomizer** — a music-reactive DJ mode: it hops to new scenes or re-rolls configs on surges, onsets, and silence, and any manual tweak takes over instantly
-- **Per-visualization customization** — every visualization is a small JSON file with speed/hue/complexity/glow parameters, plus a parts system (cores, rings, spirals, streaks, plasma, sparks, petals, shells) and warp/kaleidoscope transforms for layered compositions
-- **Built-in editor panel** — opens on `TAB`; edits write straight to the vis JSON, with hot reload of user-created JSONs the moment you save them; can create new visualizations from a template
-- **Keybind editor** — remap almost every action in a Setup tab (digits `1`–`0` stay reserved for the ten preset slots); bindings persist in `settings.json`
-- **Desktop clock support** — Customizable clock feature, runs with your ttf/otf fonts as well.
-- **Screenshots** — capture the current frame to an image file
-- **Multiple Power Profiles** — Low/Medium/High settings to tune your experience
+- **Over 35 built-in visualizations** 
+- **Real-time audio reactivity**
+- **Customizable** — Use `Q W E R T Y` to select six per-scene option slots. Selections persist per scene
+- **39 full-frame post-filters** — Add filters (cycled with `F`/`D`, cleared with `S`) over any scene
+- **Config presets & favorites**
+- **Auto-randomizer modes**
+- **Desktop clock support** 
+- **Per-visualization customization**
+- **Built-in editor panel**
+- **Keybind editor**
+- **Export/import scene settings**
+- **Save screenshots**
+- **Multiple power profiles** — Low/Medium/High settings to tune your experience
 - **Zero-telemetry, local-only** — everything runs on your machine
 - **Flash-safe by design** — brightness ceilings and capped beat responses across all scenes, so nothing strobes toward white.
 
@@ -37,15 +38,12 @@ All platforms render identically; only the audio-capture backend differs per OS.
 
 ## Download
 
-Prebuilt releases are on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases) — no Python needed:
+Prebuilt releases are on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases):
 
 - **Windows** — two options: `dazzle-setup.exe` (installs to your user folder, adds Start Menu/desktop shortcuts; per-user, no admin) or the `.zip` (portable, unzip and run `dazzle.exe`).
-- **macOS** — `dazzle-vX.Y.Z-macos.dmg`: open the DMG and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.
+- **macOS** — ~~`dazzle-vX.Y.Z-macos.dmg`: open the DMG and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.~~ Follow dev instructions below if you feel comfortable, otherwise stay tuned for mac-specific release. I can't give support for the current DMG.
 - **Linux** — `dazzle-vX.Y.Z-x86_64.AppImage`: `chmod +x` it and run. No install, works on any recent distro.
 
-The AppImage, Windows zip/installer, and macOS zip all bundle Python — nothing to install beforehand.
-
-Prefer to run from source? The per-platform instructions below set up a Python environment on your machine (on macOS this also compiles the audio helper locally — the release binary ships it precompiled; on Linux nothing extra is compiled — capture uses PulseAudio/PipeWire directly).
 
 ## Installation
 
@@ -57,7 +55,7 @@ The installer's uninstall does **not** keep your saved visualizations or setting
 
 Portable alternative: grab the `.zip` from Releases, unzip anywhere, run `dazzle.exe`. Delete the folder to remove it. Same file layout — your settings/visualizations/screenshots live beside the exe.
 
-### Windows (from source)
+### Windows (build from source)
 
 Requires Python 3.10–3.14 (see the Requirements note above — avoid 3.15+). The one-step path:
 
@@ -82,6 +80,8 @@ py -3.14 -m venv .venv
 
 ### macOS (release)
 
+⚠️ Mac users - stay tuned for an official signed release, if you want to run the unsigned version I would follow the build directions below which should be followable for developers:
+
 Grab `dazzle-vX.Y.Z-macos.dmg` from the Releases page — no Python, no command-line tools, no install script needed.
 
 1. Unzip it.
@@ -97,7 +97,7 @@ Grab `dazzle-vX.Y.Z-macos.dmg` from the Releases page — no Python, no command-
 
 That folder is created automatically on first launch; anything in it is loaded after the bundled examples, with the same rules (absolute imports, see the Plugins section).
 
-### macOS
+### macOS (build from source)
 
 Requires Xcode command-line tools (free from Apple — no paid developer account needed; the installer offers them automatically if missing) and Python 3.10+. If the helper build fails for any reason (e.g. no Swift toolchain), dazzle still runs and falls back to microphone input (startup prints a clear `SYSTEM AUDIO: OFF` banner when this happens).
 
@@ -151,15 +151,6 @@ chmod +x run.sh
 
 If neither `pw-record` nor `parec` exists: `sudo apt install pipewire-utils` (or `pulseaudio-utils` on older setups).
 
-## Dependencies & reproducibility
-
-Installers prefer `requirements.lock.txt` — a fully pinned, transitive-resolved snapshot (generated with [pip-tools](https://github.com/jazzband/pip-tools)) — so every machine installs the same package versions. To change dependencies:
-
-1. Edit `requirements.in` (the human-readable list).
-2. Regenerate the lock: `.venv\Scripts\pip-compile requirements.in -o requirements.lock.txt` (POSIX: `.venv/bin/pip-compile ...`).
-3. Test, commit both files.
-
-Installers fall back to loose `requirements.txt` when the lock is absent.
 
 ## Plugins
 
@@ -185,7 +176,7 @@ Almost every binding below can be remapped in the Setup tab (persistent in `sett
 | `L`                     | Visualization list (UP/DOWN + ENTER)         |
 | `F11` (or double-click) | Fullscreen (the monitor the window is on)    |
 | `H`                     | Hide/show HUD                                |
-| `SPACE`                 | Clear the canvas (feedback scenes)           |
+
 
 ### QWERTY mode system
 
@@ -223,7 +214,6 @@ Slot selections persist per scene across launches (`mode_config` in `settings.js
 | `A`         | Auto-randomizer: variation cycling (re-roll configs in the current scene); press again to turn OFF |
 | `Shift`+`A` | Auto-randomizer: new-scene hopping (jump to random scenes); press again to turn OFF                |
 
-Nearly every play-mode action interrupts the auto-randomizer — QWERTY tweaks, digits, filters, config and scene changes, including `Shift`/`Ctrl`+`` ` ``. Exempt: `A`/`Shift+A` themselves, `ESC`, `F11`, `H`, `L`, and long-press digit saves.
 
 ### Clock controls
 
@@ -242,4 +232,4 @@ Nearly every play-mode action interrupts the auto-randomizer — QWERTY tweaks, 
 
 ## AI Disclosure
 
-This application was made with the assistance of Lumo Lite, which helped in the generation of code, but not any imagery attached to the project.
+This application was made with the assistance of Lumo 2.0 Lite, which helped in the generation of code, but not any imagery attached to the project.

@@ -34,6 +34,24 @@ def load_index(app, index, reseed=True):
             app.perf_reset()   # blank perf stats: screenshots show only this scene
         print("Loaded [%d] %s" % (index, vis["name"]))
         persist_state(app)
+        # ---- GL/resource snapshot at every scene switch ----
+        # Differences between consecutive samples quantify exactly what
+        # a swap leaks (old scene's programs/FBOs/vertex arrays not
+        # released). One gc walk per switch, quiescent point, cheap.
+        try:
+            from .glmonitor import sample as _glmon_sample, \
+                format_delta as _glmon_delta
+            ctx = getattr(app, "ctx", None)
+            s = _glmon_sample("switch->[%d] %s" % (index, vis["name"]),
+                              ctx=ctx)
+            prev = getattr(app, "_glmon_prev", None)
+            if prev is not None:
+                d = _glmon_delta(prev, s)
+                if d != "no change":
+                    print("[glmon] since last: " + d, flush=True)
+            app._glmon_prev = s
+        except Exception:
+            pass
         # Scene switches generate a wave of garbage from the old
         # scene's GPU resources. Letting GC fire later — possibly
         # mid-repaint while new labels/buffers are being built — is

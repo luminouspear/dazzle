@@ -47,6 +47,10 @@ Prebuilt releases are on the [GitHub Releases page](https://github.com/luminousp
 
 ## Installation
 
+### Uninstalling (build-from-source installs)
+
+`uninstall.bat` (Windows) and `uninstall.sh` (macOS/Linux) reverse the respective `install.bat`/`install.sh` scripts. Every destructive step asks first — answering N to everything is a safe dry-run. They remove the `.venv` (all installed dependencies), close running dazzle processes **only if you approve** (detected by executable path inside the dazzle folder, so unrelated Python work is never killed), and can optionally clear `__pycache__` folders and delete per-user data (`settings.json`, saved scenes, screenshots) from the data directory: `%USERPROFILE%\.local\share\dazzle` on Windows, `~/Library/Application Support/dazzle` on macOS, `~/.local/share/dazzle` on Linux. The macOS script also offers to delete the `dazzle-codesign` keychain certificate (deleting it means Screen Recording re-prompts after each rebuild on a future reinstall). Your source tree and in-repo `.json` scene files are never touched by either script.
+
 ### Windows (release)
 
 Download and run `dazzle-setup.exe` from the Releases page — it installs per-user to `%LOCALAPPDATA%\Programs\dazzle` (no admin prompt) and creates Start Menu and optional desktop shortcuts. Uninstall any time via Windows Settings → Apps.

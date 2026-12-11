@@ -123,7 +123,9 @@ def take_screenshot(app):
         else:
             w, h = fbw, fbh  # will fail; preserves the old error path
     arr = np.frombuffer(data, dtype=np.uint8).reshape(h, w, 4)
-    arr = arr[::-1]            # flip vertically for PNG
+    arr = np.ascontiguousarray(arr[::-1])   # flip vertically for PNG;
+    # .copy() semantics REQUIRED: frombuffer wraps the GL readback
+    # read-only, and the alpha forcing below writes into the array.
     # Force opaque alpha. The back buffer's alpha channel after scene +
     # filter rendering is arbitrary (often near-zero); viewers that
     # honour alpha then composite their own background into the image,

@@ -1,4 +1,4 @@
-# --- Python ---
+y# --- Python ---
 __pycache__/
 *.py[cod]
 *$py.class
@@ -38,6 +38,8 @@ visualizations/*.json
 # library seeding) and must be tracked:
 !visualizations/builtin*.json
 bench_report.json
+release_build.py
+
 
 # --- IDE / editors ---
 .vscode/

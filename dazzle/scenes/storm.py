@@ -1035,7 +1035,20 @@ class StormScene(Scene):
         base_check = super().validate()
         defs = [l.split()[1] for l in _GLSL_DEFS.splitlines()
                 if l.startswith('#define')]
-        src = open(__file__.replace('.pyc', '.py')).read()
+        # FROZEN-SAFE SOURCE READ: in a PyInstaller build __file__
+        # points inside the bundle (_internal/...), where the raw .py
+        # does not exist — validate() runs at scene registration, so
+        # open() there crashed FIRST LAUNCH (FileNotFoundError on
+        # storm.py after install). Fall back to skipping the
+        # template-alignment check when the source file is absent:
+        # the guard is a dev-time edit sanity check; the shipped
+        # bundle's shader was compiled from this exact file at build
+        # time, so alignment was verified during development.
+        src_path = __file__.replace('.pyc', '.py')
+        try:
+            src = open(src_path).read()
+        except OSError:
+            return base_check
         i = src.index('""" % (')
         block = src[i + 7:]
         block = block[:block.index(')')]

@@ -502,36 +502,35 @@ class Overlays:
         last = getattr(app, "_auto_last_fire", now_app)
         age = now_app - last
         maxage_at = gap * getattr(_ar, "AUTO_MAXAGE_FACTOR", 3.0)
-        idle_at = getattr(_ar, "AUTO_IDLE_TRIGGER_S", 4.0)
         sil = getattr(app, "_silent_since", None)
 
-        # Timer trigger: the meter fills toward the max-age change.
-        # (Countdown scaled to 0..1 against its own horizon.)
-        t_remain = max(0.0, maxage_at - age)
-        t_frac = 1.0 - t_remain / maxage_at if maxage_at > 0 else 1.0
+        # METER-AS-CLOCK (see autorandom.py): auto_tick maintains
+        # app._auto_meter AND app._auto_eta — the tick logic knows the
+        # cooldown, the meter level and the drain/pump dynamics, so
+        # its ETA is authoritative and the HUD just displays it. The
+        # countdown thus always agrees with when the transition will
+        # actually happen (0 = it fires this frame).
+        meter = getattr(app, "_auto_meter", None)
+        eta = getattr(app, "_auto_eta", None)
+        reactive = app.settings.get("auto_reactive", True)
 
-        # Silence trigger: the meter DRAINS toward the idle change.
-        # While quiet, the idle countdown owns the bar: it ramps DOWN
-        # from full over the idle window and hits zero exactly when
-        # auto_tick's idle timeout fires the change.
-        frac = t_frac
-        if sil is not None:
-            sil_age = now_app - sil
-            frac = max(0.0, 1.0 - sil_age / idle_at)
-
-        # Energy trigger: when the music is building, the surge battery
-        # may fire before the timer — the meter reflects whichever
-        # trigger is CLOSEST to firing (time or energy).
-        e_frac = 0.0
-        if app.settings.get("auto_reactive", True) and sil is None:
-            hold = getattr(_ar, "AUTO_SURGE_HOLD", 0.5)
-            e_frac = min(1.0, getattr(app, "_auto_battery", 0.0) / hold)
-            frac = max(frac, e_frac)
-        frac = min(frac, 1.0)
+        if meter is None or not reactive:
+            # legacy fallback for non-reactive mode: countdown to
+            # the plain-interval TIMER fire, draining to zero at fire
+            frac = max(0.0, 1.0 - age / max(gap, 0.05))
+            eta = max(0.0, gap - age)
+        else:
+            frac = float(meter)
+        frac = min(max(frac, 0.0), 1.0)
         n = int(frac * BAR_WIDTH)
         bar = "█" * n + "░" * (BAR_WIDTH - n)
+
+        if eta is None:
+            suffix = ""
+        else:
+            suffix = " %4.1fs" % max(0.0, float(eta))
         self.fire_frac = frac
-        self.fire_text = "Auto %s" % bar
+        self.fire_text = "Auto %s%s" % (bar, suffix)
         return self.fire_text
 
     # ---- auto-randomizer status + fire meter ------------------------

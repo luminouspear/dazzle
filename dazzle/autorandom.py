@@ -18,8 +18,46 @@ AUTO_SURGE_FLOOR = 0.015
 AUTO_SURGE_RATIO = 1.15
 AUTO_SURGE_HOLD = 0.5
 AUTO_SURGE_DRAIN = 0.5
+
+# ---- meter-as-master-clock model (the HUD fire meter IS the trigger
+# state, so what the user sees is exactly when the change will fire):
+#   - the charge starts at METER_START after every change
+#   - it DRAINS continuously at METER_DRAIN_S/s toward 0
+#   - silence: pure drain, 0 reached ~METER_WINDOW_S after it began
+#     -> IDLE change, perfectly predictable countdown
+#   - music: beats PUMP the charge up (beat envelope x beat gain),
+#     the constant drain deflates it between hits — pump/deflate
+#     cycle reaching 1.0 in ~METER_WINDOW_S for driving rhythm
+#     -> SURGE change
+#   - pure timer mode (auto_reactive OFF): unchanged behavior
+METER_START = 0.20
+METER_WINDOW_S = 8.0               # full drain / pump-to-full horizon
+METER_DRAIN_S = (1.0 - METER_START) / METER_WINDOW_S   # per second
+METER_PUMP_GAIN = 1.6              # beat-envelope -> charge/sec
+METER_PUMP_FLOOR = 0.08            # faint continuous lift so quiet
+                                    # (not silent) music still climbs
+# SOFT CAP: while the change-cooldown is running the bar may not fill
+# past this level — it pulses with the beat below the cap instead of
+# latching full, so "full bar" always means the change is IMMINENT.
+# Just over METER_PUMP_FLOOR above the plateau zone so one strong
+# beat lands the final gap once the cooldown clears.
+METER_SOFT_CAP = 0.92
+# SOFT FLOOR: symmetric to the cap — while the cooldown runs the bar
+# may not drain below this level in silence (empty bar must mean
+# "IDLE change imminent"), it dips below and bleeds back instead.
+METER_SOFT_FLOOR = 0.08
+# BLEED: excess above the cap is not hard-clamped — it drains back
+# down gradually (proportional to the excess, plus a small constant),
+# so the bar repeatedly peeks past the cap on strong beats and sags
+# back, breathing around the plateau instead of sticking to it.
+METER_BLEED_RATE = 1.2        # excess decays at 120%/s (fraction/sec)
+METER_BLEED_MIN = 0.015       # constant bleed floor (per second)
+# HIGH-INTENSITY DRAIN: extra deflation during loud passages so the
+# pump/deflate cycle reads clearly at the top of the bar (scaled by
+# rms above the silence floor).
+METER_HISCORE_DRAIN = 0.55
+AUTO_IDLE_TRIGGER_S = 8.0
 AUTO_SILENCE_RMS = 0.004
-AUTO_IDLE_TRIGGER_S = 4.0
 AUTO_DEFAULT_INTERVAL = 10.0   # seconds between rolls unless set
 AUTO_MAXAGE_FACTOR = 3.0   # reactive mode force-fires after this many
                            # intervals without any trigger (steady
@@ -41,6 +79,7 @@ def auto_tick(app, data, now):
     if app.auto_mode == "off":
         app._auto_slow = rms
         app._auto_battery = 0.0
+        app._auto_meter = METER_START
         app._was_silent = False
         app._silent_since = None
         return
@@ -48,57 +87,97 @@ def auto_tick(app, data, now):
     reactive = bool(app.settings.get("auto_reactive", True))
     gap = _interval(app)
     cooldown_ok = now - app._auto_last_fire >= gap
-    silent = rms < AUTO_SILENCE_RMS
 
     # ---- pure timer mode: ignore music entirely ----
     if not reactive:
         app._was_silent = False
         app._silent_since = None
-        app._auto_battery = 0.0
+        app._auto_meter = METER_START
+        # countdown to the TIMER fire (fires exactly at cooldown end)
+        app._auto_eta = max(0.0, (app._auto_last_fire + gap) - now)
         if cooldown_ok:
             auto_fire(app, reason="TIMER", hop_pref=True)
         return
 
-    # -- (c) onset: silence just ended --
-    if app._was_silent and not silent:
+    # ---- meter-as-master-clock (reactive): the HUD bar IS the
+    # trigger state. Charge starts at METER_START after each change,
+    # drains continuously; beats pump it up. Silence drains to 0 ->
+    # IDLE change (predictable countdown); driving rhythm pumps to
+    # 1.0 -> SURGE change. ----
+    meter = getattr(app, "_auto_meter", METER_START)
+    dt = max(app.last_dt, 0.0)
+    silent = rms < AUTO_SILENCE_RMS
+
+    if silent:
+        app._was_silent = True
+        if app._silent_since is None:
+            app._silent_since = now
+        app._auto_slow *= 0.5
+        # SILENCE: the bar IS the cooldown countdown. No drain math,
+        # no bleed twitch — the bar simply tracks the remaining time
+        # and reaches 0 EXACTLY when the cooldown clears, which is
+        # the moment the IDLE change fires. Smooth by construction.
+        rem = max(0.0, (app._auto_last_fire + gap) - now)
+        meter = min(meter, rem / max(gap, 0.05))
+        app._auto_net_rate = -METER_DRAIN_S
+        app._auto_eta = rem
+        if rem <= 0.0:
+            app._silent_since = None
+            auto_fire(app, reason="IDLE", hop_pref=True)
+            return
+    else:
+        # TRANSITION INVARIANT: every change fires on bar-FULL (SURGE),
+        # bar-EMPTY (IDLE) or timer-done (TIMER/MAXAGE) — never on a
+        # raw signal event. Track onset therefore does NOT fire; it
+        # PUMPS the bar (a loud return from silence is a strong
+        # signal, so the jolt is generous) and the change happens
+        # when the bar reaches full like every other transition.
+        if app._was_silent:
+            meter += 0.35          # onset pump jolt
         app._was_silent = False
         app._silent_since = None
-        if cooldown_ok:
-            auto_fire(app, reason="ONSET", hop_pref=True)
+        # pump/deflate: beat envelope lifts the charge, constant
+        # drain deflates it between hits
+        beat = data.get("beat", 0.0)
+        pump = METER_PUMP_FLOOR + beat * METER_PUMP_GAIN
+        meter += (pump - METER_DRAIN_S) * dt
+        # ramp with the rms (slow-lift so loud-but-unbeaten passages
+        # still climb, though slower than a beat-driven track)
+        if rms > app._auto_slow * AUTO_SURGE_RATIO:
+            meter += dt * 0.06
+        # STRONGER PULLDOWN at high intensity: the drain scales with
+        # how hot the signal is — driving/loud music deflates the bar
+        # much harder between beats, so the pump/deflate cycle reads
+        # clearly and the bar isn't pinned near the cap.
+        meter -= dt * METER_HISCORE_DRAIN * max(
+            0.0, rms - AUTO_SILENCE_RMS)
+        # SOFT CAP with breathing bleed while the cooldown runs: the
+        # bar may not fill past the plateau — full bar must mean
+        # "change is imminent". Strong beats can push a little ABOVE
+        # the cap (a visible peek toward the last square), but that
+        # excess slowly BLEEDS back down, so instead of sticking at
+        # 90% the bar rises, sags, rises again — a tide-like breathing
+        # around the plateau. Once the cooldown HAS elapsed, beats
+        # can push through to 1.0 and fire within a beat or two.
+        if not cooldown_ok and meter > METER_SOFT_CAP:
+            excess = meter - METER_SOFT_CAP
+            meter -= min(excess, excess * dt * METER_BLEED_RATE
+                         + dt * METER_BLEED_MIN)
+        if meter >= 1.0 and cooldown_ok:
+            auto_fire(app, reason="SURGE", hop_pref=False)
             return
+        # ETA for the HUD countdown: with beats pumping, the honest
+        # prediction is the cooldown gate — the bar crosses full the
+        # moment beats CAN push it there. Peak-over-cap bleed means
+        # the visible plateau is where it waits.
+        app._auto_net_rate = None   # music: pump rate unknowable
+        app._auto_eta = max(0.0, (app._auto_last_fire + gap) - now)
 
-    # -- (b) idle: still silent, timer elapsed --
-    if silent:
-        if not app._was_silent:
-            app._was_silent = True
-            app._silent_since = now
-        elif app._silent_since is not None and \
-                now - app._silent_since >= AUTO_IDLE_TRIGGER_S:
-            app._silent_since = None
-            if cooldown_ok:
-                auto_fire(app, reason="IDLE", hop_pref=True)
-        app._auto_slow *= 0.5
-        return
+    # clamp + persist for the HUD meter
+    app._auto_meter = min(max(meter, 0.0), 1.0)
 
-    # -- (a) surge: loud-music battery model --
-    app._was_silent = False
-    app._silent_since = None
-    surging = (rms > app._auto_slow * AUTO_SURGE_RATIO
-               and rms > AUTO_SURGE_FLOOR)
-    if surging:
-        app._auto_battery += app.last_dt
-    else:
-        app._auto_battery = max(
-            0.0, app._auto_battery - app.last_dt * AUTO_SURGE_DRAIN)
-    if app._auto_battery >= AUTO_SURGE_HOLD and cooldown_ok:
-        auto_fire(app, reason="SURGE", hop_pref=False)
-        return
-
-    # -- (d) max-age safety valve: reactive triggers assume the
-    # source has dynamics; a steady-level source (sports broadcast,
-    # ambient, talk radio) can starve all three for hours. Fire on
-    # the plain interval anyway after a grace multiplier so the
-    # display keeps evolving.
+    # ---- (d) max-age safety valve: unchanged (steady sources that
+    # neither silence nor beat-pump the meter still evolve) ----
     if now - app._auto_last_fire >= gap * AUTO_MAXAGE_FACTOR:
         auto_fire(app, reason="MAXAGE", hop_pref=True)
 
@@ -109,6 +188,7 @@ def auto_fire(app, reason, hop_pref=False):
     text; the Auto meter on the HUD shows the auto-randomizer state."""
     app._auto_last_fire = time.perf_counter() - app.t0
     app._auto_battery = 0.0
+    app._auto_meter = METER_START      # meter restarts at 20% on change
     app._auto_toasting = True
     try:
         if app.auto_mode == "scenes" and \

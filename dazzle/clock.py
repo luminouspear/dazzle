@@ -587,6 +587,28 @@ class ClockOverlay:
             lowest = below_main + (date_drop + below_date
                                    if date_items else 0.0)
             y_base = int(margin + edge + lowest)
+            # HUD/DEBUG STACK (bottom-left only): with the H overlay
+            # (including the ';' debug lines, which grow the same
+            # band) live, the clock lifts to sit ON TOP of the HUD
+            # instead of hiding behind it. Lift = the measured HUD
+            # band height (published by overlays.py each frame it
+            # draws as _hud_stack_px; zeroed immediately when the HUD
+            # is off). CLAMPED: the lift must never push the clock's
+            # ink past the top of the screen — past it, the blit
+            # rect inverts (y_bot > y_top) and the resulting
+            # negative viewport height is a NATIVE GL crash with no
+            # Python traceback.
+            if placement == "bottom-left" and app.show_hud \
+                    and not getattr(app, "_clock_preview_active",
+                                    False):
+                lift = int(getattr(app.overlays, "_hud_stack_px", 0)
+                           or 0)
+                if lift > 0:
+                    top_extent = th_a + (mh_a if mer_items else 0.0)
+                    max_lift = int(h - margin - edge - _PAD_PX
+                                   - top_extent - y_base)
+                    if max_lift > 0:
+                        y_base += min(lift, max_lift)
 
         _place_main(y_base)
         x_mer = x_time + tw + gap
@@ -667,6 +689,10 @@ class ClockOverlay:
                            (x_date + dw) if date_items else x_time)
         y_top = min(h, ink_top + _PAD_PX)
         y_bot = max(0, ink_bot - _PAD_PX)
+        # belt-and-braces: an inverted band (bot at/above top) must
+        # never reach the GL viewport — clamp, don't crash
+        if y_bot >= y_top:
+            y_bot = max(0, y_top - 1)
         x0 = max(0, x_left - _PAD_PX)
         x1 = min(w, x_right_edge + _PAD_PX)
         return (x0, y_bot, x1 - x0, y_top - y_bot)
@@ -690,12 +716,15 @@ class ClockOverlay:
         # Overridden at draw time only; the saved config is never
         # touched, so exiting the section restores the previous
         # visibility/placement naturally.
-        # spec: the bottom-left clock hides while the HUD is visible;
-        # every other placement is independent of the H toggle. The
-        # preview ignores this rule (it's an editing aid).
-        if not preview and cfg.get("placement") == "bottom-left" \
-                and app.show_hud:
-            return
+        # spec change: the bottom-left clock no longer HIDES while
+        # the HUD is visible — it lifts to sit on top of the HUD band
+        # (see the HUD/DEBUG STACK block in _rebuild). The ';' debug
+        # extension counts as HUD (it grows the same band). The
+        # preview ignores HUD rules (it's an editing aid).
+        hud_stack_active = (
+            not preview
+            and cfg.get("placement") == "bottom-left"
+            and app.show_hud)
         w, h = app.win.get_framebuffer_size()
         sig = (cfg.get("placement"), cfg.get("format"), cfg.get("font"),
                cfg.get("date"), cfg.get("blink"), cfg.get("scale"),
@@ -706,7 +735,13 @@ class ClockOverlay:
                cfg.get("colon_y"),
                # include the menu-open clamp so opening/closing the
                # menu forces a reposition (avoids stale overlap)
-               bool(getattr(app, "_menu_rect", None)))
+               bool(getattr(app, "_menu_rect", None)),
+               # include the HUD-stack lift so H/;/debug growth
+               # forces a reposition (stale overlap, same class of
+               # bug as the menu clamp above)
+               hud_stack_active,
+               int(getattr(app.overlays, "_hud_stack_px", 0) or 0)
+               if hud_stack_active else 0)
         if self._size != (w, h):
             self._size = (w, h)
             self._tex = None
@@ -736,7 +771,8 @@ class ClockOverlay:
             ctx.blend_func = (moderngl.SRC_ALPHA,
                               moderngl.ONE_MINUS_SRC_ALPHA)
             prog, _quad, vao = self._ensure_blit(ctx)
-            ctx.viewport = (int(x0), int(y0), int(bw), int(bh))
+            ctx.viewport = (int(x0), int(y0),
+                           max(1, int(bw)), max(1, int(bh)))
             prog["u_x0"].value = x0 / float(w)
             prog["u_xrange"].value = bw / float(w)
             prog["u_y0"].value = y0 / float(h)

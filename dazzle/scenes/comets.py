@@ -1,12 +1,12 @@
 # dazzle/scenes/comets.py
-# COMET LINES — etch2-style trail-buffer rewrite (the original
+# COMET LINES — etch-style trail-buffer rewrite (the original
 # analytic-fragment-shader comets engine is retired; see
 # retired/comets_original.py at the repo root).
 #
 # WHY: comets.py shades every pixel against up to 42 comets x 8 tail
 # segments analytically each frame (~336 point-segment tests + exp
 # auras per pixel). This scene moves the tails OUT of the fragment
-# shader entirely, using the same architecture as mode_scenes/etch2:
+# shader entirely, using the same architecture as mode_scenes/etch:
 #
 #   * A persistent additive "trail" FBO remembers committed ink.
 #   * Each frame, ONLY the new stretch of each comet's path is drawn
@@ -302,7 +302,7 @@ void main() {
              * pulse;
     }
 
-    // soft-knee exposure (matches etch2/comets tonemap character)
+    // soft-knee exposure (matches etch/comets tonemap character)
     float mx = max(max(col.r, col.g), col.b);
     if (mx > 1.0 - PAPER_KNEE) {
         float x = max(mx - (1.0 - PAPER_KNEE), 0.0);

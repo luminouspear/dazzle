@@ -195,6 +195,7 @@ SETUP_CONTENT = [
     ("ctl", "show eq in hud", "tog"),
     ("ctl", "fps unlock", "tog"),
     ("choice", "fps cap", None),
+    ("choice", "hud scale", None),
     ("section", "editor"),
     ("ctl", "opacity", "bar"),
    ("choice", "menu font size", None),
@@ -640,6 +641,12 @@ class Menu:
             cur = self._font_size
             return (FONT_CHOICES.index(cur) if cur in FONT_CHOICES
                     else FONT_CHOICES.index(18), FONT_CHOICES)
+        if label == "hud scale":
+            from .overlays import HUD_SCALE_CHOICES, get_hud_scale
+            cur = get_hud_scale(self.app.settings)
+            return (HUD_SCALE_CHOICES.index(cur)
+                    if cur in HUD_SCALE_CHOICES else 1,
+                    ["%.2fx" % c for c in HUD_SCALE_CHOICES])
         if label == "clock placement":
             from . import clock as clock_mod
             cur = clock_mod.get_cfg(self.app)["placement"]
@@ -742,6 +749,14 @@ class Menu:
             self.app.auto_mode = opts[nxt]
         elif label == "menu font size":
             self.set_font_size(FONT_CHOICES[nxt])
+            return
+        elif label == "hud scale":
+            from .overlays import HUD_SCALE_CHOICES, HUD_SCALE_KEY
+            self.app.overlays.set_hud_scale(
+                HUD_SCALE_CHOICES[nxt], self.app.settings)
+            self.app.settings[HUD_SCALE_KEY] = \
+                HUD_SCALE_CHOICES[nxt]
+            self._menu_dirty = True
             return
         elif label == "audio source":
             from .audio import _normalize_source
@@ -851,6 +866,12 @@ class Menu:
             if label == "menu font size":
                 return ((self._font_size - FONT_MIN)
                         / float(FONT_MAX - FONT_MIN))
+            if label == "hud scale":
+                from .overlays import HUD_SCALE_CHOICES, get_hud_scale
+                c = HUD_SCALE_CHOICES
+                cur = get_hud_scale(self.app.settings)
+                return ((c.index(cur) if cur in c else 1)
+                        / float(len(c) - 1))
             if label == "panel width":
                 return ((self.width_frac - CLAMP_WIDTH[0])
                         / (CLAMP_WIDTH[1] - CLAMP_WIDTH[0]))
@@ -968,6 +989,15 @@ class Menu:
             if label == "menu font size":
                 self.set_font_size(FONT_MIN + round(
                     frac * (FONT_MAX - FONT_MIN)))
+                return
+            if label == "hud scale":
+                from .overlays import HUD_SCALE_CHOICES, HUD_SCALE_KEY
+                c = HUD_SCALE_CHOICES
+                idx = max(0, min(len(c) - 1,
+                                 int(round(frac * (len(c) - 1)))))
+                self.app.overlays.set_hud_scale(c[idx],
+                                                self.app.settings)
+                self.app.settings[HUD_SCALE_KEY] = c[idx]
                 return
             if label == "panel width":
                 self.set_width_frac(CLAMP_WIDTH[0]
@@ -1801,6 +1831,13 @@ class Menu:
                         self._content_cache.pop(self.tab, None)
                         self.touch()
                 elif ln[0] == "choice":
+                    # 'hud scale' is left/right-only: Enter must not
+                    # cycle it (accidental jumps between sizes while
+                    # navigating with Enter feel jarring — the label
+                    # doubles as a live preview of the HUD text)
+                    if ln[1] == "hud scale":
+                        self.touch()
+                        return
                     self._choice_cycle(ln[1], +1)
                     self._content_cache.pop(self.tab, None)
                     self.touch()

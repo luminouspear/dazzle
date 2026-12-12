@@ -1,4 +1,4 @@
-# etch2.py — user plugin: PLOTTER-MODEL ETCH-A-SKETCH
+# etch.py — user plugin: PLOTTER-MODEL ETCH-A-SKETCH
 #
 # Lines are DRAWN ONCE and STAY. This is not a shader trail and not a
 # rebuilt-every-frame ribbon: it is exactly how a chart/plotter draws.
@@ -69,7 +69,9 @@ PAPER_KNEE = 0.30       # soft-knee: higher = stronger anti-white
 # SILKY (Q=5): deterministic per-band sine lines. One band per row.
 
 TRAILS = [
-    ("INFINITE", 0.0),
+    ("INFINITE", 120.0),
+    ("TEENY", 0.5),
+    ("TINY", 1.5),
     ("SHORT", 5.0),
     ("MEDIUM", 15.0),
     ("LONG", 60.0),
@@ -297,8 +299,8 @@ class _Pen:
                  "lx", "ly", "drawn_t")
 
 
-class Etch2Scene(Scene):
-    scene_id = "etch2"
+class EtchScene(Scene):
+    scene_id = "etch"
     display_name = "Etch a Sketch 2 (plotter)"
     default_params = (1.0, 0.30, 0.5, 1.2)
     needs_feedback = False
@@ -572,7 +574,7 @@ class Etch2Scene(Scene):
             self._gl_size = (w, h)
             return True
         except Exception as exc:
-            print("[etch2] GL setup failed: %r" % (exc,), flush=True)
+            print("[etch] GL setup failed: %r" % (exc,), flush=True)
             self._gl = None
             return False
 

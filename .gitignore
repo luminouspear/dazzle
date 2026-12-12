@@ -64,7 +64,7 @@ visualizations/_orphaned
 Thumbs.db
 Desktop.ini
 .DS_Store
-
+*_altered.py
 # --- jank :)
 _legacy_menu/
 

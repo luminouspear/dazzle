@@ -40,6 +40,29 @@ LEGEND_CHANNEL = ("Q-W-E-R-T-Y select channel   UP/DOWN amount   "
 
 _FORCE_BOLD = False
 
+# ---- HUD UI SCALE (accessibility, retina/small-text fix) ----
+# Multiplier applied to every overlay label's font size. Persisted
+# in settings as "hud_scale"; the menu offers fixed steps. The
+# effective scale is clamped sane and anything <= 0 falls back 1.0.
+HUD_SCALE_KEY = "hud_scale"
+HUD_SCALE_CHOICES = [0.8, 1.0, 1.25, 1.5, 2.0]
+
+
+def get_hud_scale(settings=None):
+    """Read + clamp the HUD scale from a settings dict (or None ->
+    1.0). Tolerant of missing/corrupt values."""
+    try:
+        v = float((settings or {}).get(HUD_SCALE_KEY, 1.0))
+    except (TypeError, ValueError):
+        v = 1.0
+    return min(max(v, 0.5), 3.0) if v > 0 else 1.0
+
+
+def _hs(fs, scale):
+    """Scale one font size, minimum 9pt so 0.8x never becomes
+    unreadable."""
+    return max(9, int(round(fs * scale)))
+
 CHANNEL_NAMES = ["LOW", "LOW-MID", "MID", "HIGH-MID", "HIGH"]
 
 
@@ -118,53 +141,77 @@ class Overlays:
         return self._hud_blit
 
     def _init_labels(self):
-        """All persistent labels are created here so set_bold() can
-        rebuild them all when the accessibility bold flag flips."""
+        """All persistent labels are created here so set_bold() and
+        set_hud_scale() can rebuild them all."""
+        sc = get_hud_scale(getattr(self, "_hud_scale_settings", None))
         self.hud_label = make_label(
-            "", font_size=11, x=10, y=10, width=1400,
+            "", font_size=_hs(11, sc), x=10, y=10, width=1400,
             color=C_TITLE, anchor_y="bottom")
         self.list_rows = []
         for i in range(16):
-            sh = make_label("", font_size=13, x=41, y=619, width=700,
-                            color=(0, 0, 0, 200), anchor_y="top")
-            tx = make_label("", font_size=13, x=40, y=620, width=700,
-                            color=C_HIGHLIGHT, anchor_y="top")
+            sh = make_label("", font_size=_hs(13, sc), x=41, y=619,
+                            width=700, color=(0, 0, 0, 200),
+                            anchor_y="top")
+            tx = make_label("", font_size=_hs(13, sc), x=40, y=620,
+                            width=700, color=C_HIGHLIGHT,
+                            anchor_y="top")
             self.list_rows.append((sh, tx))
         self.list_header_shadow = make_label(
-            "", font_size=13, x=41, y=641, width=700,
+            "", font_size=_hs(13, sc), x=41, y=641, width=700,
             color=(0, 0, 0, 200), anchor_y="top")
         self.list_header = make_label(
-            "", font_size=13, x=40, y=642, width=700,
+            "", font_size=_hs(13, sc), x=40, y=642, width=700,
             color=C_ACCENT, anchor_y="top")
         self.confirm_label = make_label(
-            "", font_size=18, x=0, y=0, color=C_ACCENT,
+            "", font_size=_hs(18, sc), x=0, y=0, color=C_ACCENT,
             anchor_x="center")
         self.confirm_sub_label = make_label(
-            "", font_size=12, x=0, y=0, color=C_DIM,
+            "", font_size=_hs(12, sc), x=0, y=0, color=C_DIM,
             anchor_x="center", bold=False)
         self.toast_label = make_label(
-            "", font_size=16, x=0, y=0, color=C_ACCENT,
+            "", font_size=_hs(16, sc), x=0, y=0, color=C_ACCENT,
             anchor_x="center")
         # fire meter: separate label so its color can lerp white->orange
         self.fire_label = make_label(
-            "", font_size=11, x=10, y=10, color=C_TITLE,
+            "", font_size=_hs(11, sc), x=10, y=10, color=C_TITLE,
             anchor_y="bottom", width=1400)
         self.fire_frac = 0.0
         self.fire_text = None
         self._toast_shown = ""
 
-    def set_bold(self, on):
-        """Editor 'bold' toggle: force-bold all overlay text
-        (accessibility). Rebuilds every persistent label."""
-        set_overlay_bold(on)
+    def _rebuild_scaled_labels(self):
+        """Delete + recreate every persistent label at the CURRENT
+        scale/bold state. Single shared path for set_bold(),
+        set_hud_scale(), and the first-frame persisted-scale apply."""
         for lab in (self.hud_label, self.toast_label,
                     self.confirm_label, self.confirm_sub_label,
-                    self.list_header, self.list_header_shadow):
+                    self.list_header, self.list_header_shadow,
+                    self.fire_label):
             lab.delete()
         for sh, tx in self.list_rows:
             sh.delete()
             tx.delete()
         self._init_labels()
+
+    def set_hud_scale(self, scale, settings=None):
+        """Menu 'hud scale' control: rebuild every persistent label
+        at the new scale and persist the choice."""
+        try:
+            scale = float(scale)
+        except (TypeError, ValueError):
+            scale = 1.0
+        scale = min(max(scale, 0.5), 3.0)
+        self._hud_scale_settings = settings
+        if settings is not None:
+            settings[HUD_SCALE_KEY] = scale
+        self._hud_scale_cur = scale
+        self._rebuild_scaled_labels()
+
+    def set_bold(self, on):
+        """Editor 'bold' toggle: force-bold all overlay text
+        (accessibility). Rebuilds every persistent label."""
+        set_overlay_bold(on)
+        self._rebuild_scaled_labels()
 
     # ------------- HUD helpers -------------
     @staticmethod
@@ -301,6 +348,20 @@ class Overlays:
         import moderngl
         from .constants import N_GROUPS, OPTIONS
 
+        # one-shot: apply the persisted hud_scale the first time we
+        # have both the app and its settings (Overlays() is built
+        # before app.settings exists, so scale can't be applied in
+        # __init__/_init_labels)
+        if getattr(self, "_scale_applied", None) is None:
+            self._scale_applied = True
+            want = get_hud_scale(getattr(app, "settings", None))
+            have = getattr(self, "_hud_scale_cur", None)
+            if have is None or abs((have or 1.0) - want) > 1e-6:
+                self._hud_scale_settings = getattr(app,
+                                                   "settings", None)
+                self._hud_scale_cur = want
+                self._rebuild_scaled_labels()
+
         w, h = app.win.get_framebuffer_size()
 
         # Ensure the master GL context is really current before any
@@ -325,6 +386,14 @@ class Overlays:
             rebuild = True
         if not getattr(self, "_hud_built", False):
             rebuild = True
+
+        # HUD OFF: the clock stack must sink back to the corner. Zero
+        # the stack height immediately (the 20 Hz rebuild gate doesn't
+        # run when the HUD is hidden, so the old band height would
+        # otherwise linger and the clock would hover forever).
+        if not getattr(app, "show_hud", True):
+            if getattr(self, "_hud_stack_px", 0) or 0:
+                self._hud_stack_px = 0
 
         if rebuild:
             self._hud_last_build = now
@@ -367,6 +436,17 @@ class Overlays:
                 ctx.screen.use()
                 ctx.viewport = (0, 0, w, h)
                 self._hud_band_h = band_h
+                # HUD-STACK HEIGHT (consumed by clock.py): px the
+                # bottom-left clock must lift to sit atop the HUD ink.
+                # band_h OVERSTATES the visible text: it counts the
+                # label's full line height (each line carries ~leading
+                # padding above/below the glyphs) plus a +24 slack.
+                # Trim both so the clock tucks against the visible top
+                # line instead of floating high above it. TRIM leading:
+                # ~ (lh - glyph) per line; use 0.42*lh per line as the
+                # padded fraction, plus the +24 build slack.
+                trim = 24 + int(lh * 0.42) * lines
+                self._hud_stack_px = max(0, int(band_h) - trim)
                 self._hud_dirty = True
             except Exception:
                 # fallback: direct draw (previous behavior) — but log

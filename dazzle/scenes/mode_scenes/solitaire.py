@@ -351,9 +351,9 @@ def _wall_wscale(scene):
     return (span_x / WALL_COLS) / CARD_W
 
 
-class Solitaire2Scene(Scene):
-    scene_id = "solitaire2"
-    display_name = "Solitaire 2"
+class SolitaireScene(Scene):
+    scene_id = "solitaire"
+    display_name = "Solitaire"
     default_params = (1.0, 0.15, 0.5, 1.0)
     needs_feedback = True
     OPTS = OPTS

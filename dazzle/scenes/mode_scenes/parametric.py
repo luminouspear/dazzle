@@ -5,7 +5,7 @@
 #   The scene is a GALLERY OF DRAWING MACHINES. Each exhibit is a
 #   machine-drawn figure — spirograph (hypotrochoid/epitrochoid),
 #   lissajous, harmonograph, rose, star polygon — inked as a thin,
-#   crisp, saturated-color line in the exact etch2 manner:
+#   crisp, saturated-color line in the exact etch manner:
 #     - line core NEVER white (brightness capped below saturation)
 #     - crossings brighten naturally (additive core) -> sparkle points
 #     - a moderate soft bloom sits UNDER the crisp line (baked into
@@ -16,7 +16,7 @@
 #
 # RENDER MODEL (etch-engine):
 #   Each exhibit owns a PRIVATE offscreen "paper". The whole curve is
-#   committed once (mitered ribbon triangles, the etch2 technique,
+#   committed once (mitered ribbon triangles, the etch technique,
 #   2x supersampled) — composite cost is ONE textured quad per
 #   exhibit + a light bloom/knee post pass.
 #
@@ -588,7 +588,7 @@ class ParametricScene(Scene):
             papers[tag]["fbo"].release()
             del papers[tag]
 
-    # ---------------- ink emission (etch2 technique) ---------------
+    # ---------------- ink emission (etch technique) ---------------
     def _seg_density(self, poly, hw, window=14):
         """Per-segment ink-overlap count: how many other segments
         pass within one glow-radius of each segment (vectorized).

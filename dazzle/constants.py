@@ -225,14 +225,14 @@ BUILTINS = [
     # ---- mode_scenes (newer-generation scenes, dazzle/scenes/mode_scenes) ----
     # Appended (never inserted) so existing builtinNN filenames stay
     # stable — see builtin_filename().
-    {"name": "Etch 2", "scene": "etch2",
-     "stem": "etch2",
+    {"name": "Etch", "scene": "etch",
+     "stem": "etch",
      "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
     {"name": "Glassworks", "scene": "glassworks",
      "stem": "glassworks",
      "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
-    {"name": "Solitaire 2", "scene": "solitaire2",
-     "stem": "solitaire2",
+    {"name": "Solitaire", "scene": "solitaire",
+     "stem": "solitaire",
      "params": {"speed": 1.0, "hue": 0.10, "complexity": 0.5, "glow": 1.0}},
     {"name": "Binary Star", "scene": "binary_star",
      "stem": "binary_star",

@@ -640,7 +640,7 @@
       "size_sub": 164,
       "visible": false
     },
-    "user_etch2.json": {
+    "user_etch.json": {
       "blink": true,
       "colon_x": 0,
       "colon_y": 0,
@@ -1033,7 +1033,7 @@
       "label": "",
       "overrides": []
     },
-    "builtin30_etch2.json": {
+    "builtin30_etch.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -1045,7 +1045,7 @@
       "label": "",
       "overrides": []
     },
-    "builtin32_solitaire2.json": {
+    "builtin32_solitaire.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -1071,7 +1071,7 @@
         null
       ]
     },
-    "user_etch2.json": {
+    "user_etch.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -1089,7 +1089,7 @@
       "label": "",
       "overrides": []
     },
-    "user_solitaire2.json": {
+    "user_solitaire.json": {
       "filter": 0,
       "indices": [],
       "label": "",
@@ -1495,7 +1495,7 @@
         ]
       }
     },
-    "user_etch2.json": {
+    "user_etch.json": {
       "1": {
         "clock": {
           "blink": true,

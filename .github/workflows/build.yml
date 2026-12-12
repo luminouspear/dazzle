@@ -1,0 +1,384 @@
+name: build-all-platforms
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Which platform jobs to run (blank = all). Comma-separated subset of: windows, macos, linux"
+        required: false
+        default: ""
+      make_release:
+        description: "Create a GitHub Release from this manual run (uploads artifacts under the 'builds/' tag)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    if: ${{ github.event_name == 'push' ||
+            inputs.platforms == '' ||
+            contains(inputs.platforms, 'windows') }}
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Cache pip (built wheels)
+        # winsdk 1.0.0b10 has no cp313 wheel: pip compiles it from
+        # source (~19 min) on every cold run. The built wheel lands in
+        # pip's wheel cache, so persisting it makes every subsequent
+        # build skip the compile entirely.
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\pip\Cache
+          key: pip-win-${{ hashFiles('requirements-build.txt') }}
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Stamp version from tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          else
+            TAG="1.0.0.dev"
+          fi
+          echo "APP_VERSION = \"$TAG\"" > dazzle/_version.py
+          cat dazzle/_version.py
+
+      - name: Build exe with PyInstaller
+        run: pyinstaller dazzle_win.spec --noconfirm
+
+      - name: Smoke-test the bundle
+        # The exe is windowed (console=False): stdout/stderr are
+        # redirected to dazzle.log beside the exe (main.py), and
+        # faulthandler dumps there on crash. PURPOSE OF THIS TEST:
+        # catch packaging errors (missing modules / assets). It is NOT
+        # a render test - GitHub runners have no GPU, so the app may
+        # legitimately fail to create an OpenGL context and exit
+        # early. Policy: FAIL on import/file errors in the log; PASS
+        # with a log dump otherwise.
+        run: |
+          $p = Start-Process -FilePath ".\dist\dazzle-win\dazzle.exe" -PassThru
+          Start-Sleep -Seconds 15
+          $log = ".\dist\dazzle-win\dazzle.log"
+          if ($p.HasExited) {
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            $fatal = Select-String -Path $log -Pattern `
+              "ModuleNotFoundError|ImportError|FileNotFoundError|No module named" `
+              -ErrorAction SilentlyContinue
+            if ($fatal) {
+              Write-Error "packaging error in dazzle.log (see above)"
+              exit 1
+            }
+            Write-Host "::notice::exe exited early without packaging errors - likely no GPU on runner. Treated as pass."
+          } else {
+            Stop-Process -Id $p.Id -Force
+            Write-Host "smoke test: exe alive after 15s. PASS"
+          }
+
+      - name: Zip the bundle
+        run: Compress-Archive -Path ".\dist\dazzle-win\*" -DestinationPath ".\dist\dazzle-${{ github.ref_name }}-win64.zip"
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build setup.exe
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = if ($tag.StartsWith("v")) { $tag.Substring(1) } else { $tag }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" dazzle_setup.iss
+
+      - name: Smoke-test the installer (silent install + launch)
+        # Same policy as the bundle smoke test: fail on packaging
+        # errors only; a no-GPU early exit is a pass.
+        run: |
+          # Inno's setup.exe is a GUI-subsystem executable: PowerShell
+          # does NOT wait for it on direct invocation (two failed runs
+          # proved it - the log check fired milliseconds after launch
+          # while the real install proceeded in the background). Only
+          # Start-Process -Wait reliably blocks on GUI exes. -PassThru
+          # exposes the installer's exit code; /LOG gets an ABSOLUTE
+          # path because the installer's cwd is not necessarily $PWD.
+          $p = Start-Process -FilePath ".\dist\dazzle-setup.exe" `
+            -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/LOG=$pwd\install.log" `
+            -Wait -PassThru
+          if ($p.ExitCode -ne 0) {
+            Get-Content "$pwd\install.log" -Tail 20 -ErrorAction SilentlyContinue
+            Write-Error "installer exited with code $($p.ExitCode)"
+            exit 1
+          }
+          Get-Content "$pwd\install.log" -Tail 10
+          $exe = "$env:LOCALAPPDATA\Programs\dazzle\dazzle.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "installer did not produce $exe"
+            exit 1
+          }
+          $p = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 10
+          if ($p.HasExited) {
+            $log = "$env:LOCALAPPDATA\Programs\dazzle\dazzle.log"
+            if (Test-Path $log) { Get-Content $log -Tail 40 }
+            $fatal = Select-String -Path $log -Pattern `
+              "ModuleNotFoundError|ImportError|FileNotFoundError|No module named" `
+              -ErrorAction SilentlyContinue
+            if ($fatal) {
+              Write-Error "packaging error in installed dazzle.log (see above)"
+              exit 1
+            }
+            Write-Host "::notice::installed exe exited early without packaging errors - likely no GPU. Treated as pass."
+          } else {
+            Stop-Process -Id $p.Id -Force
+            Write-Host "installer smoke test: exe alive after 10s. PASS"
+          }
+          $unins = Get-ChildItem "$env:LOCALAPPDATA\Programs\dazzle\unins*.exe" | Select-Object -First 1
+          if ($unins) { Start-Process $unins.FullName -ArgumentList "/VERYSILENT","/NORESTART" -Wait }
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dazzle-win64
+          path: |
+            dist/dazzle-*-win64.zip
+            dist/dazzle-setup.exe
+
+  macos:
+    if: ${{ github.event_name == 'push' ||
+            inputs.platforms == '' ||
+            contains(inputs.platforms, 'macos') }}
+    runs-on: macos-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Stamp version from tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          else
+            TAG="1.0.0.dev"
+          fi
+          echo "APP_VERSION = \"$TAG\"" > dazzle/_version.py
+          cat dazzle/_version.py
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Create project venv (bundle input)
+        # build_mac_bundle.py freezes the repo .venv into the .app
+        # (Contents/Resources/site-packages); it requires .venv to
+        # exist with runtime deps installed. Runtime deps only - the
+        # build tools (pyinstaller/pillow) were installed above into
+        # the system Python and are not bundled.
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -q -r requirements.txt
+
+      - name: Build dazzle.app
+        # --skip-smoke: the build script's smoke test asserts
+        # LaunchServices app registration, which is unreliable on
+        # headless CI runners (the bundle itself launches fine - the
+        # 2026-12-05 run launched the app and verified the foreground
+        # window before the registry check failed). The bundler's own
+        # code-seal verification still runs.
+        run: python3 build_mac_bundle.py --clean --skip-smoke
+
+      - name: Rename DMG with release tag
+        run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos.dmg"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dazzle-macos
+          path: dazzle-*-macos.dmg
+
+  linux:
+    if: ${{ github.event_name == 'push' ||
+            inputs.platforms == '' ||
+            contains(inputs.platforms, 'linux') }}
+    runs-on: ubuntu-latest
+    container:
+      # Old-distro build base: lowers the glibc floor (ubuntu 22.04 =
+      # glibc 2.35 => runs on distros from ~2022 onward). Do NOT bump
+      # casually. (debian:bullseye previously failed its apt-get.)
+      image: ubuntu:22.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"   # appimagetool needs FUSE-less run in containers
+    steps:
+      - name: Install build prerequisites
+        run: |
+          apt-get update
+          apt-get install -y python3 python3-venv python3-pip \
+            git curl file desktop-file-utils \
+            libgl1 libegl1 libxkbcommon0 libpulse0
+
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Stamp version from tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+          else
+            TAG="1.0.0.dev"
+          fi
+          echo "APP_VERSION = \"$TAG\"" > dazzle/_version.py
+          cat dazzle/_version.py
+
+      - name: Build venv and prep payload
+        run: |
+          # --copies: venv python binaries as REAL FILES, not symlinks
+          # to the system python. linuxdeploy needs to copy the binary
+          # it deploys; a symlink leaves it pointing at a path it
+          # deletes (observed failure: "Failed to copy file
+          # build-venv/bin/python3: No such file or directory").
+          python3 -m venv --copies build-venv
+          ./build-venv/bin/pip install -q -r requirements.txt
+          mkdir -p AppDir/usr/share/dazzle
+          cp -r dazzle main.py AppDir/usr/share/dazzle/
+          ./build-venv/bin/pip install -q --target AppDir/usr/share/dazzle/lib \
+            $(./build-venv/bin/pip freeze | grep -Ev '^(pip|setuptools|wheel)==')
+
+      - name: Download AppImage tooling
+        run: |
+          mkdir -p tooling && cd tooling
+          curl -sL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -sL -o linuxdeploy \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x appimagetool linuxdeploy
+
+      - name: Create AppDir metadata
+        run: |
+          # pillow needed by the icon conversion one-liner below
+          ./build-venv/bin/pip install -q pillow
+          mkdir -p AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/512x512/apps
+          cat > dazzle.desktop <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=dazzle
+          Comment=Music visualizer
+          Exec=dazzle
+          Icon=dazzle
+          Categories=AudioVideo;Audio;
+          EOF
+          cp dazzle.desktop AppDir/usr/share/applications/dazzle.desktop
+          # Run the icon conversion with build-venv python: pillow was
+          # installed there (system python has no PIL - round-5 bug
+          # where the conversion silently failed via '|| echo' and
+          # linuxdeploy then hard-failed on the missing -i PNG).
+          ./build-venv/bin/python3 -c "
+          from PIL import Image
+          img = Image.open('dazzle/assets/dazzle_icon.png').convert('RGBA')
+          img.thumbnail((512,512), Image.LANCZOS)
+          canvas = Image.new('RGBA',(512,512),(0,0,0,0))
+          canvas.paste(img, ((512-img.width)//2,(512-img.height)//2), img)
+          canvas.save('AppDir/usr/share/icons/hicolor/512x512/apps/dazzle.png')
+          "
+
+      - name: Assemble AppImage with linuxdeploy
+        run: |
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE=$(dirname "$(readlink -f "$0")")
+          # Deps (numpy, moderngl, pyglet...) were pip-installed into
+          # usr/share/dazzle/lib; python only adds the SCRIPT'S dir to
+          # sys.path, so without this export the modules are shipped
+          # but unimportable (ModuleNotFoundError: numpy).
+          export PYTHONPATH="$HERE/usr/share/dazzle/lib${PYTHONPATH:+:$PYTHONPATH}"
+          exec "$HERE/usr/bin/python3" "$HERE/usr/share/dazzle/main.py" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          # Fail EARLY if the dep bundle is missing/empty rather than
+          # shipping an image that dies on first import (round-9 lesson:
+          # the '--target lib' install silently producing nothing showed
+          # up only as a user-facing ModuleNotFoundError in the smoke
+          # test, after a full linuxdeploy pass).
+          test -d AppDir/usr/share/dazzle/lib/numpy \
+            || { echo "::error::deps missing from AppDir/usr/share/dazzle/lib (numpy absent)"; exit 1; }
+          # NOTE: do NOT pre-create AppDir/usr/bin/python3 here.
+          # linuxdeploy deploys the -e executable itself; a pre-made
+          # symlink (tried earlier) becomes a dangling relative link
+          # and linuxdeploy's copy onto it fails with ENOENT.
+          ./tooling/linuxdeploy \
+            --appdir AppDir \
+            -e build-venv/bin/python3 \
+            -d AppDir/usr/share/applications/dazzle.desktop \
+            -i AppDir/usr/share/icons/hicolor/512x512/apps/dazzle.png \
+            --output appimage
+          # verify the interpreter actually landed
+          test -f AppDir/usr/bin/python3 \
+            || { echo "::error::linuxdeploy did not deploy python3"; exit 1; }
+          mv dazzle*.AppImage "dazzle-${{ github.ref_name }}-x86_64.AppImage"
+
+      - name: Smoke-test the AppImage (headless check)
+        run: |
+          chmod +x "dazzle-${{ github.ref_name }}-x86_64.AppImage"
+          OUT=$("./dazzle-${{ github.ref_name }}-x86_64.AppImage" 2>&1 | head -20) || true
+          echo "$OUT"
+          if echo "$OUT" | grep -q "ModuleNotFoundError"; then
+            echo "::error::AppImage has a missing module:"
+            echo "$OUT"
+            exit 1
+          fi
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dazzle-linux
+          path: dazzle-*-x86_64.AppImage
+
+  release:
+    # Publishes whatever SUCCEEDED. A tag push or a manual make_release
+    # run publishes under the tag (manual runs fall back to a moving
+    # 'builds' tag). Platform failures do NOT block the release: a
+    # failed platform simply contributes no artifacts, so e.g. a
+    # windows-only success yields a windows-only release.
+    needs: [windows, macos, linux]
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/') ||
+       inputs.make_release == true) &&
+      !(needs.windows.result == 'failure' &&
+        needs.macos.result == 'failure' &&
+        needs.linux.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'builds' }}
+          files: |
+            artifacts/**/*.dmg
+            artifacts/**/*.exe
+            artifacts/**/*.AppImage
+            artifacts/**/*.zip
+          generate_release_notes: true

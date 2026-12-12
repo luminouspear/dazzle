@@ -28,32 +28,59 @@ from .legacy import LegacyScene
 
 _PKG_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ROOT_DIR = os.path.dirname(_PKG_DIR)
-USER_PLUGINS_DIR = os.path.join(_ROOT_DIR, "user_plugins")
-# NOTE: frozen builds override this below (plugins live next to exe)
+# WRITABLE PLUGIN DIR (ALL platforms, frozen or not): user-added
+# plugins live here. Frozen builds ALSO seed the bundled example
+# plugins here on first launch, so installed apps load plugins ONLY
+# from this folder — never from inside the bundle (PyInstaller
+# _internal/, .app Resources, etc.). Source runs keep the repo's
+# user_plugins/ folder as the dev location. Anchored on DATA_DIR from
+# constants.py so all user data shares one root (macOS: App Support;
+# Windows frozen: beside the exe; source: the repo root).
 import sys as _sys
+import shutil as _shutil
+
+_BUNDLED_EXAMPLES = None
 if getattr(_sys, "frozen", False):
-    USER_PLUGINS_DIR = os.path.join(
-        os.path.dirname(os.path.abspath(_sys.executable)),
+    if _sys.platform == "darwin":
+        # .app bundle: examples staged by build_mac_bundle.py
+        _BUNDLED_EXAMPLES = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(
+                os.path.abspath(_sys.executable)))),
+            "Resources", "payload", "user_plugins")
+    else:
+        # Windows/Linux PyInstaller onedir: datas under _internal/
+        _BUNDLED_EXAMPLES = os.path.join(
+            os.path.dirname(os.path.abspath(_sys.executable)),
+            "_internal", "user_plugins")
+
+USER_PLUGINS_DIR = os.path.join(_ROOT_DIR, "user_plugins")
+
+_USER_APP_SUPPORT_DIR = None
+try:
+    from .constants import DATA_DIR as _dd
+    _USER_APP_SUPPORT_DIR = os.path.join(_dd, "user_plugins")
+except Exception:
+    _base = os.environ.get("HOME") or os.path.expanduser("~")
+    _USER_APP_SUPPORT_DIR = os.path.join(
+        _base, "Library", "Application Support", "dazzle",
         "user_plugins")
 
-# WRITABLE PLUGIN DIR (macOS .app bundles): the bundle is codesigned
-# as a sealed unit — writing into it breaks the seal (Gatekeeper
-# "damaged"/re-prompts), and App Management TCC often blocks the write
-# outright. Bundled example plugins ship inside the app; user-added
-# plugins go in the platform-standard per-user location. macOS only:
-# Windows plugins sit beside the exe (freely writable, per-user
-# install dir), Linux AppImages extract before editing. Anchored on
-# DATA_DIR from constants.py so all user data shares one root.
-_USER_APP_SUPPORT_DIR = None
-if _sys.platform == "darwin":
+# ---- first-launch seeding: copy bundled example plugins into the
+# writable folder, never overwriting anything already there (user
+# edits survive upgrades; deleted examples are restored) ----
+if _BUNDLED_EXAMPLES and _USER_APP_SUPPORT_DIR \
+        and os.path.isdir(_BUNDLED_EXAMPLES):
     try:
-        from .constants import DATA_DIR as _dd
-        _USER_APP_SUPPORT_DIR = os.path.join(_dd, "user_plugins")
-    except Exception:
-        _base = os.environ.get("HOME") or os.path.expanduser("~")
-        _USER_APP_SUPPORT_DIR = os.path.join(
-            _base, "Library", "Application Support", "dazzle",
-            "user_plugins")
+        os.makedirs(_USER_APP_SUPPORT_DIR, exist_ok=True)
+        for _fn in sorted(os.listdir(_BUNDLED_EXAMPLES)):
+            if not _fn.endswith(".py") or _fn.startswith("_"):
+                continue
+            _dst = os.path.join(_USER_APP_SUPPORT_DIR, _fn)
+            if not os.path.exists(_dst):        # NEVER overwrite
+                _shutil.copy2(os.path.join(_BUNDLED_EXAMPLES, _fn),
+                              _dst)
+    except OSError as _e:
+        print("!! user plugin seeding failed: %r" % (_e,), flush=True)
 
 SCENE_REGISTRY = {}
 _PROBLEMS = []      # (scene_id, [problems]) collected during the scan
@@ -131,9 +158,12 @@ _LEGACY = {}
 for _sid, (_nm, _dp) in _LEGACY.items():
     SCENE_REGISTRY[_sid] = LegacyScene(_sid, _nm)
 
-# ---- user plugin scan (user_plugins/ dir, AFTER the builtins) ----
+# ---- user plugin scan (SOURCE RUNS ONLY: repo user_plugins/ dir,
+# AFTER the builtins). Frozen builds skip this — installed apps load
+# plugins only from the writable folder below. ----
 _USER_SCENES = []
-if os.path.isdir(USER_PLUGINS_DIR):
+if not getattr(_sys, "frozen", False) \
+        and os.path.isdir(USER_PLUGINS_DIR):
     for _fn in sorted(os.listdir(USER_PLUGINS_DIR)):
         if not _fn.endswith(".py") or _fn.startswith("_"):
             continue
@@ -167,8 +197,9 @@ if os.path.isdir(USER_PLUGINS_DIR):
         _scan_module(_mod, "user_plugins/" + _fn)
         _USER_SCENES += [s for s in SCENE_REGISTRY if s not in _before]
 
-# ---- writable plugin scan (macOS: ~/Library/Application Support/) ----
-# Scanned AFTER the bundled user_plugins/ dir; same rules, same
+# ---- writable plugin scan (ALL platforms; frozen builds load ONLY
+# from here — bundled examples were seeded in on first launch) ----
+# Scanned AFTER the repo user_plugins/ dir; same rules, same
 # registration. Created lazily — a missing dir just skips the scan.
 if _USER_APP_SUPPORT_DIR:
     if not os.path.isdir(_USER_APP_SUPPORT_DIR):

@@ -342,6 +342,13 @@ _SETTINGS_TRUE_DEFAULTS = {
     "editor_bold": False,
     "auto_random": False,
     "window_centered": False,
+    # first-launch flow flags (welcome.py / disclaimer.py): default
+    # False (not yet shown/acked). MUST be whitelisted here — the
+    # sanitizer DROPs unknown keys, which wiped them on every launch
+    # and made the welcome modal reappear forever (bug: "welcome comes
+    # up on every launch", fixed 2026-12-13).
+    "welcome_shown": False,
+    "disclaimer_ack": False,
 }
 
 _SETTINGS_STR_DEFAULTS = {
@@ -1421,12 +1428,19 @@ def reconcile_window(app):
                     lambda dt2: _focus_hwnd(hwnd), 1.0)
 
         pyglet.clock.schedule_once(_apply_move, 0.25)
-    elif not app.win.visible:
+    elif not app.win.visible and not getattr(app, "_quit_requested",
+                                             False):
         # NO deferred move (non-Windows, or monitor unresolved):
         # nothing else will reveal the window — run() no longer calls
         # set_visible(True) (that regressed to showing the unready
         # white window during warm-up). Reveal here at the first
         # reconciled, rendered frame instead.
+        # CLOSE-POP FIX (2026-12-13): after the X button (or menu
+        # quit), on_window_close hides the window and sets
+        # _quit_requested, but the event loop still services a few
+        # frames before shutdown. Without this guard each of those
+        # frames re-revealed the window — observed as the window
+        # instantly popping back open after close.
         app.win.set_visible(True)
         print("[diag] window revealed (no deferred move)")
 

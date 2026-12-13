@@ -149,6 +149,14 @@ def handle_escape(app):
     app.confirm_stamp = time.monotonic()
 
 def on_key(app, symbol, modifiers):
+    # WELCOME first-launch modal: swallow every key while active
+    # (ENTER/SPACE ack and start audio; ESC also acks — approved
+    # behavior: there is no "decide later" path that keeps capture off).
+    wm = getattr(app, "welcome_modal", None)
+    if wm is not None:
+        if symbol == K.ESCAPE:
+            print("[esc-diag] on_key ESC: welcome modal active")
+        return wm.on_key(symbol, modifiers)
     if symbol == K.ESCAPE:
         print("[esc-diag] on_key ESC: confirm_quit=%r fs(pyglet)=%r "
               "fs(manual)=%r editor=%r list=%r saving=%r"
@@ -387,6 +395,14 @@ def on_text(app, text):
 
 
 def on_mouse_press(app, x, y, button, modifiers):
+    # WELCOME first-launch modal: swallow every click while active;
+    # a press inside the [ NEXT ] rect acks (button is clickable per
+    # the Screenshot 46 markup, 2026-12-13). Also suppresses the
+    # double-click-fullscreen and drag-arm behaviors underneath.
+    wm = getattr(app, "welcome_modal", None)
+    if wm is not None:
+        # draw() stores its own hit rects; just forward the click.
+        return wm.on_mouse_press(x, y, button, modifiers)
     if getattr(app, "drag_state", None) is not None \
         and app.drag_state.get("dragging_os"):
         app.drag_state = None

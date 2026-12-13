@@ -18,7 +18,7 @@ APP_NAME = "dazzle"
 try:
     from ._version import APP_VERSION   # stamped from git tag at build time
 except ImportError:
-    APP_VERSION = "1.0.1-alpha"         # dev default: untagged source checkouts
+    APP_VERSION = "1.0.2-alpha"         # dev default: untagged source checkouts
 
 # FROZEN PATH POLICY: in a PyInstaller build __file__ points inside the
 # bundle, so ROOT_DIR is derived from sys.executable there.

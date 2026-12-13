@@ -40,6 +40,7 @@ from .bands import BandState
 from .audio import AudioTap
 from .library import VisLibrary
 from .menu import Menu
+from .welcome import WelcomeModal
 from .scenes import get_scene
 from . import filters as filters_mod
 from .windowing import (load_settings, save_settings, write_json,
@@ -71,6 +72,29 @@ np_provider = nowplaying.np_provider
 # the original worker.
 
 _shutdown_requested = False
+
+
+def _break_alt_loop(app):
+    """QUIT BRIDGE (2026-12-13): X button, menu quit and the ESC
+    ladder all signal via app._quit_requested. The legacy manual pump
+    polled that flag every frame — the macOS NSApp.run() alternate
+    event loop does NOT (nothing registered it with pyglet's global
+    app state, so pyglet.app.exit() was a no-op on it). Regression:
+    window hid, process lived forever. Fix: break the Cocoa alternate
+    loop explicitly (has_exit + platform notify + NSApp.stop_) so
+    NSApp.run() returns and run()'s shared finally performs the real
+    shutdown (audio teardown, settings flush, os._exit). The native
+    Dock-right-click Quit path uses AppKit terminate: and is NOT
+    routed through here. Safe to call repeatedly and from any
+    context; returns True if a live alt loop was broken."""
+    alt = getattr(app, "_alt_loop", None)
+    if alt is None:
+        return False
+    try:
+        alt.exit()
+    except Exception as e:
+        print("[eventloop] alt-loop exit failed: %r" % e, flush=True)
+    return True
 # legacy path: part-type name -> shader index. Constant; hoisted out
 # of render() so the dict isn't rebuilt every frame.
 TYPE_INDEX = {nm: i for i, nm in enumerate(
@@ -263,7 +287,22 @@ class App:
         # audio capture — created here (post-__main__-guard), never at
         # module level; settings pass through so "audio_device" is
         # actually honored by the worker
-        self.tap = AudioTap(self.settings)
+        # WELCOME GATE (first launch, all platforms): park the capture
+        # pipeline behind DEFERRED_S until the user acks the welcome
+        # modal (privacy: nothing is captured before an explicit
+        # acknowledgment). welcome.WelcomeModal.accept() calls
+        # tap.start_now(); later launches construct AudioTap normally
+        # (its own START_DELAY_S window-fronting shim applies).
+        # STARTUP --welcome (DAZZLE_WELCOME=1): force-show the modal
+        # even when welcome_shown is saved, for testing/re-auth runs.
+        import os as _os
+        forced_welcome = _os.environ.get("DAZZLE_WELCOME") == "1"
+        from .welcome import welcome_needed, DEFERRED_S as WELCOME_DEFER
+        self._welcome_pending = forced_welcome \
+            or welcome_needed(self.settings)
+        self.tap = AudioTap(
+            self.settings,
+            start_delay=WELCOME_DEFER if self._welcome_pending else None)
 
         set_overlay_bold(bool(self.settings.get("editor_bold", False)))
         self.toast_text = ""
@@ -397,6 +436,33 @@ class App:
         self.overlays = Overlays()
         # self.editor = EditorPanel(self)
         self.editor = Menu(self)
+        # FIRST-LAUNCH FLOW (v16): the epilepsy/photosensitivity
+        # DISCLAIMER comes FIRST (declining quits the app), then the
+        # welcome modal. The overlay slot (app.welcome_modal) hosts
+        # both stages in sequence; input.py's existing intercept routes
+        # keys/clicks to whichever is active (same duck-type interface).
+        # Audio stays parked until the LAST modal's accept() calls
+        # tap.start_now(); the black veil dies with the overlay slot.
+        # Stage selection:
+        #   disclaimer unacked -> DisclaimModal (decline = quit;
+        #                          accept chains to welcome if needed)
+        #   disclaimer acked, welcome unacked -> WelcomeModal
+        #   both acked         -> None (normal startup)
+        # STARTUP --welcome (DAZZLE_WELCOME=1) force-shows the welcome
+        # stage regardless (used for testing/re-auth runs).
+        from .disclaimer import DisclaimModal
+        _need_disclaim = not bool(
+            getattr(self, "settings", {}).get("disclaimer_ack", False))
+        _need_welcome = bool(self._welcome_pending)
+        if _need_disclaim and not _need_welcome:
+            # dan dialed welcome already; still MUST see disclaimer
+            self.welcome_modal = DisclaimModal(self)
+        elif _need_disclaim:
+            self.welcome_modal = DisclaimModal(self)
+        elif _need_welcome:
+            self.welcome_modal = WelcomeModal(self)
+        else:
+            self.welcome_modal = None
         self.apply_fps_limit()
         self.perf = PerfManager(self)
         
@@ -599,6 +665,12 @@ class App:
         # pyglet's event loop, so pyglet.app.exit() is a no-op here.
         # Raise the flag the pump loop actually checks.
         self._quit_requested = True
+        # QUIT BRIDGE: under the NSApp.run() alternate event loop
+        # (macOS), pyglet.app.exit() cannot stop it — the alt loop
+        # instance is app-owned, not pyglet's global default. Break it
+        # explicitly; frame()'s quit-flag branch would also catch this
+        # on the next tick, but calling it here removes any lag.
+        _break_alt_loop(self)
         # Instant visual exit: hide the window NOW, before the pump
         # loop's final frame / teardown. The user perceives an
         # immediate close; cleanup continues in the background.
@@ -1189,6 +1261,13 @@ class App:
                     break
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
+        elif self.welcome_modal is not None:
+            # WELCOME first-launch modal: full-window overlay. Sits at
+            # the TOP of the overlay ladder (drawn last), above HUD/
+            # clock; input.py routes all keys into it while active.
+            if self.show_hud:
+                self.overlays.draw_hud(self, vals, scene_obj)
+            self.welcome_modal.draw()
         elif self.editor_open:
             self.editor.draw()
             # Publish the menu panel's screen rect so the clock can
@@ -1344,6 +1423,17 @@ def run():
 
     def frame(dt):
         try:
+            # QUIT BRIDGE: under NSApp.run() nothing else watches
+            # _quit_requested (the manual pump that used to poll it is
+            # not running). Any quit path — X button, menu quit,
+            # double-ESC confirm — sets the flag and also called
+            # pyglet.app.exit(), which cannot stop THIS loop (the alt
+            # loop instance was never registered with pyglet's global
+            # app state). Break it here; the shared finally below then
+            # performs the full shutdown.
+            if getattr(app, "_quit_requested", False):
+                _break_alt_loop(app)
+                return
             if _shutdown_requested:
                 pyglet.app.exit()
                 return
@@ -1566,6 +1656,8 @@ def run():
                 try:
                     from pyglet.app.cocoa import CocoaAlternateEventLoop
                     _alt = CocoaAlternateEventLoop()
+                    app._alt_loop = _alt      # QUIT BRIDGE target (see
+                                              # _break_alt_loop above)
                     _cap = app._effective_fps_cap() or 60.0
                     pyglet.clock.schedule_interval(frame, 1.0 / _cap)
                     pyglet.clock.schedule_once(

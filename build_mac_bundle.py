@@ -80,8 +80,24 @@ RES_DIR = os.path.join(CONTENTS, "Resources")
 STAGE = os.path.join(RES_DIR, "payload")
 
 ICON_PNG = os.path.join(PKG, "assets", "dazzle_icon.png")
+# MAC ICON OVERRIDE (2026-12-13): macOS ships dazzle_icon_mac.png — a
+# dedicated full-square master the user maintains separately; other
+# platforms keep dazzle_icon.png. Both are full-bleed art, so the
+# masked-master pipeline (tools/make_app_icon.swift) treats them
+# identically: inset to 82.4%, squircle-clip, transparent margins.
+MAC_ICON_PNG = os.path.join(PKG, "assets", "dazzle_icon_mac.png")
+ICON_PNG_BUILD = MAC_ICON_PNG if sys.platform.startswith("darwin") \
+    else ICON_PNG
 ICONSET = os.path.join(DIST, "dazzle.iconset")
 ICNS = os.path.join(RES_DIR, "dazzle.icns")
+# Finder "grey box" fix: the raw icon is edge-to-edge artwork, which
+# the Dock draws fine but Finder composites onto a generic grey tile
+# in grid views (Applications etc.). tools/make_app_icon.swift pads it
+# onto a 1024 transparent canvas at Apple's 82.4% icon-grid inset and
+# clips to the squircle mask; the full multi-size iconset is then cut
+# from that master (legacy single-size sips path kept as fallback).
+APP_ICON_TOOL = os.path.join(ROOT, "tools", "make_app_icon.swift")
+MASTER_ICON = os.path.join(DIST, "dazzle_master_icon.png")
 
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
@@ -292,35 +308,90 @@ def stage_payload():
 # --------------------------------------------------------------------
 
 def make_icns():
-    if not os.path.isfile(ICON_PNG):
-        print("note: %s not found — building without icon" % ICON_PNG)
+    if not os.path.isfile(ICON_PNG_BUILD):
+        print("note: %s not found — building without icon" % ICON_PNG_BUILD)
         return False
     os.makedirs(RES_DIR, exist_ok=True)
-    rc = run(["sips", "-s", "format", "icns", ICON_PNG,
+
+    # ---- preferred path: Swift squircle master + full iconset ----
+    # Produces 16..1024 @1x/@2x from a padded, masked 1024 master, so
+    # Finder renders the icon full-frame (no grey system tile) and the
+    # Dock/About show properly antialiased art at every size.
+    if os.path.isfile(APP_ICON_TOOL):
+        try:
+            res = run(["swift", APP_ICON_TOOL, ICON_PNG_BUILD, MASTER_ICON])
+        except Exception as exc:
+            print("note: app-icon tool errored (%r) — falling back to "
+                  "sips" % exc)
+            res = None
+        if res is not None and res.returncode == 0 \
+                and os.path.isfile(MASTER_ICON):
+            if _make_iconset(master=MASTER_ICON):
+                if os.path.isdir(ICONSET):
+                    ok = run(["iconutil", "-c", "icns", ICONSET,
+                              "-o", ICNS]).returncode == 0
+                    shutil.rmtree(ICONSET, ignore_errors=True)
+                    if ok:
+                        print("icon written: %s (masked master, "
+                              "full iconset)" % ICNS)
+                        return True
+            print("note: iconset path failed — trying legacy sips")
+        elif res is not None:
+            print("note: make_app_icon rc=%d — trying legacy sips path"
+                  % res.returncode)
+
+    # ---- legacy fallback: single 512 direct sips conversion ----
+    rc = run(["sips", "-s", "format", "icns", ICON_PNG_BUILD,
               "--out", ICNS]).returncode
     if rc == 0:
         print("icon written: %s" % ICNS)
         return True
     print("note: direct sips icns conversion failed (rc=%d) — "
           "trying multi-size iconset path" % rc)
+    if _make_iconset(master=None):
+        if os.path.isdir(ICONSET):
+            ok = run(["iconutil", "-c", "icns", ICONSET,
+                      "-o", ICNS]).returncode == 0
+            shutil.rmtree(ICONSET, ignore_errors=True)
+            if ok:
+                print("icon written (iconset path): %s" % ICNS)
+                return True
+    shutil.rmtree(ICONSET, ignore_errors=True)
+    print("note: icon generation failed — building without icon")
+    return False
+
+
+def _make_iconset(master=None):
+    """Cut a complete dazzle.iconset from `master` (masked 1024 PNG) or
+    — when master is None — from the raw build icon (legacy behavior:
+    plain square downscales, no @2x files)."""
     if os.path.isdir(ICONSET):
         shutil.rmtree(ICONSET)
     os.makedirs(ICONSET)
+    src = master or ICON_PNG_BUILD
+    # (size, suffix): every required @1x plus its @2x companion.
+    entries = [
+        (16, ""), (32, "@2x"),
+        (32, ""), (64, "@2x"),
+        (128, ""), (256, "@2x"),
+        (256, ""), (512, "@2x"),
+        (512, ""),
+        (1024, "@2x"),        # represented as icon_512@2x.png
+    ]
+    if master is None:
+        # legacy: keep the exact pre-existing flat set (no @2x names)
+        entries = [(s, "") for s, suff in entries if suff == ""]
     ok = True
-    for s in (16, 32, 64, 128, 256, 512):
-        out = os.path.join(ICONSET, "icon_%dx%d.png" % (s, s))
-        if run(["sips", "-z", str(s), str(s), ICON_PNG,
+    for s, suff in entries:
+        out = os.path.join(ICONSET,
+                           "icon_%dx%d%s.png" % (s, s, suff))
+        # 512@2x == 1024: cut it from the master directly (no upscale
+        # of a smaller render), matching Apple's iconset expectations.
+        target = 1024 if (s, suff) == (512, "@2x") else s
+        if run(["sips", "-z", str(target), str(target), src,
                 "--out", out]).returncode != 0:
             ok = False
             break
-    if ok:
-        ok = run(["iconutil", "-c", "icns", ICONSET,
-                  "-o", ICNS]).returncode == 0
-    shutil.rmtree(ICONSET, ignore_errors=True)
-    if ok:
-        print("icon written (iconset path): %s" % ICNS)
-    else:
-        print("note: icon generation failed — building without icon")
     return ok
 
 
@@ -934,18 +1005,39 @@ def make_dmg():
     *image*: the bundle is mounted verbatim, symlinks and xattrs
     intact, so the seal cannot be broken by extraction. hdiutil is
     stock macOS; no extra tooling.
+
+    v17: the image now also carries an /Applications SYMLINK so
+    Finder shows the standard drag-to-Install layout (dazzle.app ->
+    Applications). hdiutil preserves symlinks in UDZO images; mounting
+    or copying the app out never follows/breaks them, and the app's
+    own codesign seal is untouched by a sibling symlink.
     """
     dpath = os.path.join(DIST, "dazzle-macos.dmg")
     if os.path.exists(dpath):
         os.remove(dpath)
+    # staging dir: REAL app copy + Applications symlink. v17.1: the
+    # app must be COPIED into the image, not symlinked — hdiutil
+    # preserves a symlink as a symlink, giving a dangling absolute
+    # path to the build machine (and a ~17 KB empty image).
+    # copytree(symlinks=True) keeps the bundle's INTERNAL symlinks
+    # (Versions/Current etc.) intact, which the codesign seal needs.
+    stage = os.path.join(DIST, "_dmg_stage")
+    if os.path.isdir(stage):
+        shutil.rmtree(stage)
+    os.makedirs(stage)
+    app_name = os.path.basename(APP)
+    shutil.copytree(APP, os.path.join(stage, app_name),
+                    symlinks=True)
+    os.symlink("/Applications", os.path.join(stage, "Applications"))
     rc = subprocess.run(
-        ["hdiutil", "create", "-volname", "Dazzle", "-srcfolder", APP,
-         "-ov", "-format", "UDZO", dpath],
+        ["hdiutil", "create", "-volname", "Dazzle", "-srcfolder",
+         stage, "-ov", "-format", "UDZO", dpath],
         capture_output=True, text=True)
     if rc.returncode != 0:
         raise RuntimeError("hdiutil create failed: %s%s"
                            % (rc.stdout, rc.stderr))
-    print("OK: %s" % dpath)
+    shutil.rmtree(stage, ignore_errors=True)
+    print("OK: %s (app + Applications symlink)" % dpath)
     return dpath
 
 

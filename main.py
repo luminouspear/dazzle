@@ -129,6 +129,14 @@ while _args:
     elif _arg.startswith("--bench-mode="):
         os.environ["DAZZLE_BENCH"] = "1"
         os.environ["DAZZLE_BENCH_MODE_TEST"] = _arg.split("=", 1)[1]
+    elif _arg == "--welcome":
+        # STARTUP --welcome (2026-12-13): force the full first-launch
+        # welcome sequence on ANY launch: show the modal (ignoring a
+        # saved welcome_shown), and on macOS wipe dazzle's own TCC
+        # Screen Recording entry on ack (tccutil reset per bundle id)
+        # so the user re-authorizes as though on a brand-new install.
+        # Other apps' grants are untouched.
+        os.environ["DAZZLE_WELCOME"] = "1"
     else:
         _rest.append(_arg)          # keep for pyglet (its flags)
 sys.argv = sys.argv[:1] + _rest

@@ -2024,6 +2024,12 @@ class AudioTap:
     # grace (FIRST_DATA_GRACE_S) far exceeds this delay, so the
     # stall watchdog won't fight the timer.
     START_DELAY_S = 2.0
+    # DEFERRED_S: welcome-gate parking delay. The first-launch welcome
+    # modal constructs AudioTap with start_delay=DEFERRED_S; the
+    # capture pipeline (helper spawn, TCC prompt, mic access) waits
+    # until welcome.start_now() releases it. Also the sentinel the
+    # __init__ branches on to recognize a parked tap.
+    DEFERRED_S = 86400.0
 
     def __init__(self, settings=None, start_delay=None):
         self.settings = settings or {}
@@ -2056,6 +2062,7 @@ class AudioTap:
         self._thread_mode = sys.platform.startswith("darwin")
         self._thread = None
         self._thread_stop = threading.Event()
+        self._timer = None          # pending start-delay timer handle
         # SMOKE-TEST SUPPRESSION (2026-12-04): DAZZLE_NO_AUDIO=1
         # disables the capture pipeline entirely — no helper spawn, no
         # SCK probe, therefore no TCC Screen Recording prompt. Used by
@@ -2076,15 +2083,29 @@ class AudioTap:
         # keep the compiled helper in sync with its source (macOS):
         # recompiles only when audio-macos.swift's hash changed.
         ensure_mac_helper_built()
-        if self._start_delay > 0:
+        if self._start_delay >= AudioTap.DEFERRED_S:
+            # WELCOME GATE (2026-12): the first-launch welcome modal
+            # parks capture entirely — no helper spawn, no TCC prompt,
+            # no mic access — until the user acks the screen. The
+            # timer is parked at DEFERRED_S; start_now() releases it.
             self._last_spawn = time.monotonic()   # stall-guard baseline
-            t = threading.Timer(self._start_delay, self._spawn_worker)
-            t.daemon = True
-            t.start()
+            self._timer = threading.Timer(AudioTap.DEFERRED_S,
+                                          self._spawn_worker)
+            self._timer.daemon = True
+            self._timer.start()
+            print("Audio: capture deferred — waiting for the "
+                  "first-launch welcome acknowledgment.", flush=True)
+        elif self._start_delay > 0:
+            self._last_spawn = time.monotonic()   # stall-guard baseline
+            self._timer = threading.Timer(self._start_delay,
+                                          self._spawn_worker)
+            self._timer.daemon = True
+            self._timer.start()
             print("Audio: capture pipeline starts in %.1fs "
                   "(lets the window appear before the permission "
                   "prompt)." % self._start_delay, flush=True)
         else:
+            self._timer = None
             self._spawn_worker()        # good citizenship: reap orphans left by dead previous sessions
         # (skipped while a scan is running; harmless otherwise)
         reap_orphan_workers()
@@ -2126,6 +2147,28 @@ class AudioTap:
                       "(Terminal/iTerm, etc.) — enable that app, "
                       "not 'dazzle', under System Settings > Privacy "
                       "& Security > Screen Recording.", flush=True)
+
+    def start_now(self):
+        """Release the welcome gate: cancel the parked DEFERRED_S
+        timer and spawn the capture pipeline immediately. Safe to call
+        regardless of state (no timer, already spawned)."""
+        t = self._timer
+        self._timer = None
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        if getattr(self, "_audio_suppressed", False):
+            return                      # DAZZLE_NO_AUDIO smoke tests
+        # Spawn only if nothing is live yet (poll() watchdog would
+        # otherwise have re-spawned anyway, but be explicit here).
+        if self._thread_mode:
+            if self._thread is None or not self._thread.is_alive():
+                self._spawn_worker()
+        else:
+            if self.proc is None or self.proc.poll() is not None:
+                self._spawn_worker()
 
     def _spawn_worker(self):
         """Replace the current capture pipeline. Kills the old one

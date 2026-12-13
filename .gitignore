@@ -91,8 +91,11 @@ dazzle/native/bin/
 tools/**/*.sha256
 
 # local-only docs and media
-*.png
+.png
 *.gif
+.jpg
+
+_workspace/
 
 # Stray shell redirects: pw-record/parec "- >" accidents land here
 /-

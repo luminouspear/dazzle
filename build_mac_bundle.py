@@ -26,11 +26,16 @@
 # Dependencies are frozen INTO the bundle at build time (like every
 # other app): no first-run pip, no CLT requirement at user launch.
 #
-# NOTE (distribution): the copied interpreter still resolves its dylibs/
-# stdlib via the build machine's Homebrew Python framework. For zips
-# distributed to other Macs, Contents/Frameworks/Python.framework must
-# be vendored and PYTHONHOME pointed at it (follow-up; tracked in the
-# smoke-test notes). On the build machine everything runs as-is.
+# RELOCATABILITY (2026-12-12, final): the vendored mini-framework made
+# dazzle-bin itself relocatable, but the stdlib's extension modules
+# (_ssl/_hashlib -> OpenSSL, _decimal -> mpdecimal, _lzma -> xz,
+# _sqlite3 -> sqlite, _zstd -> zstd) still carried ABSOLUTE
+# /opt/homebrew install names, so the app only ran on machines with
+# the identical Homebrew install. vendor_dylibs() (called during
+# build_app) now scans every Mach-O under Contents/, copies any
+# third-party dylib into Contents/Frameworks/, and rewrites the
+# references to @rpath — the bundle ends up with zero non-system
+# absolute dependencies and runs on a clean Mac.
 #
 # Signing: ad-hoc (`codesign -s -`, no dev account). TCC consequence:
 # each rebuild changes the cdhash, so Screen Recording grants must be
@@ -55,6 +60,8 @@ import zipfile
 APP_NAME = "dazzle"
 BUNDLE_NAME = "dazzle.app"
 BUNDLE_ID = "net.dazzle.visualizer"
+ENTITLEMENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "mac_entitlements.plist")
 VERSION = "1.0"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.path.join(ROOT, ".venv", "bin", "python")
@@ -251,7 +258,8 @@ def stage_payload():
         # the responsible-process attribution already protects us;
         # this covers the standalone case.
         ident = _find_signing_identity() or "-"
-        rc = run(["codesign", "--force", "-s", ident, helper]).returncode
+        rc = run(["codesign", "--force", "--options", "runtime",
+                  "-s", ident, helper]).returncode
         if rc != 0:
             print("note: helper codesign failed (rc=%d) — ad-hoc "
                   "linker signature kept" % rc)
@@ -321,16 +329,24 @@ def make_icns():
 # --------------------------------------------------------------------
 
 def _find_signing_identity():
-    """First usable stable identity for codesign. Ad-hoc ("-") is
-    deliberately excluded: its cdhash churns every build and TCC
-    re-prompts. Returns the SHA-1 hash of the best identity found."""
+    """Best identity for codesign. Ad-hoc ("-") is deliberately
+    excluded: its cdhash churns every build and TCC re-prompts.
+
+    Preference order for notarizable distribution:
+      1. "Developer ID Application" (the only kind Apple's notary
+         accepts for third-party distribution);
+      2. Apple Development / Apple Distribution (notarization will
+         still reject these, but they sign stably);
+      3. any self-signed codesigning cert (TCC-stable locally, but
+         NOT notarizable — a loud warning is printed).
+    Returns the SHA-1 hash of the best identity found."""
     # NOTE: invoked WITHOUT -p codesigning — the policy filter
     # requires an extendedKeyUsage=codeSigning extension, which
     # Apple-rooted chains sometimes fail to match even when valid;
-    # the unfiltered listing works for both cert kinds.
+    # the unfiltered listing works for all cert kinds.
     out = subprocess.run(["security", "find-identity", "-v"],
                          capture_output=True, text=True).stdout or ""
-    best = None
+    dev_id = apple_cert = self_signed = None
     for line in out.splitlines():
         if "CSSMERR" in line:            # invalid/untrusted identity
             continue
@@ -339,13 +355,22 @@ def _find_signing_identity():
         if not m:
             continue
         sha1, name = m.group(1), m.group(2)
-        # Apple Development/Distribution need a paid account's team;
-        # self-signed certs carry no team id and are ideal here.
-        if "Apple Development" in name or "Apple Distribution" in name:
-            best = best or sha1
-            continue
-        return sha1        # any self-signed codesigning cert wins
-    return best
+        if "Developer ID Application" in name:
+            dev_id = dev_id or sha1
+        elif "Apple Development" in name or "Apple Distribution" in name:
+            apple_cert = apple_cert or sha1
+        elif self_signed is None:
+            self_signed = sha1        # any self-signed codesigning cert
+    if dev_id:
+        return dev_id
+    if apple_cert:
+        return apple_cert
+    if self_signed:
+        print("warning: signing with a SELF-SIGNED identity — TCC-stable "
+              "locally but NOT notarizable. Install a Developer ID "
+              "Application certificate for distribution (see "
+              "MACPUBLISH.md).")
+    return self_signed
 
 
 # --------------------------------------------------------------------
@@ -499,22 +524,49 @@ def build_app():
         shutil.rmtree(APP, ignore_errors=True)
     os.rename(APP_STAGING, APP)
 
-    # 5. Sign. Prefer a STABLE code-signing identity (self-signed
-    #    cert in the keychain — see MACPYTHONAPP.md "Stable signing");
-    #    ad-hoc fallback changes cdhash every build, forcing a TCC
-    #    Screen Recording re-approval per rebuild.
+    # 4b. Vendor third-party dylibs + make every Mach-O relocatable.
+    #     MUST run before codesign (install_name_tool breaks seals).
+    vendor_dylibs()
+
+    # 4c. Sweep-sign EVERY Mach-O with the FINAL identity + the
+    #     hardened-runtime flag, deepest paths first (nested binaries
+    #     must be signed before their containers). Do NOT rely on
+    #     codesign --deep for nested code: --deep demonstrably leaves
+    #     nested frameworks ad-hoc-signed, and under a hardened-
+    #     runtime seal dyld's library validation kills the process
+    #     when nested libs don't match the main executable's identity
+    #     ("different Team IDs"). Uniform per-binary signing with the
+    #     same identity avoids the mismatch entirely.
     sign_identity = _find_signing_identity()
+    machos = []
+    for dirpath, _d, filenames in os.walk(BUNDLE_CONTENTS):
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            if _is_mach_o(p):
+                machos.append(p)
+    # sort deepest-first so nested code signs before containers
+    machos.sort(key=lambda p: p.count(os.sep), reverse=True)
+    for p in machos:
+        run(["codesign", "--force", "--options", "runtime",
+             "--entitlements", ENTITLEMENTS,
+             "--sign", sign_identity or "-", p])
+
+    # 5. Seal the outer bundle. Nested code was already signed in 4c
+    #    with the same identity + hardened runtime; only the outer
+    #    container needs a seal here (no --deep: it would re-sign
+    #    nested code in a way that broke library validation).
     if sign_identity:
-        print("signing with stable identity: %s" % sign_identity)
-        rc = run(["codesign", "--force", "--deep", "-s", sign_identity,
-                  APP]).returncode
+        print("sealing outer bundle with identity: %s" % sign_identity)
+        rc = run(["codesign", "--force", "--options", "runtime",
+                  "--entitlements", ENTITLEMENTS,
+                  "-s", sign_identity, APP]).returncode
     else:
         print("no stable codesigning identity found — ad-hoc signing "
               "(TCC Screen Recording will need re-approval after every "
               "rebuild; create a self-signed cert to fix, see "
               "MACPYTHONAPP.md)")
-        rc = run(["codesign", "--force", "--deep", "-s", "-",
-                  APP]).returncode
+        rc = run(["codesign", "--force", "--options", "runtime",
+                  "--deep", "-s", "-", APP]).returncode
     if rc != 0:
         print("warning: codesign failed (rc=%d) — see header notes" % rc)
 
@@ -531,6 +583,219 @@ def build_app():
 
     print("OK: %s" % APP)
     return APP
+
+
+# --------------------------------------------------------------------
+# Dylib vendoring: make EVERY Mach-O in the bundle relocatable.
+#
+# Why: the vendored Python stdlib's extension modules were built by
+# Homebrew against its own libs by ABSOLUTE path (/opt/homebrew/opt/...).
+# The app therefore only ran on machines with the identical Homebrew
+# install (the CI-artifact failure that motivated the mini-framework,
+# but one level deeper). site-packages turned out clean; only the
+# stdlib's lib-dynload needed fixing.
+#
+# How: walk every Mach-O under Contents/, read otool -L, and for each
+# dependency that is an absolute path OUTSIDE the system (/usr/lib,
+# /System) copy the dylib into Contents/Frameworks/ (preserving its
+# Cellar-resolved real path if it's an /opt/homebrew/opt symlink),
+# rewrite the dependency to @rpath/<basename>, and add an LC_RPATH to
+# the referencing binary pointing at Frameworks. Transitive deps
+# (libssl -> libcrypto in the Cellar) are chased recursively.
+#
+# Location in the pipeline: called from build_app AFTER the .app is
+# assembled and BEFORE codesign (install_name_tool invalidates
+# signatures, so signing must stay last).
+# --------------------------------------------------------------------
+
+SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
+FW_DIR = os.path.join(APP, "Contents", "Frameworks")
+BUNDLE_CONTENTS = os.path.join(APP, "Contents")  # scanned at run time,
+# NOT the staging CONTENTS constant (vendor_dylibs runs after the
+# staging -> .app rename; the staging tree no longer exists then).
+
+
+def _is_mach_o(path):
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return False
+    return magic in (
+        b"\xcf\xfa\xed\xfe",  # MH_MAGIC_64 (little-endian)
+        b"\xfe\xed\xfa\xcf",  # MH_MAGIC_64 (big-endian)
+        b"\xca\xfe\xba\xbe",  # fat binary
+    )
+
+
+def _deps_of(binary):
+    """Absolute install names a Mach-O links against.
+
+    otool -L line 1 after the header is the binary's OWN install name
+    (LC_ID_DYLIB) — for copied dylibs that stays absolute and is not a
+    dependency, so skip it.
+    """
+    out = set()
+    r = subprocess.run(["otool", "-L", binary],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return out
+    for line in r.stdout.splitlines()[2:]:
+        name = line.strip().split(" ")[0]
+        if name.startswith("/") and not name.endswith(":"):
+            out.add(name)
+    return out
+
+
+def _realpath_if_symlink(path):
+    # /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib is a symlink into
+    # the Cellar; copy the REAL file but keep the opt-path name as the
+    # lookup key (that's what the .so files reference).
+    return os.path.realpath(path)
+
+
+def vendor_dylibs():
+    # what we've already vendored, keyed by the ABSOLUTE path as seen
+    # by whoever references it (symlink vs Cellar path both map to the
+    # same real file)
+    vendored = {}   # real_src_path -> @rpath basename
+    renamed = {}    # old_abs_dep -> new @rpath dep (per-dep)
+    rewrites = []   # (path, [(old,new)...], rpaths_needed) for COPIED
+                    # dylibs: their own absolute deps must also be
+                    # rewritten, but step 1's walk skips Contents/
+                    # Frameworks/, so record them here for step 2.
+
+    def ensure_vendored(dep):
+        """Copy dep (and transitively its deps) into Frameworks.
+        Returns the @rpath replacement string, or None if not needed."""
+        real = _realpath_if_symlink(dep)
+        if real in vendored:
+            return vendored[real]
+        if not os.path.isfile(real):
+            print("warning: dependency %s missing on build machine" % dep)
+            return None
+        base = os.path.basename(dep)
+        os.makedirs(FW_DIR, exist_ok=True)
+        dst = os.path.join(FW_DIR, base)
+        if not os.path.exists(dst):
+            shutil.copy2(real, dst)
+            os.chmod(dst, 0o755)
+            print("vendored dylib: %s -> %s" % (real, dst))
+            # chase transitive deps of the freshly copied dylib AND
+            # record fixes for the copy itself (it keeps the same
+            # absolute deps as the original)
+            dst_fixes = []
+            for sub in sorted(_deps_of(dst)):
+                if (sub.startswith(SYSTEM_PREFIXES)
+                        or sub.startswith("@")):
+                    continue
+                if os.path.isfile(sub):
+                    new_sub = ensure_vendored(sub)
+                    vendored.setdefault(_realpath_if_symlink(sub),
+                                        "@rpath/" + os.path.basename(sub))
+                    if new_sub and new_sub != sub:
+                        dst_fixes.append((sub, new_sub))
+            rewrites.append((dst, dst_fixes, True))
+        vendored[real] = "@rpath/" + base
+        return "@rpath/" + base
+
+    # 1. copy + collect
+    changed = []
+    for dirpath, _dirnames, filenames in os.walk(BUNDLE_CONTENTS):
+        if os.path.abspath(dirpath).startswith(os.path.abspath(FW_DIR)):
+            continue  # don't rescan what we're producing
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            if not _is_mach_o(p):
+                continue
+            fixes = []          # (old_install_name, new_name)
+            rpaths_needed = False
+            for dep in sorted(_deps_of(p)):
+                if (dep.startswith(SYSTEM_PREFIXES)
+                        or dep.startswith("@")
+                        or dep.startswith(BUNDLE_CONTENTS)):
+                    continue
+                if not os.path.isfile(dep):
+                    continue
+                new = ensure_vendored(dep)
+                if new and new != dep:
+                    fixes.append((dep, new))
+                    rpaths_needed = True
+            if fixes:
+                changed.append((p, fixes, rpaths_needed))
+
+    changed.extend(rewrites)  # copied dylibs' own deps get patched too
+
+    if not changed:
+        print("dylib vendoring: nothing to fix — bundle already "
+              "relocatable")
+        return
+
+    # 2. rewrite install names + rpaths (before any signing)
+    for p, fixes, rpaths_needed in changed:
+        # Homebrew linker-signed binaries BLOCK install_name_tool
+        # changes silently (rc=0, no effect). Strip the embedded
+        # signature first — the final bundle codesign re-signs.
+        subprocess.run(["codesign", "--remove-signature", p],
+                       capture_output=True)
+        for old, new in fixes:
+            run(["install_name_tool", "-change", old, new, p])
+        if rpaths_needed:
+            # add an rpath pointing at Frameworks relative to THIS
+            # binary's location; skip if already present
+            info = subprocess.run(["otool", "-l", p],
+                                  capture_output=True, text=True).stdout
+            rel_rpath = None
+            if "/Contents/MacOS/" in p:
+                rel_rpath = "@executable_path/../Frameworks"
+            elif "/Contents/Frameworks/" in p:
+                rel_rpath = "@loader_path/../Frameworks"
+            elif "/Contents/Resources/" in p:
+                rel_rpath = ("@executable_path/../Frameworks;"
+                             "@loader_path/../../Frameworks")
+            elif "/site-packages/" in p or "/lib-dynload/" in p:
+                rel_rpath = "@executable_path/../Frameworks"
+            if rel_rpath:
+                have = []
+                for l in info.splitlines():
+                    if "LC_RPATH" not in l and " path " not in l:
+                        continue
+                    if "path " in l:
+                        rest = l.split("path ", 1)[1].split(" ")[0]
+                        if rest:  # skip empty/truncated rpath entries
+                            have.append(rest)
+                for rp in rel_rpath.split(";"):
+                    if rp not in have:
+                        run(["install_name_tool", "-add_rpath", rp, p])
+        # invalidate stale signatures from install_name_tool; re-sign
+        # ad-hoc WITH the hardened-runtime flag. Under the final
+        # hardened-runtime seal, dyld enforces library validation:
+        # any nested binary still carrying a bare linker ad-hoc
+        # signature (different "team") gets killed at load
+        # ("non-platform binary ... different Team IDs").
+        subprocess.run(["codesign", "--force", "--options", "runtime",
+                        "--sign", "-", p],
+                       capture_output=True)
+
+    # 3. sanity check: no absolute non-system deps left in the bundle
+    bad = []
+    for dirpath, _d, filenames in os.walk(BUNDLE_CONTENTS):
+        for fn in filenames:
+            p = os.path.join(dirpath, fn)
+            if not _is_mach_o(p):
+                continue
+            for dep in _deps_of(p):
+                if (dep.startswith("/")
+                        and not dep.startswith(SYSTEM_PREFIXES)
+                        and not dep.startswith(BUNDLE_CONTENTS)):
+                    bad.append("%s -> %s" % (p.replace(BUNDLE_CONTENTS + "/", ""),
+                                             dep))
+    if bad:
+        raise SystemExit(
+            "vendoring incomplete — absolute deps remain:\n  "
+            + "\n  ".join(sorted(bad)))
+    print("dylib vendoring complete: %d binaries patched, %d dylibs "
+          "bundled" % (len(changed), len(vendored)))
 
 
 # --------------------------------------------------------------------
@@ -640,8 +905,8 @@ def smoke_test():
                     os.remove(p)
                 elif os.path.isdir(p):
                     shutil.rmtree(p, ignore_errors=True)
-        rc = run(["codesign", "--force", "--deep",
-                  "-s", _find_signing_identity() or "-", APP])
+        rc = run(["codesign", "--force", "--options", "runtime",
+                  "--deep", "-s", _find_signing_identity() or "-", APP])
         vrc = subprocess.run(["codesign", "-v", "--deep", APP],
                              capture_output=True, text=True)
         if vrc.returncode == 0:

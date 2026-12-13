@@ -436,17 +436,16 @@ class Overlays:
                 ctx.screen.use()
                 ctx.viewport = (0, 0, w, h)
                 self._hud_band_h = band_h
-                # HUD-STACK HEIGHT (consumed by clock.py): px the
-                # bottom-left clock must lift to sit atop the HUD ink.
-                # band_h OVERSTATES the visible text: it counts the
-                # label's full line height (each line carries ~leading
-                # padding above/below the glyphs) plus a +24 slack.
-                # Trim both so the clock tucks against the visible top
-                # line instead of floating high above it. TRIM leading:
-                # ~ (lh - glyph) per line; use 0.42*lh per line as the
-                # padded fraction, plus the +24 build slack.
-                trim = 24 + int(lh * 0.42) * lines
-                self._hud_stack_px = max(0, int(band_h) - trim)
+                # HUD-STACK HEIGHT (consumed by clock.py): ABSOLUTE
+                # target height (px from screen bottom) where the
+                # clock's bottom ink should sit when the HUD is live.
+                # The HUD label is anchored bottom-left at y=10, so
+                # its top ink is 10 + lh*lines; the spec asks for
+                # ~50px above that line. clock.py converts this to a
+                # lift by subtracting the clock's own resting bottom
+                # (margin+edge) — do NOT double-count margins here.
+                self._hud_stack_px = max(0,
+                                         int(10 + lh * lines + 50))
                 self._hud_dirty = True
             except Exception:
                 # fallback: direct draw (previous behavior) — but log

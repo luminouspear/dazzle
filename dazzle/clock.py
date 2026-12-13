@@ -601,14 +601,20 @@ class ClockOverlay:
             if placement == "bottom-left" and app.show_hud \
                     and not getattr(app, "_clock_preview_active",
                                     False):
-                lift = int(getattr(app.overlays, "_hud_stack_px", 0)
-                           or 0)
-                if lift > 0:
+                # _hud_stack_px is an ABSOLUTE target: the y where
+                # the clock's bottom ink should sit (overlays.py
+                # computes HUD-top + 50px clearance). Raise the
+                # baseline to it; never lower the clock.
+                target = int(getattr(app.overlays, "_hud_stack_px", 0)
+                             or 0)
+                if target > y_base:
+                    # CLAMP: ink must stay on screen — past the top
+                    # the blit rect inverts (y_bot > y_top) and the
+                    # negative viewport height is a NATIVE GL crash.
                     top_extent = th_a + (mh_a if mer_items else 0.0)
-                    max_lift = int(h - margin - edge - _PAD_PX
-                                   - top_extent - y_base)
-                    if max_lift > 0:
-                        y_base += min(lift, max_lift)
+                    max_base = int(h - margin - edge - _PAD_PX
+                                   - top_extent)
+                    y_base = min(target, max(max_base, y_base))
 
         _place_main(y_base)
         x_mer = x_time + tw + gap

@@ -1520,21 +1520,82 @@ def run():
         _cocoa_loop = None
         _RL_DIAG = {}   # first-run diagnostic for the NSRunLoop poll
         _sigterm_fired = False
+        # ALT EVENT LOOP (2026-12-13, now the DEFAULT): macOS runs a
+        # REAL NSApplication event loop (pyglet's
+        # CocoaAlternateEventLoop -> NSApp.run(), AppKit owns the loop,
+        # render fires from a clock timer inside it).
+        #
+        # WHY: the old manual pump could never drain the Apple Events
+        # queue — its reader (AEProcessAppleEvents) was removed from
+        # the OS symbol table, and pumping run-loop modes via
+        # CFRunLoopRunInMode/NSRunLoop never dispatched the queued
+        # events (registered aevt/quit listeners never fire, senders
+        # time out -1712). Symptoms: Dock right-click Quit dead,
+        # osascript quit -1712, reopen dead. Under the real loop
+        # AppKit services quit/reopen/hide natively — verified working
+        # 2026-12-13 (Dock right-click Quit clean exit).
+        #
+        # ESCAPE HATCH: DAZZLE_MAC_EVENTLOOP=0 restores the legacy
+        # manual pump. Documented as broken for graceful quit; kept
+        # for one release cycle as a boot-failure fallback only.
+        _alt_eventloop = (sys.platform == "darwin"
+                          and os.environ.get("DAZZLE_MAC_EVENTLOOP")
+                          != "0")   # DEFAULT ON; =0 = legacy fallback
         if sys.platform == "darwin":
-            try:
-                from pyglet.app.cocoa import CocoaPlatformEventLoop
-                _cocoa_loop = CocoaPlatformEventLoop()
-                # OUR menu bar must be built BEFORE start(): start()
-                # only installs pyglet's stock menu when mainMenu is
-                # empty, so pre-building ours preempts the "Hide! /
-                # Quit!" placeholders. All item construction happens on
-                # the main thread (we ARE it, inside run()).
+            if not _alt_eventloop:
                 try:
-                    from . import macos_menu
-                    macos_menu.install(app)
+                    from pyglet.app.cocoa import CocoaPlatformEventLoop
+                    _cocoa_loop = CocoaPlatformEventLoop()
                 except Exception as e:
-                    print("[menu] menubar build failed (%s)." % e,
+                    print("[menu] Cocoa loop create failed (%s)." % e,
                           flush=True)
+            # Menu bar: built BEFORE the loop starts in EITHER mode
+            # (start()/nsapp_start() only fill an empty mainMenu with
+            # the stock placeholders — ours must exist first).
+            try:
+                from . import macos_menu
+                macos_menu.install(app)
+            except Exception as e:
+                print("[menu] menubar build failed (%s)." % e,
+                      flush=True)
+            if _alt_eventloop:
+                # nsapp_start() performs finishLaunching + activation
+                # and enters NSApp.run(); our clock-driven frames run
+                # from its NSTimer. Dock/menu/AppleScript quit, reopen
+                # and hide/show are serviced by AppKit itself.
+                try:
+                    from pyglet.app.cocoa import CocoaAlternateEventLoop
+                    _alt = CocoaAlternateEventLoop()
+                    _cap = app._effective_fps_cap() or 60.0
+                    pyglet.clock.schedule_interval(frame, 1.0 / _cap)
+                    pyglet.clock.schedule_once(
+                        lambda dt: app.win.activate(), 0.0)
+                    # Freeze watchdog heartbeat: the watchdog thread is
+                    # already running and was only fed by the manual
+                    # while-loop. Under NSApp.run() that loop is dead,
+                    # so feed the heartbeat from the clock instead
+                    # (missed it once: [watchdog] dumped stacks at 9s
+                    # and force-exited at 15s in testing 2026-12-13).
+                    pyglet.clock.schedule_interval(
+                        lambda dt: _heartbeat(), 0.5)
+                    print("[eventloop] NSApp.run() alternate loop "
+                          "starting (cap=%.0f). Dock/menu quit now "
+                          "natively supported." % _cap, flush=True)
+                    try:
+                        _alt.run(interval=1.0 / _cap)
+                    except Exception as e:
+                        print("[eventloop] loop raised: %r" % (e,),
+                              flush=True)
+                    finally:
+                        pyglet.clock.unschedule(frame)
+                    print("[eventloop] loop finished.", flush=True)
+                    # Shared finally-block below does the full shutdown
+                    # (audio teardown, settings flush, os._exit).
+                    return
+                except Exception as e:
+                    print("[eventloop] alt loop failed (%s) — falling "
+                          "back to manual pump." % e, flush=True)
+            try:
                 _cocoa_loop.start()   # finishLaunching + activate —
                                       # without this NSApplication is
                                       # not "running": menu clicks and

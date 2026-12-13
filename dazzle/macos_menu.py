@@ -270,18 +270,6 @@ def install(app):
         _add_item(appMenu, "Settings…", "openSettings:", ",",
                   target=_target)             # Cmd+, (default modifier)
 
-        # ---- quit Apple Event handling: REMOVED (2026-12-05) ----
-        # Bisect-proven: registering a custom 'quit' handler on
-        # NSAppleEventManager CONSUMES the quit AE under our manual
-        # pump (handler never dispatched, event swallowed, no reply ->
-        # sender times out -1712 and the default terminate path never
-        # runs). Without it, the DEFAULT AppKit quit path works: the
-        # common-modes CFRunLoop poll in app.py services the AE,
-        # NSApp.terminate_() runs, pyglet's SIGTERM handler fires
-        # terminate_, and our applicationShouldTerminate: hook on
-        # _AppDelegate performs the clean shutdown (settings flush +
-        # audio teardown). Do not re-add a custom quit handler here.
-
         appMenu.addItem_(NSMenuItem.separatorItem())
 
         # Hide trio: stock selectors, responder-chain targets.

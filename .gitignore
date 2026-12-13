@@ -1,4 +1,4 @@
-y# --- Python ---
+# --- Python ---
 __pycache__/
 *.py[cod]
 *$py.class
@@ -13,6 +13,9 @@ dist/
 build_*
 # ...except the macOS bundle builder, part of the release pipeline
 !build_mac_bundle.py
+
+# --- Mac
+*.plist
 
 # Generated at CI build time by .github/workflows/build-windows.yml
 # (version stamped from the git tag). Never commit; see

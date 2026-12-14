@@ -36,6 +36,7 @@ _DEFAULTS = [
     ("decay_up",      "trail decay up",         "BRACKETRIGHT", ""),
     ("sync_down",     "lyric sync offset -0.5s", "COMMA", ""),
     ("sync_up",       "lyric sync offset +0.5s", "PERIOD", ""),
+    ("cycle_audio_source", "cycle audio source", "BACKSLASH", "SHIFT"),
 ]
 
 import pyglet.window.key as _K
@@ -46,6 +47,7 @@ _SYM_BY_NAME = {
     "N": 78, "S": 83, "F11": 290,
     "SPACE": 32, "MINUS": 45, "EQUAL": 61, "GRAVE": 96,
     "BRACKETLEFT": 91, "BRACKETRIGHT": 93, "COMMA": 44, "PERIOD": 46,
+    "BACKSLASH": 92,
 }
 _NAME_BY_SYM = {v: k for k, v in _SYM_BY_NAME.items()}
 

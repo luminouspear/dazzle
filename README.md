@@ -9,18 +9,18 @@ dazzle listens to whatever is currently playing on your machine via audio loopba
 ## Features
 
 - **Over 35 built-in visualizations** 
+- **39 full-frame post-filters** 
+- **Hundreds of customization options per scene**
 - **Real-time audio reactivity**
-- **Customizable** — Use `Q W E R T Y` to select six per-scene option slots. Selections persist per scene
-- **39 full-frame post-filters** — Add filters (cycled with `F`/`D`, cleared with `S`) over any scene
-- **Config presets & favorites**
 - **Auto-randomizer modes**
 - **Desktop clock support** 
+- **Config presets & favorites**
+- **Export/import scene settings**
 - **Per-visualization customization**
 - **Built-in editor panel**
 - **Keybind editor**
-- **Export/import scene settings**
 - **Save screenshots**
-- **Multiple power profiles** — Low/Medium/High settings to tune your experience
+- **Multiple power profiles**
 - **Zero-telemetry, local-only** — everything runs on your machine
 - **Flash-safe by design** — brightness ceilings and capped beat responses across all scenes, so nothing strobes toward white.
 
@@ -28,7 +28,7 @@ dazzle listens to whatever is currently playing on your machine via audio loopba
 
 ## Requirements
 
-- Python 3.10–3.14 if self-installing (not needed for a downloaded release). **Do not use Python 3.15+** — some dependencies have no wheels for it yet, and the new Python install manager (`py`) defaults to the newest release, which will fail the dependency install. Create the venv with an explicit version: `py -3.14 -m venv .venv`.
+- Python 3.10–3.13 if self-installing (not needed for a downloaded release). **Do not use Python 3.15+** — some dependencies have no wheels for it yet, and the new Python install manager (`py`) defaults to the newest release, which will fail the dependency install. Create the venv with an explicit version: `py -3.14 -m venv .venv`.
 - A GPU with OpenGL 3.3 support
 - **Windows** — full experience: system loopback capture and now-playing metadata via Windows APIs
 - **macOS 13+** — full system-audio capture via ScreenCaptureKit (compiled on your machine by the install script; auto-rebuilt at startup only when its source changes).
@@ -38,18 +38,21 @@ All platforms render identically; only the audio-capture backend differs per OS.
 
 ## Download
 
-Prebuilt releases are on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases):
+**Everything you need is on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases)** — prebuilt apps for all three platforms, no Python or tools required:
 
+- **macOS** — `dazzle-vX.Y.Z-macos.dmg`: See "macOS (release)" below for the one permission you'll be asked for.
 - **Windows** — two options: `dazzle-setup.exe` (installs to your user folder, adds Start Menu/desktop shortcuts; per-user, no admin) or the `.zip` (portable, unzip and run `dazzle.exe`).
-- **macOS** — ~~`dazzle-vX.Y.Z-macos.dmg`: open the DMG and drag `dazzle.app` to Applications. See the first-launch note below about allowing the app.~~ Follow dev instructions below if you feel comfortable, otherwise stay tuned for mac-specific release. I can't give support for the current DMG.
 - **Linux** — `dazzle-vX.Y.Z-x86_64.AppImage`: `chmod +x` it and run. No install, works on any recent distro.
 
+Building from source is documented further down for developers and tinkerers; regular users don't need it.
 
-## Installation
+## Uninstalling (release installs)
 
-### Uninstalling (build-from-source installs)
+- **macOS**: drag `dazzle.app` from Applications to Trash. Your settings and screenshots live in `~/Library/Application Support/dazzle` — delete that folder too if you want a fully clean removal.
+- **Windows**: uninstall via Windows Settings → Apps (details in the Windows section below).
+- **Linux**: delete the AppImage file (details in the Linux section below).
 
-`uninstall.bat` (Windows) and `uninstall.sh` (macOS/Linux) reverse the respective `install.bat`/`install.sh` scripts. Every destructive step asks first — answering N to everything is a safe dry-run. They remove the `.venv` (all installed dependencies), close running dazzle processes **only if you approve** (detected by executable path inside the dazzle folder, so unrelated Python work is never killed), and can optionally clear `__pycache__` folders and delete per-user data (`settings.json`, saved scenes, screenshots) from the data directory: `%USERPROFILE%\.local\share\dazzle` on Windows, `~/Library/Application Support/dazzle` on macOS, `~/.local/share/dazzle` on Linux. The macOS script also offers to delete the `dazzle-codesign` keychain certificate (deleting it means Screen Recording re-prompts after each rebuild on a future reinstall). Your source tree and in-repo `.json` scene files are never touched by either script.
+Uninstalling a **build-from-source** install: `uninstall.bat` (Windows) and `uninstall.sh` (macOS/Linux) reverse the respective `install.bat`/`install.sh` scripts. Every destructive step asks first — answering N to everything is a safe dry-run. They remove the `.venv` (all installed dependencies), close running dazzle processes **only if you approve** (detected by executable path inside the dazzle folder, so unrelated Python work is never killed), and can optionally clear `__pycache__` folders and delete per-user data (`settings.json`, saved scenes, screenshots) from the data directory: `%USERPROFILE%\.local\share\dazzle` on Windows, `~/Library/Application Support/dazzle` on macOS, `~/.local/share/dazzle` on Linux. Your source tree and in-repo `.json` scene files are never touched by either script.
 
 ### Windows (release)
 
@@ -84,14 +87,13 @@ py -3.14 -m venv .venv
 
 ### macOS (release)
 
-⚠️ Mac users - stay tuned for an official signed release, if you want to run the unsigned version I would follow the build directions below which should be followable for developers:
+Grab `dazzle-vX.Y.Z-macos.dmg` from the Releases page — no Python, no command-line tools, no install script needed. The app is **signed and notarized**: it opens normally, no security-workarounds required.
 
-Grab `dazzle-vX.Y.Z-macos.dmg` from the Releases page — no Python, no command-line tools, no install script needed.
+1. Open the DMG and drag `dazzle.app` to `/Applications` (or anywhere you like).
+2. **First launch — "downloaded from the internet" prompt:** macOS shows a one-time "dazzle is an application downloaded from the internet. Are you sure you want to open it?" dialog. Click **Open** — this is standard for any downloaded app and appears once per version.
+3. **First launch — screen recording permission:** macOS will also ask for Screen Recording; approve under _System Settings → Privacy & Security → Screen Recording_, then restart dazzle. Details in the "First-run permission" part of the from-source section below.
 
-1. Unzip it.
-2. Drag `dazzle.app` to `/Applications` (or anywhere you like).
-3. **First launch — allow the app:** because dazzle isn't notarized (no paid Apple developer account), macOS will block it the first time. Double-click, get told it "cannot be verified", then open **System Settings → Privacy & Security** and click **Open Anyway** next to dazzle, then **Open** in the follow-up dialog. This is a one-time approval per app version. (Terminal alternative: `xattr -cr /Applications/dazzle.app` before first launch.)
-4. **First launch — screen recording permission:** macOS will also ask for Screen Recording; approve under _System Settings → Privacy & Security → Screen Recording_, then restart dazzle. Details in the from-source section below.
+That's it — dazzle starts rendering.
 
 **Plugins on macOS:** the example plugins are bundled inside the app, but the `.app` bundle itself is read-only (adding files inside it breaks macOS's code signature). To add your own plugins on macOS, put `.py` files in:
 
@@ -120,9 +122,9 @@ chmod +x run.sh
 
 **First-run permission (important):** macOS is special. 🙃 It will ask to approve **Screen Recording** for dazzle under _System Settings → Privacy & Security → Screen Recording_. This is Apple's only sanctioned route to capturing system audio — until you approve, dazzle will not hear your music. After approving, **restart dazzle** (the grant applies on next launch). Nothing is captured before you approve, and dazzle never records video. The installer's smoke test recognizes "permission not granted yet" as an expected outcome, not an error.
 
-**Rebuilds & the permission.** The helper binary is compiled **unsigned** on purpose: macOS ties the Screen Recording grant to a signature's cdhash, so unsigned builds at the same path keep the grant intact across rebuilds. dazzle auto-rebuilds the helper at startup whenever `audio-macos.swift` has changed since the last build (hash-checked — normal launches pay no compile time). If you ever need to force a rebuild by hand, run `./refresh-mac-audio.sh`. After any rebuild, if macOS shows the Screen Recording prompt again, approve it and restart dazzle.
+**Rebuilds & the permission.** The helper binary is compiled **unsigned** on purpose: macOS ties the Screen Recording grant to a signature's cdhash, so unsigned builds at the same path keep the grant intact across rebuilds. dazzle auto-rebuilds the helper at startup whenever `audio-macos.swift` has changed since the last build (hash-checked — normal launches pay no compile time). If you ever need to force a rebuild by hand, run `./dev/refresh-mac-audio.sh`. After any rebuild, if macOS shows the Screen Recording prompt again, approve it and restart dazzle.
 
-Because the app isn't notarized (no paid Apple developer account), macOS may show an _"Apple could not verify…"_ dialog on first open of the audio helper. Right-click → **Open** once (or run `xattr -cr` on the helper) to allow it. This prompt happens at most once per compiled helper.
+Because the helper is compiled locally, macOS may show an _"Apple could not verify…"_ dialog on first open of the audio helper. Right-click → **Open** once (or run `xattr -cr` on the helper) to allow it. This prompt happens at most once per compiled helper and applies to from-source builds only — the released DMG is notarized and unaffected.
 
 ### Linux (release)
 
@@ -154,6 +156,16 @@ chmod +x run.sh
 ```
 
 If neither `pw-record` nor `parec` exists: `sudo apt install pipewire-utils` (or `pulseaudio-utils` on older setups).
+
+## For developers
+
+Packaging/build-maintenance scripts live in [`dev/`](dev/):
+
+- `dev/build_mac_bundle.py` — builds and (with credentials set) notarizes the macOS `.app` + DMG
+- `dev/dazzle_win.spec`, `dev/dazzle_setup.iss` — Windows PyInstaller spec and Inno Setup installer definition
+- `dev/build-local-appimage.sh` — local mirror of the CI Linux AppImage job
+- `dev/refresh-mac-audio.sh` — force-rebuild the macOS audio helper (normally automatic)
+- `release_build.sh` — tag/push helper that triggers the CI release build (repo root, run by maintainers)
 
 
 ## Plugins

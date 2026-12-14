@@ -60,6 +60,7 @@ from . import screenshots as screenshots_mod
 from .fonts import load_editor_fonts
 from .overlays import set_overlay_bold
 from .audio import detect_tick
+from .audio import audio_source_tick
 from . import windowing as windowing_mod
 from .perf import PerfManager
 
@@ -849,7 +850,7 @@ class App:
         return self._tap_cache, self._band_vals
     
     # ------------- toasts (shared by the split modules) -------------
-    def preset_toast(self, text, seconds=None):
+    def preset_toast(self, text, seconds=None, force=False):
         """Brief on-screen confirmation (drawn by overlays). Lifetime
         defaults to the persisted 'toast_secs' setting (SETUP tab).
         Rules:
@@ -858,11 +859,16 @@ class App:
           * Suppressed while an AUTO change is in progress (_auto_
             toasting flag set by auto_fire) — the user didn't ask
             for feedback about an automatic hop; the Auto meter
-            already communicates it."""
-        if not getattr(self, "show_hud", True):
-            return
-        if getattr(self, "_auto_toasting", False):
-            return
+            already communicates it.
+          * force=True bypasses BOTH suppressions — reserved for
+            toasts the user must see regardless of HUD state (e.g.
+            Shift+\\ audio-source switching: the user pressed a key
+            and deserves feedback even with the HUD hidden)."""
+        if not force:
+            if not getattr(self, "show_hud", True):
+                return
+            if getattr(self, "_auto_toasting", False):
+                return
         if seconds is None:
             try:
                 seconds = float(self.settings.get("toast_secs", 2.0))
@@ -1086,6 +1092,7 @@ class App:
         now = time.perf_counter() - self.t0
         self._auto_tick(data, now)
         detect_tick(self)
+        audio_source_tick(self)
 
         # ---- stale pinned audio_device watchdog ----
         # If the pinned capture device stays silent while the OS

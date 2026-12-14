@@ -227,15 +227,16 @@ CLOCK_FORMATS = ["am/pm small", "24 hr", "am/pm large"]
 _CLOCK_KEYS = {
     "clock visible": "visible",
     "show date": "date",
-    "blink :": "blink",
+    "blink colon": "blink",
     "clock colon x": "colon_x",
     "clock colon y": "colon_y",
+    "clock colon spacing": "colon_gap",
     "clock scale": "scale",
     "clock font size": "size_main",
     "am/pm font size": "size_sub",
     "date size": "size_date",
-    "date kerning": "date_kerning",
-    "clock kerning": "kerning",
+    "date tracking": "date_kerning",
+    "clock tracking": "kerning",
     "clock hue R": "hue_r",
     "clock hue G": "hue_g",
     "clock hue B": "hue_b",
@@ -243,11 +244,11 @@ _CLOCK_KEYS = {
 }
 
 # rows that belong to the clock section (for live preview)
-_CLOCK_ROW_LABELS = {"clock visible", "show date", "blink :",
+_CLOCK_ROW_LABELS = {"clock visible", "show date", "blink colon",
                      "clock placement", "clock format", "clock font",
                      "clock colon x", "clock colon y",
                      "clock scale", "clock font size", "am/pm font size",
-                     "date size", "date kerning", "clock kerning",
+                     "date size", "date tracking", "clock tracking",
                      "clock hue R", "clock hue G", "clock hue B",
                      "clock opacity",
                      "save clock as default", "load default clock"}
@@ -908,6 +909,10 @@ class Menu:
                 _v = _cm.get_cfg(app).get(
                     "colon_x" if label.endswith("x") else "colon_y", 0)
                 return max(0.0, min(1.0, (_v + 40) / 80.0))
+            if label == "clock colon spacing":
+                from . import clock as _cm
+                _v = _cm.get_cfg(app).get("colon_gap", 0)
+                return max(0.0, min(1.0, (_v + 40) / 80.0))
             key = _CLOCK_KEYS.get(label)
             if key:
                 from . import clock as clock_mod
@@ -932,6 +937,14 @@ class Menu:
             from . import clock as clock_mod
             clock_mod.set_value(
                 self.app, key,
+                int(round((max(0.0, min(1.0, frac)) * 80.0) - 40.0)))
+            self._content_cache.pop("scene", None)
+            self.touch()
+            return
+        if key == "colon_gap":
+            from . import clock as clock_mod
+            clock_mod.set_value(
+                self.app, "colon_gap",
                 int(round((max(0.0, min(1.0, frac)) * 80.0) - 40.0)))
             self._content_cache.pop("scene", None)
             self.touch()
@@ -1485,24 +1498,27 @@ class Menu:
         if cfg["visible"]:
             lines.append(("ctl", "show date",
                           ("tog", 1 if cfg["date"] else 0)))
-            lines.append(("ctl", "blink :",
-                          ("tog", 1 if cfg["blink"] else 0)))
             lines.append(("choice", "clock placement",
                           self._choice_info("clock placement")))
             lines.append(("choice", "clock format",
                           self._choice_info("clock format")))
             lines.append(("choice", "clock font",
                           self._choice_info("clock font")))
+            lines.append(("ctl", "blink colon",
+                          ("tog", 1 if cfg["blink"] else 0)))
             lines.append(("ctl", "clock colon x",
                           ("bar", max(0.0, min(1.0,
                               (cfg.get("colon_x", 0) + 40) / 80.0)))))
             lines.append(("ctl", "clock colon y",
                           ("bar", max(0.0, min(1.0,
                               (cfg.get("colon_y", 0) + 40) / 80.0)))))
+            lines.append(("ctl", "clock colon spacing",
+                          ("bar", max(0.0, min(1.0,
+                              (cfg.get("colon_gap", 0) + 40) / 80.0)))))
             lines.append(("ctl", "clock scale",
                           ("bar", max(0.0, min(1.0,
                               (cfg["scale"] - 0.25) / 1.47)))))
-            lines.append(("ctl", "clock kerning",
+            lines.append(("ctl", "clock tracking",
                           ("bar", max(0.0, min(1.0,
                               (cfg["kerning"] + 100) / 200.0)))))
             lines.append(("ctl", "clock font size",
@@ -1516,7 +1532,7 @@ class Menu:
                 lines.append(("ctl", "date size",
                               ("bar", max(0.0, min(1.0,
                                   (cfg["size_date"] - 25) / 175.0)))))
-                lines.append(("ctl", "date kerning",
+                lines.append(("ctl", "date tracking",
                               ("bar", max(0.0, min(1.0,
                                   (cfg.get("date_kerning",
                                            cfg["kerning"]) + 100)

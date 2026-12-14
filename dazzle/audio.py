@@ -204,6 +204,61 @@ def _normalize_source(raw):
     return s if s in SOURCE_MODES else "auto"
 
 
+# ---- play-mode Shift+\\ audio-source cycling -----------------------
+# Toast wording uses capital case (not ALL CAPS). Labels mirror the
+# Setup menu: "auto" reads "Auto (output)".
+_AUDIO_SOURCE_LABELS = {"auto": "Auto (output)", "output": "Output",
+                        "input": "Input (mic)"}
+_AUDIO_CONNECT_TIMEOUT_S = 12.0     # no data this long after spawn
+
+
+def cycle_audio_source(app):
+    """Shift+\\ play-mode action: auto -> output -> input -> auto,
+    identical to the Setup menu's 'audio source' control. Persists,
+    respawns the capture worker, and shows the Connecting toast; the
+    Connected toast fires from audio_source_tick() when real data
+    arrives (or a timeout toast if it never does)."""
+    mode = _normalize_source(app.settings.get("audio_source"))
+    nxt = {"auto": "output", "output": "input",
+           "input": "auto"}[mode]
+    app.settings["audio_source"] = nxt
+    app.persist_state()
+    if getattr(app, "tap", None) is not None:
+        try:
+            app.tap._spawn_worker()
+        except Exception:
+            pass
+    app._audio_connecting = {
+        "mode": nxt,
+        "t0": time.monotonic(),
+        "confirmed": False,
+    }
+    app.preset_toast("Audio: %s — connecting..."
+                     % _AUDIO_SOURCE_LABELS[nxt], force=True)
+
+
+def audio_source_tick(app):
+    """Called once per frame from render(). Watches the pending
+    source switch: fires the Connected toast on the worker's first
+    real data, or a timeout toast if nothing connects in time."""
+    d = getattr(app, "_audio_connecting", None)
+    if d is None or d.get("confirmed"):
+        return
+    tap = getattr(app, "tap", None)
+    got_data = bool(getattr(tap, "_ever_got_data", False))
+    if got_data:
+        d["confirmed"] = True
+        app._audio_connecting = None
+        app.preset_toast("Audio: %s — connected"
+                         % _AUDIO_SOURCE_LABELS[d["mode"]])
+        return
+    if time.monotonic() - d["t0"] >= _AUDIO_CONNECT_TIMEOUT_S:
+        app._audio_connecting = None
+        app.preset_toast(
+            "Audio: %s — no signal (check permissions or device)"
+            % _AUDIO_SOURCE_LABELS[d["mode"]])
+
+
 # ---- microphone capture (soundcard, all platforms) ----
 
 def _resolve_mic():
@@ -2134,7 +2189,7 @@ class AudioTap:
                       flush=True)
                 print("Build it with:  ./install.sh   (or, for a rebuild,",
                       flush=True)
-                print("./refresh-mac-audio.sh). If a build failed, see",
+                print("./dev/refresh-mac-audio.sh). If a build failed, see",
                       flush=True)
                 print("dazzle/native/bin/build.log for the compiler errors.",
                       flush=True)

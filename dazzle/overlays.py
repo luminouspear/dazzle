@@ -414,11 +414,22 @@ class Overlays:
                 # label's REAL line height — the old font_size*1.7 guess
                 # undershot the bold mono font and clipped the top lines
                 # (the app-title header) when many lines were wrapped.
+                # BUGFIX: line_height * \n-count missed WRAPPED rows
+                # (long legend lines wrap at the label's width, adding
+                # rows pyglet lays out but we didn't count), so the
+                # band — and _hud_stack_px with it — undershot and the
+                # bottom-left clock overlapped the HUD. Prefer the
+                # label's real laid-out content height; keep the
+                # line-count estimate only as a fallback.
                 lines = (self.hud_label.text or "").count("\n") + 1
                 lh = getattr(self.hud_label, "line_height", None) \
                     or getattr(self.hud_label, "content_height", None) \
                     or int(self.hud_label.font_size * 1.7)
-                band_h = min(h, int(lh * lines) + 24)
+                content_h = getattr(self.hud_label,
+                                    "content_height", None)
+                text_h = int(content_h) if content_h \
+                    else int(lh * lines)
+                band_h = min(h, text_h + 24)
                 band_h = max(32, band_h)
                 if self._hud_tex is None:
                     self._hud_tex = ctx.texture((w, h), 4)
@@ -440,12 +451,18 @@ class Overlays:
                 # target height (px from screen bottom) where the
                 # clock's bottom ink should sit when the HUD is live.
                 # The HUD label is anchored bottom-left at y=10, so
-                # its top ink is 10 + lh*lines; the spec asks for
-                # ~50px above that line. clock.py converts this to a
-                # lift by subtracting the clock's own resting bottom
-                # (margin+edge) — do NOT double-count margins here.
+                # its top ink is 10 + real text height; the spec asks
+                # for ~50px above that line. Use the label's REAL laid-
+                # out height (covers wrapped rows the line-count misses);
+                # fall back to line-count when content_height is absent.
+                _stack_lh = getattr(self.hud_label, "line_height", None) \
+                    or int(self.hud_label.font_size * 1.7)
+                _stack_ch = getattr(self.hud_label,
+                                    "content_height", None)
+                _stack_th = int(_stack_ch) if _stack_ch \
+                    else int(_stack_lh * lines)
                 self._hud_stack_px = max(0,
-                                         int(10 + lh * lines + 50))
+                                         int(10 + _stack_th + 50))
                 self._hud_dirty = True
             except Exception:
                 # fallback: direct draw (previous behavior) — but log
@@ -770,8 +787,23 @@ class Overlays:
         elif show_eq:
             lines.extend(self._hud_eq_lines(app, vals))
 
-        lines.append("(1-0) Load saved scene   (SHIFT+1-0) Save scene   "
-                     "(CTRL+1-0) Save global   (ALT+1-0) Load global")
+        from .audio import _normalize_source
+        src_label = _normalize_source(
+            app.settings.get("audio_source")).upper()
+        preset_line = ("(1-0) Load saved scene   (SHIFT+1-0) Save scene   "
+                       "(CTRL+1-0) Save global   (ALT+1-0) Load global   "
+                       "(SHIFT+\\) Source (%s)" % src_label)
+        # Keep the preset legend on ONE line whenever the window (at
+        # the current HUD scale) can hold it; otherwise promote the
+        # Source segment to its own line instead of letting pyglet
+        # wrap the text arbitrarily mid-segment.
+        sc = getattr(self, "_hud_scale_cur", 1.0)
+        if len(preset_line) * PIXELS_PER_CHAR * sc <= (w - 20):
+            lines.append(preset_line)
+        else:
+            lines.append("(1-0) Load saved scene   (SHIFT+1-0) Save scene   "
+                         "(CTRL+1-0) Save global   (ALT+1-0) Load global")
+            lines.append("(SHIFT+\\) Source (%s)" % src_label)
 
         # Reserve a BLANK fire-meter line inside the HUD layout so the
         # tinted label can draw exactly over it (in the autoplay area).

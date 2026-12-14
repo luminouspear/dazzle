@@ -47,6 +47,9 @@ DEFAULTS = {
     "date_kerning": 0,         # -100 .. +100, extra tracking px, date row
     "colon_x": 0,              # -40 .. +40 px, nudge the ':' horizontally
     "colon_y": 0,              # -40 .. +40 px, nudge the ':' vertically
+    "colon_gap": 0,            # -40 .. +40 px, gap loosened/tightened
+                               # AROUND the ':' (left group slides left,
+                               # right group slides right, ':' stays put)
     "hue_r": 100, "hue_g": 100, "hue_b": 100,   # 0..100 (%)
     "opacity": 100,            # 0..100 (%)
 }
@@ -347,18 +350,46 @@ class ClockOverlay:
         key = (ch, size)
         hit = self._measure_cache.get(key)
         if hit is not None:
-            return hit
-        # Get the loaded font object for this size (cached), then read
+            return hit        # Get the loaded font object for this size (cached), then read
         # the real glyph metrics from it.
         fnt = self._font_cache.get(size)
         if fnt is None:
             fnt = pyglet.font.load(self._family, size=size, dpi=96)
             self._font_cache[size] = fnt
         try:
-            glyph = fnt.get_glyphs(ch)[0]
+            glyph = fnt.get_glyphs(ch)
+            # pyglet version drift: some builds return (glyphs, pos),
+            # some just a list — normalize to the Glyph object.
+            if isinstance(glyph, tuple):
+                glyph = glyph[0]
+            if isinstance(glyph, list):
+                glyph = glyph[0]
             adv = int(getattr(glyph, "advance", 0) or 0)
+            # INK-AWARE ADVANCE FLOOR: some fonts draw glyphs wider
+            # than their declared advance box (overhangs on M/w/swash
+            # caps), so hand-placement at pure advances lets ink
+            # overlap. glyph.vertices = (lsb, bottom, right, top) in
+            # this pyglet; if the ink's right edge passes the advance,
+            # raise the effective advance to cover the ink plus a 1px
+            # pad. If the ink starts LEFT of the pen (negative lsb —
+            # e.g. Story Script 'j' = -14), return a left pad so the
+            # composer shifts THIS glyph right by that amount (an
+            # advance floor can't fix left-side overhang).
+            left_pad = 0
+            try:
+                verts = getattr(glyph, "vertices", None)
+                if verts and adv > 0:
+                    right_edge = int(verts[2])
+                    if right_edge > adv:
+                        adv = right_edge + 1
+                    lsb = int(verts[0])
+                    if lsb < 0:
+                        left_pad = -lsb
+            except Exception:
+                pass
         except Exception:
             adv = 0
+            left_pad = 0
         if adv <= 0:
             # Fallback: the old label-measure path.
             lab = pyglet.text.Label(
@@ -370,7 +401,7 @@ class ClockOverlay:
             lab.delete()
         asc = int(getattr(fnt, "ascent", 0) or size)
         desc = int(getattr(fnt, "descent", 0) or 0)
-        res = (adv or int(size * 0.62), asc, desc)
+        res = (adv or int(size * 0.62), asc, desc, left_pad)
         self._measure_cache[key] = res
         return res
 
@@ -462,6 +493,12 @@ class ClockOverlay:
         # ':' nudge (px at 1080p), scaled like every other px quantity
         colon_dx = int(round(float(cfg.get("colon_x", 0)) * k * scl))
         colon_dy = int(round(float(cfg.get("colon_y", 0)) * k * scl))
+        # Colon GAP: symmetric split around the ':'. +loosens (left
+        # group slides left by gap/2, right group slides right by
+        # gap/2, ':' stays put); -tightens. Scaled like other px
+        # quantities so the feel matches the other nudges.
+        cg = float(cfg.get("colon_gap", 0))
+        gap_half = int(round(cg * 0.5 * k * scl))
 
         # Bind the offscreen FBO FIRST — every measurement draw below
         # paints pixels, and if the screen is still the render target
@@ -482,7 +519,7 @@ class ClockOverlay:
             amax = 0
             dmax = 0
             for ch in text:
-                cw, asc, desc = self._measure(ch, size, color)
+                cw, asc, desc, lpad = self._measure(ch, size, color)
                 c = color
                 if blink_off and ch == ":":
                     c = (color[0], color[1], color[2], 0)
@@ -490,7 +527,7 @@ class ClockOverlay:
                     ch, font_name=self._family, font_size=size, dpi=96,
                     x=0, y=0, color=c,
                     anchor_x="left", anchor_y="baseline")
-                items.append((lab, x, ch))
+                items.append((lab, x + lpad, ch))
                 x += cw + kern
                 amax = max(amax, asc)
                 dmax = max(dmax, desc)
@@ -509,10 +546,18 @@ class ClockOverlay:
 
         def _place_main(y):
             """Position the time-line labels; the ':' gets the user's
-            nudge offsets, everything else sits on the grid."""
+            nudge offsets, glyphs left of the ':' shift by -gap_half
+            and glyphs right of it by +gap_half (colon-gap control:
+            tightens/loosens the space AROUND the ':'), everything
+            else sits on the grid."""
+            seen_colon = False
             for lab, xo, ch in main_items:
-                lab.position = (x_time + xo
-                                + (colon_dx if ch == ":" else 0),
+                if ch == ":":
+                    seen_colon = True
+                    dx = colon_dx
+                else:
+                    dx = -gap_half if not seen_colon else gap_half
+                lab.position = (x_time + xo + dx,
                                 y + (colon_dy if ch == ":" else 0), 0)
 
         # ---- INK-space vertical layout ----
@@ -567,13 +612,21 @@ class ClockOverlay:
             x_center_w = x_right_limit
         if placement.endswith("right"):
             x_right = x_right_limit - margin - edge
-            x_time = x_right - row_w
+            # COLON-GAP ANCHORING: the gap shifts glyphs around the ':'
+            # (left group -gap_half, right group +gap_half). Anchor the
+            # placement's pinned edge so scrubbing the gap only makes
+            # the composition GROW, never slide: right placements hold
+            # the right ink edge (rightmost = x_time+comp_w+gap_half =
+            # x_right), left placements hold the left ink edge
+            # (leftmost = x_time-gap_half = margin+edge), centered
+            # splits the growth evenly around the middle.
+            x_time = x_right - comp_w - gap_half
             x_date = x_right - (dw if date_items else 0)
         elif placement == "centered":
-            x_time = (x_center_w - row_w) // 2
+            x_time = (x_center_w - (comp_w + 2 * gap_half)) // 2
             x_date = (x_center_w - (dw if date_items else 0)) // 2
         else:
-            x_time = margin + edge
+            x_time = margin + edge + gap_half
             x_date = margin + edge
         # y: the TIME BASELINE, in ink space. Bottom placements: the
         # lowest ink (descender or date bottom) clears the margin.
@@ -608,13 +661,20 @@ class ClockOverlay:
                 target = int(getattr(app.overlays, "_hud_stack_px", 0)
                              or 0)
                 if target > y_base:
+                    # _hud_stack_px is an ABSOLUTE target: the y where
+                    # the clock's BOTTOM INK should sit. y_base is the
+                    # TIME BASELINE, with descenders ('p' in am/pm) and
+                    # the date row hanging BELOW it (=`lowest`) — apply
+                    # the lift to the baseline so the bottom ink, not
+                    # the baseline, lands on the target.
                     # CLAMP: ink must stay on screen — past the top
                     # the blit rect inverts (y_bot > y_top) and the
                     # negative viewport height is a NATIVE GL crash.
                     top_extent = th_a + (mh_a if mer_items else 0.0)
                     max_base = int(h - margin - edge - _PAD_PX
-                                   - top_extent)
-                    y_base = min(target, max(max_base, y_base))
+                                   - top_extent - lowest)
+                    y_base = min(int(round(target + lowest)),
+                                 max(max_base, y_base))
 
         _place_main(y_base)
         x_mer = x_time + tw + gap
@@ -686,13 +746,19 @@ class ClockOverlay:
         # Metric ascent/descent are the true outer envelope of drawn
         # text, so they can never crop; the cost is a slightly larger
         # (still tiny) blit band.
+        # COLON-GAP: the gap shifts glyphs symmetrically around the ':'
+        # (±gap_half), so the drawn ink spans [x_time - gap_half,
+        # x_time + comp_w + gap_half]; widen the band to match or the
+        # outermost glyphs clip when the composition grows.
         ink_top = y_base + th_a + (mh_a if mer_items else 0)
         ink_bot = y_base - th_d
         if date_items:
             ink_bot = min(ink_bot, y_date - dh_d)
-        x_left = min(x_time, x_date if date_items else x_time)
-        x_right_edge = max(x_time + comp_w,
-                           (x_date + dw) if date_items else x_time)
+        x_left = min(x_time - gap_half,
+                     x_date if date_items else x_time - gap_half)
+        x_right_edge = max(x_time + comp_w + gap_half,
+                           (x_date + dw) if date_items
+                           else x_time + comp_w + gap_half)
         y_top = min(h, ink_top + _PAD_PX)
         y_bot = max(0, ink_bot - _PAD_PX)
         # belt-and-braces: an inverted band (bot at/above top) must
@@ -738,7 +804,7 @@ class ClockOverlay:
                cfg.get("size_sub"), cfg.get("size_date"),
                cfg.get("hue_r"), cfg.get("hue_g"), cfg.get("hue_b"),
                cfg.get("opacity"), cfg.get("colon_x"),
-               cfg.get("colon_y"),
+               cfg.get("colon_y"), cfg.get("colon_gap"),
                # include the menu-open clamp so opening/closing the
                # menu forces a reposition (avoids stale overlap)
                bool(getattr(app, "_menu_rect", None)),

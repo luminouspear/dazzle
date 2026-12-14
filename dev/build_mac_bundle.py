@@ -60,10 +60,9 @@ import zipfile
 APP_NAME = "dazzle"
 BUNDLE_NAME = "dazzle.app"
 BUNDLE_ID = "net.dazzle.visualizer"
-ENTITLEMENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                            "mac_entitlements.plist")
+ENTITLEMENTS = os.path.join(ROOT, "mac_entitlements.plist")
 VERSION = "1.0"
-ROOT = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VENV_PY = os.path.join(ROOT, ".venv", "bin", "python")
 # Filled in by build_python_framework() (the interpreter-copy step):
 # ORIG_FW_ROOT = framework root on the BUILD machine (e.g.

@@ -13,7 +13,7 @@
 
 set -u
 
-APP_ROOT=$(cd "$(dirname "$0")" && pwd)
+APP_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SWIFT_SRC="$APP_ROOT/dazzle/audio-macos.swift"
 OUT_DIR="$APP_ROOT/dazzle/native/bin"
 OUT_BIN="$OUT_DIR/dazzle_audio"

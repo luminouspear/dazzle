@@ -17,6 +17,8 @@
 #     filter.
 #   * CTRL+`             -> random NEW scene + random config, filter
 #     forced to NONE.
+#   * SHIFT+\            -> cycle audio source (auto/output/input),
+#     Connecting/Connected toasts; does NOT break auto-random.
 #   * A / SHIFT+A        -> auto-randomizer: A = variation cycling
 #     (re-roll configs in the current scene), Shift+A = new-scene
 #     cycling. Either key turns it OFF when already on.
@@ -25,7 +27,8 @@
 #
 # SCREENSHOTS: Ctrl+S (Windows — Alt combos are mangled by the
 # WM_SYSKEYDOWN path in some pyglet builds), Alt+S (Linux), or
-# Cmd+S (macOS) saves the presented frame to <root>/screenshots/
+# Cmd+S (macOS ONLY — no Ctrl/Alt fallback there) saves the presented
+# frame to <root>/screenshots/
 # as dazzle_screenshot_YYYYMMDD_NNNN.png (daily incrementing index,
 # 1.0 s cooldown defeating keyboard auto-repeat). The combo is
 # exempt from breaking auto-random; plain S is NOT.
@@ -39,6 +42,7 @@
 # GLOBAL KEYS: F / D cycle filters; F11 and double-click fullscreen
 # (both fullscreen the monitor the window is ON).
 import gc
+import sys
 import time
 
 import pyglet
@@ -72,7 +76,15 @@ CHANNEL_KEYS = {K.Q: 0, K.W: 1, K.E: 2, K.R: 3, K.T: 4, K.Y: 4}
 DRAG_THRESHOLD = 4.0
 
 # Modifier combination that requests a screenshot on S.
-SHOT_MODS = K.MOD_ALT | K.MOD_COMMAND | K.MOD_CTRL
+# macOS: Cmd+S ONLY (the platform-native Save chord; accepting Ctrl/Alt
+# there would shadow other uses). Windows: Ctrl+S (Alt combos are
+# mangled by the WM_SYSKEYDOWN path in some pyglet builds). Linux: Alt+S.
+if sys.platform == "darwin":
+    SHOT_MODS = K.MOD_COMMAND
+elif sys.platform.startswith("win"):
+    SHOT_MODS = K.MOD_CTRL
+else:
+    SHOT_MODS = K.MOD_ALT
 
 AUTO_EXEMPT_KEYS = frozenset((
     K.A,            # A / Shift+A control auto-random itself
@@ -82,6 +94,8 @@ AUTO_EXEMPT_KEYS = frozenset((
     K.L,
     K.C,            # clock toggle: cosmetic, doesn't break auto-random
     K.SEMICOLON,    # perf HUD toggle: diagnostic, non-destructive
+    K.BACKSLASH,    # Shift+\ audio-source cycling: infrastructure,
+                    # not a config change — exempt like the clock
 ))
 
 
@@ -312,6 +326,9 @@ def on_key(app, symbol, modifiers):
             app.decay = max(app.decay - 0.02, 0.5)
         elif action == "decay_up":
             app.decay = min(app.decay + 0.02, 0.99)
+        elif action == "cycle_audio_source":
+            from .audio import cycle_audio_source
+            cycle_audio_source(app)
         else:
             # ---- fixed per-scene and navigation keys ----
             if scene_obj is not None and getattr(scene_obj, "ACTIONS", None) \

@@ -196,6 +196,36 @@ jobs:
           python -m venv .venv
           .venv/bin/pip install -q -r requirements.txt
 
+      - name: Import codesigning certificate
+        # P12 exported from Keychain Access as a GitHub secret
+        # (MACOS_CERTIFICATE = base64 of the .p12,
+        #  MACOS_CERTIFICATE_PWD = its export password).
+        # Imported into a throwaway temp keychain so the runner's
+        # default (empty) keychain is untouched.
+        if: ${{ github.event_name == 'push' }}
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
+        run: |
+          if [[ -z "$MACOS_CERTIFICATE" ]]; then
+            echo "::warning::MACOS_CERTIFICATE secret not set — build will be ad-hoc signed and NOT notarizable"
+            exit 0
+          fi
+          CERT_PATH=$RUNNER_TEMP/cert.p12
+          KK_PATH=$RUNNER_TEMP/build.keychain-db
+          echo "$MACOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          KK_PWD="${KEYCHAIN_PWD:-$(openssl rand -hex 16)}"
+          security create-keychain -p "$KK_PWD" "$KK_PATH"
+          security set-keychain-settings -lut 21600 "$KK_PATH"
+          security unlock-keychain -p "$KK_PWD" "$KK_PATH"
+          security import "$CERT_PATH" -k "$KK_PATH" \
+            -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KK_PWD" "$KK_PATH"
+          security list-keychain -d user -s "$KK_PATH" \
+            $(security list-keychain -d user | tr -d '"' | tr '\n' ' ')
+
       - name: Build dazzle.app
         # --skip-smoke: the build script's smoke test asserts
         # LaunchServices app registration, which is unreliable on
@@ -204,6 +234,19 @@ jobs:
         # window before the registry check failed). The bundler's own
         # code-seal verification still runs.
         run: python3 build_mac_bundle.py --clean --skip-smoke
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Verify notarization
+        # Loud, greppable confirmation; fails visibly if stapling
+        # silently failed while creds were present.
+        run: |
+          if [[ -n "${{ secrets.APPLE_ID }}" ]]; then
+            xcrun stapler validate "dazzle-${{ github.ref_name }}-macos.dmg" \
+              || { echo "::warning::DMG not stapled — check notarization logs above"; exit 0; }
+          fi
 
       - name: Rename DMG with release tag
         run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos.dmg"

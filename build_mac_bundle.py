@@ -408,6 +408,12 @@ def _make_iconset(master=None):
 # Bundle assembly: interpreter copy + frozen deps + entry hook
 # --------------------------------------------------------------------
 
+NOTARY_ENV_VARS = ("APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID")
+
+# Old ad-hoc identity: preserved as a fallback so local dev builds
+# without a Developer ID cert keep working exactly as before.
+
+
 def _find_signing_identity():
     """Best identity for codesign. Ad-hoc ("-") is deliberately
     excluded: its cdhash churns every build and TCC re-prompts.
@@ -451,6 +457,21 @@ def _find_signing_identity():
               "Application certificate for distribution (see "
               "MACPUBLISH.md).")
     return self_signed
+
+
+def _team_id_from_signed_binary(path):
+    """Read the Team ID Apple stamped into a signed binary. macOS 12+
+    `codesign -dvvv` prints 'TeamIdentifier=<10 chars>' for any binary
+    signed with a real (non-ad-hoc) identity. Ad-hoc seals report
+    'adhoc', which we treat as 'no team'."""
+    d = subprocess.run(["codesign", "-dvvv", path],
+                       capture_output=True, text=True)
+    out = (d.stdout or "") + (d.stderr or "")
+    m = re.search(r"TeamIdentifier=(\S+)", out)
+    tid = m.group(1) if m else None
+    if tid in (None, "adhoc", "unknown"):
+        return None
+    return tid
 
 
 # --------------------------------------------------------------------
@@ -636,6 +657,7 @@ def build_app():
     for p in machos:
         run(["codesign", "--force", "--options", "runtime",
              "--entitlements", ENTITLEMENTS,
+             "--timestamp",          # notary requires a secure timestamp
              "--sign", sign_identity or "-", p])
 
     # 5. Seal the outer bundle. Nested code was already signed in 4c
@@ -646,6 +668,7 @@ def build_app():
         print("sealing outer bundle with identity: %s" % sign_identity)
         rc = run(["codesign", "--force", "--options", "runtime",
                   "--entitlements", ENTITLEMENTS,
+                  "--timestamp",
                   "-s", sign_identity, APP]).returncode
     else:
         print("no stable codesigning identity found — ad-hoc signing "
@@ -1150,6 +1173,84 @@ def make_dmg():
     return dpath
 
 
+# --------------------------------------------------------------------
+# Notarization: submit the DMG to Apple's notary service and staple
+# the approval ticket onto it. This is what removes the "Apple could
+# not verify 'dazzle.app'" Gatekeeper alert for downloaded copies.
+#
+# Requirements (all three env vars, or notarization is skipped):
+#   APPLE_ID          — Apple ID email of the developer account
+#   APPLE_PASSWORD    — app-specific password (appleid.apple.com ->
+#                       Sign-In and Security -> App-Specific
+#                       Passwords; NOT the account password)
+#   APPLE_TEAM_ID     — 10-char Team ID (auto-detected from the seal
+#                       if unset)
+#
+# The DMG must ALREADY be Developer ID-signed (build_app does this
+# via _find_signing_identity). Submission is async: `xcrun notarytool
+# submit --wait` polls until Apple returns Accepted/Rejected. Rejected
+# submissions print Apple's log URL, whose JSON names the exact rule
+# (usually a missed hardened-runtime flag or unsigned nested binary).
+# Stapling embeds the ticket so end users never need to phone home.
+# --------------------------------------------------------------------
+
+def notarize_dmg(dpath):
+    """Submit dpath to Apple notary; staple the ticket on success.
+    Returns True if notarized+stapled, False if skipped/failed
+    (skipping is a WARNING, not an error: local builds without creds
+    must keep working)."""
+    if platform.system() != "Darwin":
+        return False
+    creds = {k: os.environ.get(k) for k in NOTARY_ENV_VARS}
+    missing = [k for k, v in creds.items() if not v]
+    team = creds["APPLE_TEAM_ID"]
+    if not team:
+        team = _team_id_from_signed_binary(APP)
+    if missing or not team:
+        if any(creds.values()):
+            # partial creds: user intended to notarize — be loud
+            print("NOTARIZATION SKIPPED: missing %s (Team ID %s)"
+                  % (", ".join(missing) or "",
+                     "auto-detected" if team else "could not be detected"))
+        else:
+            print("notarization skipped: APPLE_ID / APPLE_PASSWORD / "
+                  "APPLE_TEAM_ID not set (local dev build)")
+        return False
+    print("==> notarizing %s (team %s, apple-id %s)"
+          % (dpath, team, creds["APPLE_ID"]))
+    auth = ["--apple-id", creds["APPLE_ID"],
+            "--password", creds["APPLE_PASSWORD"],
+            "--team-id", team]
+    rc = subprocess.run(["xcrun", "notarytool", "submit", dpath] + auth
+                        + ["--wait"], capture_output=True, text=True)
+    print(rc.stdout.strip())
+    if rc.returncode != 0 or "Accepted" not in rc.stdout:
+        print("NOTARIZATION FAILED (rc=%d):" % rc.returncode)
+        print((rc.stderr or "").strip())
+        # fetch the human-readable rejection log when we got an id
+        m = re.search(r"id:\s*([0-9a-f-]{36})", rc.stdout, re.I)
+        if m:
+            log = subprocess.run(["xcrun", "notarytool", "log",
+                                  m.group(1)] + auth,
+                                 capture_output=True, text=True)
+            print(log.stdout.strip()[:4000])
+        print("continuing WITHOUT a stapled ticket — users will see a "
+              "Gatekeeper warning")
+        return False
+    st = subprocess.run(["xcrun", "stapler", "staple", dpath],
+                        capture_output=True, text=True)
+    if st.returncode != 0:
+        print("warning: stapler failed (rc=%d): %s"
+              % (st.returncode, (st.stderr or "").strip()))
+        return False
+    v = subprocess.run(["xcrun", "stapler", "validate", dpath],
+                       capture_output=True, text=True)
+    print("notarized + stapled OK" if v.returncode == 0
+          else "warning: stapled but validation failed (rc=%d)"
+          % v.returncode)
+    return True
+
+
 def reset_tcc_entries(bundle_ids=("net.dazzle.visualizer",
                                   "com.dazzle.visualizer")):
     """Wipe stale TCC (privacy-permission) rows for dazzle bundle ids.
@@ -1202,7 +1303,8 @@ def main():
     if not ns.skip_smoke:
         smoke_test()
     if not ns.app_only:
-        make_dmg()
+        dpath = make_dmg()
+        notarize_dmg(dpath)
     print("done.")
 
 

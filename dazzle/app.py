@@ -264,6 +264,15 @@ class App:
         self.settings = load_settings()
         self.scene_settings = ss_mod.load_scene_settings()
         self.lib = VisLibrary()
+        from .selectlist import SelectList
+        # per-content-type selectable lists (scenes first; filters and
+        # clock fonts join in a later phase). Disabled ids persist in
+        # settings.json["disabled_scenes"] as vis file basenames.
+        self.scene_list = SelectList(self, "disabled_scenes")
+        self.filter_list = SelectList(self, "disabled_filters",
+                                      locked_ids=("NONE",))
+        self.font_list = SelectList(self, "disabled_fonts")
+        self.popup_mode = "scenes"   # which list the popup shows
         ss_mod.seed_defaults(self.scene_settings, self.lib)
 
         # ---- auto-randomizer state (single source of truth) ----
@@ -336,7 +345,6 @@ class App:
         self.show_hud = bool(self.settings.get("show_hud", True))
         self._menu_rect = None
         self.list_open = False
-        self.list_sel = 0
         self.editor_open = False
         self.sel_part = 0
         self.last_write = 0.0
@@ -684,12 +692,27 @@ class App:
 
     # ------------- global post-filters -------------
     def cycle_filter(self, direction=1):
-        """F/D: cycle the global full-frame filter and persist it."""
-        n = len(self.filters.FILTERS)
-        self.filter_index = (self.filter_index + direction) % n
+        """F/D: cycle the global full-frame filter and persist it.
+        Disabled filters are skipped; lands on NONE when every other
+        filter is off."""
+        from .vismanage import _filter_list_sync
+        _filter_list_sync(self)
+        fl = self.filter_list
+        n = len(fl.items)
+        if not n:
+            return
+        idx = fl.next_enabled(self.filter_index, direction)
+        if idx is None:
+            # current filter was disabled (or everything is off):
+            # fall back to NONE (index 0) — it stays force-enabled
+            idx = 0 if fl.enabled(0) else None
+        if idx is None:
+            return
+        self.filter_index = idx
         self.settings["filter"] = self.filter_index
         save_settings(self.settings)
-        print("Filter: %s" % self.filters.filter_name(self.filter_index))
+        if os.environ.get("DAZZLE_VERBOSE"):
+            print("Filter: %s" % self.filters.filter_name(self.filter_index))
 
     # ------------- mode system (delegates -> modes.py) -------------
     def _opts(self):
@@ -886,7 +909,8 @@ class App:
             self.filter_progs[idx] = self.ctx.program(
                 vertex_shader=self.filters.VERT_SRC,
                 fragment_shader=src_f)
-            print("filter compiled: %s" % src_name)
+            if os.environ.get("DAZZLE_VERBOSE"):
+                print("filter compiled: %s" % src_name)
         prog = self.filter_progs[idx]
         if self.filter_vao is None or self.filter_prog_idx != idx:
             self.filter_vao = self.ctx.vertex_array(
@@ -1288,6 +1312,10 @@ class App:
         elif self.list_open:
             self.overlays.draw_list(self)
             self._menu_rect = None
+            # toasts ARE drawn while the list popup is open: toggle
+            # confirmations and last-item rejections are popup feedback
+            # (spec: flash + toast)
+            self.overlays.draw_toast(self)
         else:
             if self.show_hud:
                 self.overlays.draw_hud(self, vals, scene_obj)
@@ -1392,12 +1420,14 @@ def run():
     # with markers — a driver stall points at a named scene instead
     # of freezing the first frame silently.
     from .scenes import SCENE_REGISTRY
+    verbose = os.environ.get("DAZZLE_VERBOSE")
     for sid, obj in SCENE_REGISTRY.items():
         try:
             t0 = time.perf_counter()
             obj.program(app.ctx)
-            print("warmed %-12s %.3fs" % (sid, time.perf_counter() - t0),
-                  flush=True)
+            if verbose:
+                print("warmed %-12s %.3fs" % (sid, time.perf_counter() - t0),
+                      flush=True)
         except Exception as e:
             print("warmup FAILED for %s: %s" % (sid, e), flush=True)
 
@@ -1409,8 +1439,9 @@ def run():
             t0 = time.perf_counter()
             app.filter_progs[idx] = app.ctx.program(
                 vertex_shader=app.filters.VERT_SRC, fragment_shader=ffrag)
-            print("warmed filter %-10s %.3fs"
-                  % (fname, time.perf_counter() - t0), flush=True)
+            if verbose:
+                print("warmed filter %-10s %.3fs"
+                      % (fname, time.perf_counter() - t0), flush=True)
         except Exception as e:
             print("filter warmup FAILED for %s: %s" % (fname, e), flush=True)
 

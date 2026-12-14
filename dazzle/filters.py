@@ -762,6 +762,183 @@ void main() {
        "MIX": HATCH_MIX}
 
 
+# ---- GLITCH family -----------------------------------------------------
+# Corruption-style effects that dice and displace the frame itself, as
+# distinct from the VHS family (which degrades in place). All animation
+# derives from u_time via integer ticks so looks re-roll at a fixed
+# cadence; no per-frame Python work. Texture samples per pixel: 1 for
+# every filter in this family.
+
+GLIT_SLICE_HZ = 1.1      # DATAMOSH slice layout re-roll cadence (per sec)
+GLIT_SLICES = 9.0        # DATAMOSH horizontal band count (thinner slices)
+GLIT_SHIFT = 0.018       # DATAMOSH max slice displacement (uv fraction)
+GLIT_STEAL = 0.10        # DATAMOSH max vertical steal distance
+BIT_TICK_HZ = 3.0        # BIT GLITCH on/off tick cadence (per sec)
+BIT_BANDS = 22.0         # BIT GLITCH candidate horizontal bands (thinner)
+BIT_LEVELS = 14.0        # BIT GLITCH quantization steps per channel (subtle)
+BIT_SHIFT = 0.010        # BIT GLITCH max band displacement
+BIT_NOISE = 0.06         # BIT GLITCH speckle strength in bad bands
+# TEAR STORM — intentionally light: rare, shallow tears
+STORM_TEAR_HZ = 1.5      # tear decision ticks per second
+STORM_TEAR_AMP = 0.025   # max sideways shove of a torn row block
+STORM_JITTER = 0.0015    # baseline per-line wobble
+STORM_NOISE = 0.03       # faint static dust
+
+def _datamosh_frag():
+    """Horizontal slices shove sideways; some steal content from
+    elsewhere in the frame. Pure displacement, no overlay corruption.
+    1 sample."""
+    return """#version 330
+""" + _HEADER + """
+// DATAMOSH — sliced displacement + stolen blocks. 1 texture sample.
+void main() {
+    float t = floor(u_time * %(SLICE_HZ).2f);
+    // most ticks are quiet; corruption breathes in occasionally
+    float mosh_on = step(0.70, fhash(t * 3.71));
+    // slice this row belongs to
+    float si = floor(v_uv.y * %(SLICES).1f);
+    // per-slice sideways shove, re-rolled each tick
+    float sx = (fhash(si * 7.31 + t * 13.7) - 0.5)
+             * %(SHIFT).4f * mosh_on;
+    // a smaller subset of slices steals content from elsewhere
+    float steal = step(0.88, fhash(si * 3.13 + t * 5.19)) * mosh_on;
+    float sy = (fhash(si * 9.17 + t * 2.33) - 0.5) * %(STEAL).4f;
+    vec2 uv = v_uv + vec2(sx, sy * steal);
+    vec3 col = texture(u_tex, uv).rgb;
+    frag = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""" % {"SLICE_HZ": GLIT_SLICE_HZ, "SLICES": GLIT_SLICES,
+       "SHIFT": GLIT_SHIFT, "STEAL": GLIT_STEAL}
+
+
+def _bit_glitch_frag():
+    """Bit-crushed frame; on glitch ticks random bands get channel
+    swaps, displacement and dither speckle. 1 texture sample."""
+    return """#version 330
+""" + _HEADER + """
+// BIT GLITCH — bit-crush + band corruption ticks. 1 texture sample.
+void main() {
+    float t = floor(u_time * %(TICK_HZ).2f);
+    // most ticks are quiet; corruption breathes in occasionally
+    float crash = step(0.82, fhash(t * 4.7));
+    // bit crush, always on — gentle low-bitrate texture
+    vec3 col = texture(u_tex, v_uv).rgb;
+    col = floor(col * %(LEVELS).1f + 0.5) / %(LEVELS).1f;
+    // candidate band and whether this band is corrupted this tick
+    float band = floor(v_uv.y * %(BANDS).1f);
+    float band_bad = step(0.78, fhash(band * 7.77 + t * 11.3)) * crash;
+    // sideways shove inside bad bands
+    float sx = (fhash(band * 5.19 + t * 3.41) - 0.5) * %(SHIFT).4f
+             * band_bad;
+    col = texture(u_tex, v_uv + vec2(sx, 0.0)).rgb;
+    col = floor(col * %(LEVELS).1f + 0.5) / %(LEVELS).1f;
+    // channel swap: direction re-rolled per band per tick
+    float sw = fhash(band * 2.31 + t * 6.13);
+    // slight channel shear instead of a full swap: each channel gets a
+    // slightly different sample offset inside bad bands
+    vec3 sheared;
+    sheared.r = texture(u_tex, v_uv + vec2(sx - 0.004, 0.0)).r;
+    sheared.g = texture(u_tex, v_uv + vec2(sx, 0.0)).g;
+    sheared.b = texture(u_tex, v_uv + vec2(sx + 0.004, 0.0)).b;
+    sheared = floor(sheared * %(LEVELS).1f + 0.5) / %(LEVELS).1f;
+    col = mix(col, sheared, band_bad);
+    // faint dither speckle in bad bands
+    float n = fhash(band * 13.7 + v_uv.x * 91.0 + t * 17.3);
+    col += (n - 0.5) * %(NOISE).4f * band_bad;
+    frag = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""" % {"TICK_HZ": BIT_TICK_HZ, "LEVELS": BIT_LEVELS,
+       "BANDS": BIT_BANDS, "SHIFT": BIT_SHIFT, "NOISE": BIT_NOISE}
+
+
+def _tear_storm_frag():
+    """Light-touch tear effect: two shallow tracking tears on a slow
+    cadence plus a whisper of line jitter and static dust.
+    1 texture sample."""
+    return """#version 330
+""" + _HEADER + """
+// TEAR STORM — light tracking tears. 1 texture sample.
+void main() {
+    float line = floor(v_uv.y * u_res.y);
+    // baseline wobble, very quiet
+    float jit = (fhash(line * 7.91) - 0.5) * %(JITTER).5f;
+    // tear 1: slower cadence, wide band
+    float t1 = step(0.88, fhash(floor(u_time * %(HZ).2f)));
+    float y1 = fhash(floor(u_time * %(HZ).2f) * 3.71);
+    float in1 = smoothstep(0.04, 0.0, abs(v_uv.y - y1)) * t1;
+    // tear 2: offset cadence so the two rarely fire together
+    float t2 = step(0.90, fhash(floor(u_time * %(HZ).2f) + 17.0));
+    float y2 = fhash((floor(u_time * %(HZ).2f) + 17.0) * 7.13);
+    float in2 = smoothstep(0.03, 0.0, abs(v_uv.y - y2)) * t2;
+    float shove = (fhash(line * 5.13 + u_time * 11.0) - 0.5)
+                * %(AMP).4f * (in1 + in2);
+    vec2 uv = v_uv + vec2(jit + shove, 0.0);
+    vec3 col = texture(u_tex, uv).rgb;
+    // faint static dust everywhere, slightly heavier inside tears
+    float n = fhash(line * 13.7 + v_uv.x * 91.0
+                    + floor(u_time * 60.0) * 7.3);
+    col += (n - 0.5) * %(NOISE).4f * (1.0 + 2.0 * (in1 + in2));
+    frag = vec4(clamp(col, 0.0, 1.0), 1.0);
+}
+""" % {"HZ": STORM_TEAR_HZ, "AMP": STORM_TEAR_AMP,
+       "JITTER": STORM_JITTER, "NOISE": STORM_NOISE}
+
+
+# ---- BLUR family -------------------------------------------------------
+# Multi-tap smoothing. Most expensive filters in the file alongside
+# GLOW/NEON EDGE but still constant-tap, no loops.
+
+BLUR_RADIUS = 1.5        # BLUR tap spacing in pixels
+SOFT_RADIUS = 3.0        # SOFT FOCUS ring spacing in pixels
+SOFT_MIX = 0.55          # how much of the blur shows through
+
+def _blur_frag():
+    """3x3 gaussian approximation. 9 texture samples, constant taps."""
+    return """#version 330
+""" + _HEADER + """
+// BLUR — 3x3 gaussian. 9 texture samples, no loops.
+void main() {
+    vec2 texel = %(RAD).2f / u_res;
+    vec3 acc = vec3(0.0);
+    acc += texture(u_tex, v_uv + vec2(-1.0, -1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2( 0.0, -1.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0, -1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2(-1.0,  0.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv).rgb * 4.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0,  0.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2(-1.0,  1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2( 0.0,  1.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0,  1.0) * texel).rgb * 1.0;
+    frag = vec4(acc / 16.0, 1.0);
+}
+""" % {"RAD": BLUR_RADIUS}
+
+
+def _soft_focus_frag():
+    """Dreamy lens: wide-radius blur mixed over the untouched centre.
+    9 texture samples, constant taps."""
+    return """#version 330
+""" + _HEADER + """
+// SOFT FOCUS — dreamy lens diffusion. 9 texture samples, no loops.
+void main() {
+    vec2 texel = %(RAD).2f / u_res;
+    vec3 acc = vec3(0.0);
+    acc += texture(u_tex, v_uv + vec2(-1.0, -1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2( 0.0, -1.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0, -1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2(-1.0,  0.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv).rgb * 4.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0,  0.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2(-1.0,  1.0) * texel).rgb * 1.0;
+    acc += texture(u_tex, v_uv + vec2( 0.0,  1.0) * texel).rgb * 2.0;
+    acc += texture(u_tex, v_uv + vec2( 1.0,  1.0) * texel).rgb * 1.0;
+    vec3 blurred = acc / 16.0;
+    vec3 col = texture(u_tex, v_uv).rgb;
+    frag = vec4(mix(col, blurred, %(MIX).4f), 1.0);
+}
+""" % {"RAD": SOFT_RADIUS, "MIX": SOFT_MIX}
+
+
 # (name, fragment source). Index 0 MUST be the passthrough sentinel —
 # the app skips the filter pass entirely for it.
 FILTERS = [
@@ -772,6 +949,10 @@ FILTERS = [
     ("VHS",          _vhs_frag()),
     ("VHS DMG",      _vhs_dmg_frag()),
     ("VHS LINE",     _vhs_line_frag()),
+    # glitch family (displacement corruption, distinct from VHS damage)
+    ("DATAMOSH",     _datamosh_frag()),
+    ("BIT GLITCH",   _bit_glitch_frag()),
+    ("TEAR STORM",   _tear_storm_frag()),
     ("GRAYSCALE",    _grayscale_frag()),
     ("SEPIA",        _sepia_frag()),
     ("THRESHOLD",    _threshold_frag()),
@@ -832,6 +1013,9 @@ FILTERS = [
     ("HALFTONE",     _halftone_frag()),
     ("CROSSHATCH",   _crosshatch_frag()),
     ("GLOW",         _glow_frag()),
+    # blur family
+    ("BLUR",         _blur_frag()),
+    ("SOFT FOCUS",   _soft_focus_frag()),
     ("CHROMA WAVE",   _chroma_wave_frag()),
 ]
 

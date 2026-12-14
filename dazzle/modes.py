@@ -202,7 +202,15 @@ def randomize_config(app):
             app.overrides.append(round(_random.uniform(lo, hi), 4))
         else:
             app.overrides.append(None)
-    app.filter_index = _random.randrange(len(app.filters.FILTERS))
+    # filter roll respects the user's enabled set (NONE = index 0 is
+    # always permitted: it can't be disabled — see SelectList.toggle)
+    from .vismanage import _filter_list_sync
+    _filter_list_sync(app)
+    enabled_idx = app.filter_list.enabled_indices()
+    if enabled_idx:
+        app.filter_index = enabled_idx[_random.randrange(len(enabled_idx))]
+    else:
+        app.filter_index = 0
     app.settings["filter"] = app.filter_index
     modes_write(app)
     app.clear_canvas()

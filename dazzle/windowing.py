@@ -377,6 +377,20 @@ _SETTINGS_FLOAT_DEFAULTS = {
     "auto_interval": 8.0,
 }
 
+# Selectable-list disable sets (per content type): list of string ids
+# the user turned OFF. Coerced to a list of clean strings; unknown ids
+# are harmless and simply inert. Scenes = vis file basenames.
+_DISABLED_SET_KEYS = (
+    "disabled_scenes", "disabled_filters", "disabled_fonts")
+
+
+def _coerce_disabled_set(val):
+    if isinstance(val, (list, tuple)):
+        return sorted({str(s) for s in val if s})
+    if isinstance(val, str) and val:
+        return [val]
+    return []
+
 
 def _coerce_bool(v, default):
     try:
@@ -445,6 +459,8 @@ def _sanitize_settings(data):
             clean[key] = _coerce_int(val, _SETTINGS_INT_DEFAULTS[key])
         elif key in _SETTINGS_FLOAT_DEFAULTS:
             clean[key] = _coerce_float(val, _SETTINGS_FLOAT_DEFAULTS[key])
+        elif key in _DISABLED_SET_KEYS:
+            clean[key] = _coerce_disabled_set(val)
         else:
             dropped.append(key)
     # seed known keys that are absent (fresh install / older file):

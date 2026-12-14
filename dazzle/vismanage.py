@@ -32,7 +32,8 @@ def load_index(app, index, reseed=True):
             app.editor.build()
         if hasattr(app, "perf_reset"):
             app.perf_reset()   # blank perf stats: screenshots show only this scene
-        print("Loaded [%d] %s" % (index, vis["name"]))
+        if os.environ.get("DAZZLE_VERBOSE"):
+            print("Loaded [%d] %s" % (index, vis["name"]))
         persist_state(app)
         # ---- GL/resource snapshot at every scene switch ----
         # Differences between consecutive samples quantify exactly what
@@ -66,16 +67,64 @@ def load_index(app, index, reseed=True):
     # and self-populate in their next update_cpu call.
 
 
+def _scene_list_sync(app):
+    """Refresh scene_list items from the current library scan (cheap:
+    list comprehension over already-known file paths). Ids are file
+    basenames WITH extension (stable rename-surviving keys), names
+    without."""
+    pairs = [(os.path.basename(p), os.path.splitext(os.path.basename(p))[0])
+             for p, _ in app.lib.files]
+    app.scene_list.sync(pairs)
+
+
+def _filter_list_sync(app):
+    """Refresh filter_list items from the FILTERS registry. Id = the
+    filter's registry NAME (unique by construction); display name is
+    the same. Index i maps 1:1 to FILTERS[i] and app.filter_index, so
+    no translation is needed anywhere."""
+    app.filter_list.sync([(name, name)
+                          for name, _frag in app.filters.FILTERS])
+
+
+def _font_list_sync(app):
+    """Refresh font_list items from the clock font registry. Id = the
+    pyglet FAMILY NAME (what get_cfg()['font'] stores), display name
+    is the same. NOTE: the fallback mono font (used when cfg['font']
+    is "" or unknown) is not part of scan_fonts() — it's appended at
+    the END as the always-available base, mirroring filter NONE."""
+    from . import clock as clock_mod
+    pairs = [(fam, fam) for fam in clock_mod.font_names()]
+    pairs.append((clock_mod.fallback_name(),
+                  "%s (default)" % clock_mod.fallback_name()))
+    app.font_list.sync(pairs)
+    # the fallback mono font can never be disabled (it's what cfg["font"]
+    # "" or unknown resolves to): lock it and prune any stale entry
+    fb = clock_mod.fallback_name()
+    app.font_list.locked_ids = {fb}
+    if fb in app.font_list.disabled:
+        app.font_list.disabled.discard(fb)
+        app.font_list._persist()
+
+
 def next_visualization(app):
-    names = app.lib.names()
-    if names:
-        load_index(app, (app.vis_index + 1) % len(names))
+    if not app.lib.names():
+        return
+    _scene_list_sync(app)
+    tgt = app.scene_list.next_enabled(app.vis_index, +1)
+    if tgt is None:
+        # everything disabled except (maybe) current: stay put
+        return
+    load_index(app, tgt)
 
 
 def prev_visualization(app):
-    names = app.lib.names()
-    if names:
-        load_index(app, (app.vis_index - 1) % len(names))
+    if not app.lib.names():
+        return
+    _scene_list_sync(app)
+    tgt = app.scene_list.next_enabled(app.vis_index, -1)
+    if tgt is None:
+        return
+    load_index(app, tgt)
 
 
 def new_visualization(app):

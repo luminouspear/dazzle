@@ -3,6 +3,7 @@
 # list, quit confirmation, preset toast, and the lyrics overlay.
 # Restyled to match the TUI editor: mono font, yellow/purple palette.
 # 'editor_bold' setting force-bolds ALL overlay text (accessibility).
+import os
 import time
 
 import pyglet
@@ -155,7 +156,18 @@ class Overlays:
             tx = make_label("", font_size=_hs(13, sc), x=40, y=620,
                             width=700, color=C_HIGHLIGHT,
                             anchor_y="top")
-            self.list_rows.append((sh, tx))
+            # disabled variant: red + italic (selectable-list popups).
+            # Italicized separately from the normal row label; shadows
+            # share the red tone (dimmer) so the row reads clearly off.
+            dsh = make_label("", font_size=_hs(13, sc), x=41, y=619,
+                             width=700, color=(0, 0, 0, 200),
+                             anchor_y="top")
+            dtx = make_label("", font_size=_hs(13, sc), x=40, y=620,
+                             width=700, color=(255, 90, 90, 210),
+                             anchor_y="top")
+            for lab in (dsh, dtx):
+                lab.italic = True
+            self.list_rows.append((sh, tx, dsh, dtx))
         self.list_header_shadow = make_label(
             "", font_size=_hs(13, sc), x=41, y=641, width=700,
             color=(0, 0, 0, 200), anchor_y="top")
@@ -188,9 +200,11 @@ class Overlays:
                     self.list_header, self.list_header_shadow,
                     self.fire_label):
             lab.delete()
-        for sh, tx in self.list_rows:
+        for sh, tx, dsh, dtx in self.list_rows:
             sh.delete()
             tx.delete()
+            dsh.delete()
+            dtx.delete()
         self._init_labels()
 
     def set_hud_scale(self, scale, settings=None):
@@ -283,9 +297,9 @@ class Overlays:
             "(%s) next vis   (%s) prev vis   (%s) filter next   (%s) filter prev   (%s) filter clear"
             % (k("vis_next"), k("vis_prev"), k("filter_next"),
                k("filter_prev"), k("filter_clear")),
-            "(%s) list   (%s) hide overlay   (%s) clear canvas   (%s) fullscreen"
-            % (k("list_open"), k("toggle_hud"), k("clear_canvas"),
-               k("fullscreen")),
+            "(%s) scene list   (%s) filter list   (%s) hide overlay   (%s) clear canvas   (%s) fullscreen"
+            % (k("list_open"), k("filters_popup"), k("toggle_hud"),
+               k("clear_canvas"), k("fullscreen")),
         )
     # ------------- fire meter -------------
     def _draw_fire_meter(self, app, screen_h):
@@ -924,9 +938,30 @@ class Overlays:
         return "(%s) %s [ %s ]" % (letter, name, label)
 
     # ------------- visualization list -------------
+    # ------------- selectable-list popup (scenes/filters/fonts) --------
+    def _popup_lists(self, app):
+        """Active list model + window title by popup mode."""
+        if app.popup_mode == "filters":
+            from .vismanage import _filter_list_sync
+            _filter_list_sync(app)
+            return (app.filter_list,
+                    "── filters "
+                    "(UP/DOWN · SPACE on/off · ↵ apply · ESC close)")
+        if app.popup_mode == "fonts":
+            from .vismanage import _font_list_sync
+            _font_list_sync(app)
+            return (app.font_list,
+                    "── clock fonts "
+                    "(UP/DOWN · SPACE on/off · ↵ use · ESC close)")
+        from .vismanage import _scene_list_sync
+        _scene_list_sync(app)
+        return (app.scene_list,
+                "── visualizations "
+                "(UP/DOWN · SPACE on/off · ↵ load · ESC close)")
+
     def draw_list(self, app):
-        names = app.lib.names()
-        header = "── visualizations (UP/DOWN · ↵ load · ESC close)"
+        sl, header = self._popup_lists(app)
+        names = [it["name"] for it in sl.items]
         self.list_header_shadow.text = header
         self.list_header.text = header
         self.list_header_shadow.y = 641
@@ -934,29 +969,148 @@ class Overlays:
         self.list_header_shadow.draw()
         self.list_header.draw()
 
-        start = max(0, min(app.list_sel - 6, max(0, len(names) - 15)))
+        start = max(0, min(sl.cursor - 6, max(0, len(names) - 15)))
         shown = 0
         y = 620
+        flashing = time.monotonic() < getattr(app, "list_flash_until", 0.0)
+        self._list_hit_rects = []          # rebuilt each frame: click targets
         for i in range(start, min(len(names), start + 15)):
-            mark = "▓▓ " if i == app.list_sel else "   "
-            cur = "  (playing)" if i == app.vis_index else ""
-            row = "%s%02d %s%s" % (mark, i + 1, names[i], cur)
-            sh, tx = self.list_rows[shown]
-            sh.text = row
-            tx.text = row
-            sh.y = y - 1
-            tx.y = y
-            sh.draw()
-            tx.draw()
+            enabled = sl.enabled(i)
+            mark = "▓▓ " if i == sl.cursor else "   "
+            if app.popup_mode == "scenes":
+                cur = "  (playing)" if i == app.vis_index else ""
+            elif app.popup_mode == "filters":
+                cur = "  (active)" if i == app.filter_index else ""
+            else:
+                cur_font = clock_mod.get_cfg(app)["font"] \
+                    or clock_mod.fallback_name()
+                cur = ("  (in use)"
+                       if sl.items[i]["id"] == cur_font else "")
+            off = "" if enabled else "  [OFF]"
+            row = "%s%02d %s%s%s" % (mark, i + 1, names[i], cur, off)
+            sh, tx, dsh, dtx = self.list_rows[shown]
+            for lab in (sh, tx, dsh, dtx):
+                lab.text = ""
+                lab.y = y - 1 if lab in (sh, dsh) else y
+            # rejection flash: the cursor row draws red regardless of
+            # enabled state for the flash duration
+            if i == sl.cursor and flashing:
+                dsh.text = row
+                dtx.text = row
+                dsh.draw()
+                dtx.draw()
+            elif enabled:
+                sh.text = row
+                tx.text = row
+                sh.draw()
+                tx.draw()
+            else:
+                dsh.text = row
+                dtx.text = row
+                dsh.draw()
+                dtx.draw()
+            self._list_hit_rects.append((i, 40, y, 700, -LIST_ROW_PITCH))
             shown += 1
             y -= LIST_ROW_PITCH
         if not names:
-            self.list_rows[0][0].text = "(empty — press N to create one)"
-            self.list_rows[0][1].text = "(empty — press N to create one)"
+            self.list_rows[0][0].text = "(empty)"
+            self.list_rows[0][1].text = "(empty)"
             self.list_rows[0][0].y = 619
             self.list_rows[0][1].y = 620
             self.list_rows[0][0].draw()
             self.list_rows[0][1].draw()
+
+    def list_toggle_cursor(self, app):
+        """SPACE in the list popup: toggle the row under the cursor.
+        Last-enabled rejection => flash + toast (spec)."""
+        from .selectlist import ToggleRejected
+        sl, _hdr = self._popup_lists(app)
+        idx = sl.cursor
+        if idx >= len(sl.items):
+            return
+        try:
+            state = sl.toggle(idx)
+        except ToggleRejected:
+            app.list_flash_until = time.monotonic() + 0.6
+            noun = {"scenes": "SCENE", "filters": "FILTER",
+                    "fonts": "FONT"}[app.popup_mode]
+            app.preset_toast("CAN'T DISABLE THE LAST ENABLED %s" % noun,
+                             force=True)
+            return
+        name = sl.items[idx]["name"]
+        verb = "OFF" if not state else "ON"
+        app.preset_toast("%s — %s" % (verb, name), force=True)
+        if not state and app.popup_mode == "scenes" \
+                and idx == app.vis_index:
+            # disabled the playing scene: hop to the next enabled one
+            tgt = sl.next_enabled(idx, +1)
+            if tgt is not None:
+                app.load_index(tgt)
+        elif not state and app.popup_mode == "filters" \
+                and idx == app.filter_index:
+            # disabled the active filter: revert to NONE
+            app.filter_index = 0
+            app.settings["filter"] = 0
+            app.persist_state()
+        elif not state and app.popup_mode == "fonts" \
+                and sl.items[idx]["id"] == clock_mod.get_cfg(app)["font"]:
+            # disabled the font in use: fall back to the default mono
+            clock_mod.set_value(app, "font",
+                                clock_mod.fallback_name())
+            app._clock_preview_active = True   # live preview
+
+    def list_confirm(self, app):
+        """ENTER in the list popup: select/apply the cursor row."""
+        sl, _hdr = self._popup_lists(app)
+        if app.popup_mode == "scenes":
+            app.list_open = False
+            app.load_index(sl.cursor)
+        elif app.popup_mode == "filters":
+            if sl.cursor < len(sl.items) and sl.enabled(sl.cursor):
+                app.filter_index = sl.cursor
+                app.settings["filter"] = app.filter_index
+                app.persist_state()
+                app.preset_toast("FILTER %s"
+                                 % sl.items[sl.cursor]["name"])
+            elif sl.cursor < len(sl.items):
+                app.preset_toast("FILTER %s IS OFF"
+                                 % sl.items[sl.cursor]["name"],
+                                 force=True)
+            app.list_open = False
+        else:   # fonts
+            if sl.cursor < len(sl.items) and sl.enabled(sl.cursor):
+                clock_mod.set_value(app, "font",
+                                    sl.items[sl.cursor]["id"])
+                app._clock_preview_active = True   # live preview
+                app.preset_toast("CLOCK FONT %s"
+                                 % sl.items[sl.cursor]["id"])
+            elif sl.cursor < len(sl.items):
+                app.preset_toast("FONT %s IS OFF"
+                                 % sl.items[sl.cursor]["id"],
+                                 force=True)
+            app.list_open = False
+
+    def list_mouse(self, app, x, y):
+        """Mouse in the list popup: click on the cursor row's block =
+        toggle; click on any other row = move the cursor there. Returns
+        True if the click was consumed inside the popup."""
+        rects = getattr(app.overlays, "_list_hit_rects", None)
+        if not rects:
+            return False
+        hit = None
+        for i, rx, ry, rw, rh in rects:
+            if rx <= x <= rx + rw and ry >= y >= ry + rh:
+                hit = i
+                break
+        if hit is None:
+            return False
+        sl = {"scenes": app.scene_list, "filters": app.filter_list,
+              "fonts": app.font_list}[app.popup_mode]
+        if hit == sl.cursor:
+            self.list_toggle_cursor(app)
+        else:
+            sl.cursor = hit
+        return True
 
     # ------------- lyrics overlay -------------
     def draw_lyrics(self, app):

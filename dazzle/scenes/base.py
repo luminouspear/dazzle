@@ -282,8 +282,10 @@ class Scene:
             from .base import VERT_SRC
             self._prog = ctx.program(vertex_shader=VERT_SRC,
                                      fragment_shader=self.FRAG_SRC)
-            print("compiled %-14s %.3fs" % (self.scene_id,
-                                            _t.perf_counter() - t0))
+            import os as _os
+            if _os.environ.get("DAZZLE_VERBOSE"):
+                print("compiled %-14s %.3fs" % (self.scene_id,
+                                                _t.perf_counter() - t0))
         return self._prog
 
     def update_cpu(self, app, vals, dt, now):

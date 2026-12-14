@@ -197,15 +197,40 @@ def on_key(app, symbol, modifiers):
         return EVENT_HANDLED
 
     if app.list_open:
-        if symbol in (K.L, K.ESCAPE, K.TAB):
+        # popup navigation is on the ACTIVE list (scene, filter, or
+        # font by app.popup_mode); L/G/V switch the popup between them
+        sl = {"scenes": app.scene_list, "filters": app.filter_list,
+              "fonts": app.font_list}[app.popup_mode]
+        count = max(len(sl.items), 1)
+        if symbol == K.ESCAPE or symbol == K.TAB:
             app.list_open = False
+        elif symbol == K.L:
+            if app.popup_mode != "scenes":
+                app.popup_mode = "scenes"
+                app.scene_list.cursor = app.vis_index
+        elif symbol == K.G:
+            if app.popup_mode != "filters":
+                app.popup_mode = "filters"
+                app.filter_list.cursor = app.filter_index
+        elif symbol == K.V:
+            if app.popup_mode != "fonts":
+                app.popup_mode = "fonts"
+                from .vismanage import _font_list_sync
+                from . import clock as clock_mod
+                _font_list_sync(app)
+                cur = clock_mod.get_cfg(app)["font"] \
+                    or clock_mod.fallback_name()
+                i = app.font_list.index_of_id(cur)
+                app.font_list.cursor = (i if i is not None
+                                         else len(app.font_list.items) - 1)
         elif symbol == K.ENTER:
-            app.list_open = False
-            app.load_index(app.list_sel)
+            app.overlays.list_confirm(app)
         elif symbol == K.UP:
-            app.list_sel = (app.list_sel - 1) % max(len(app.lib.files), 1)
+            sl.cursor = (sl.cursor - 1) % count
         elif symbol == K.DOWN:
-            app.list_sel = (app.list_sel + 1) % max(len(app.lib.files), 1)
+            sl.cursor = (sl.cursor + 1) % count
+        elif symbol == K.SPACE:
+            app.overlays.list_toggle_cursor(app)
         return EVENT_HANDLED
 
     if app.editor_open:
@@ -310,7 +335,26 @@ def on_key(app, symbol, modifiers):
             app.prev_visualization()
         elif action == "list_open":
             app.list_open = True
-            app.list_sel = app.vis_index
+            app.popup_mode = "scenes"
+            app.scene_list.cursor = app.vis_index
+            app.list_flash_until = 0.0
+        elif action == "filters_popup":
+            app.list_open = True
+            app.popup_mode = "filters"
+            app.filter_list.cursor = app.filter_index
+            app.list_flash_until = 0.0
+        elif action == "fonts_popup":
+            app.list_open = True
+            app.popup_mode = "fonts"
+            from .vismanage import _font_list_sync
+            from . import clock as clock_mod
+            _font_list_sync(app)
+            cur = clock_mod.get_cfg(app)["font"] \
+                or clock_mod.fallback_name()
+            i = app.font_list.index_of_id(cur)
+            app.font_list.cursor = (i if i is not None
+                                     else len(app.font_list.items) - 1)
+            app.list_flash_until = 0.0
         elif action == "toggle_hud":
             app.show_hud = not app.show_hud
             app.persist_state()
@@ -466,6 +510,12 @@ def on_mouse_press(app, x, y, button, modifiers):
 
     if button != mouse.LEFT:
         return EVENT_UNHANDLED
+    if app.list_open:
+        # click inside the popup: cursor block toggles, other rows move
+        # the cursor. Unconsumed clicks fall through (window-drag etc.
+        # is suppressed while list_open anyway).
+        app.overlays.list_mouse(app, x, y)
+        return EVENT_HANDLED
     if app.saving_as:
         return EVENT_HANDLED
     if app.editor_open:

@@ -661,6 +661,15 @@ class Menu:
         if label == "clock font":
             from . import clock as clock_mod
             names = clock_mod.font_names() or [clock_mod.fallback_name()]
+            # hide disabled fonts in the editor choice (V popup state)
+            try:
+                from .vismanage import _font_list_sync
+                _font_list_sync(self.app)
+                fl = self.app.font_list
+                names = [nm for j, nm in enumerate(names)
+                         if fl.enabled(j)] or names
+            except Exception:
+                pass
             cur = clock_mod.get_cfg(self.app)["font"]
             if cur not in names:
                 cur = names[0]
@@ -800,7 +809,32 @@ class Menu:
             key = {"clock placement": "placement",
                    "clock format": "format",
                    "clock font": "font"}[label]
-            clock_mod.set_value(self.app, key, opts[nxt])
+            if label == "clock font":
+                # skip fonts the user disabled (V popup): cycle over
+                # enabled entries only, fall back to the default mono
+                from .vismanage import _font_list_sync
+                _font_list_sync(self.app)
+                fl = self.app.font_list
+                enabled_opts = [o for j, o in enumerate(opts)
+                                if fl.enabled(j)]
+                cur = opts[nxt]
+                if enabled_opts and cur not in enabled_opts:
+                    # stepped onto a disabled font: keep walking the
+                    # ORIGINAL list until an enabled one appears
+                    n = len(opts)
+                    k = nxt
+                    for _ in range(n):
+                        k = (k + (1 if delta >= 0 else -1)) % n
+                        if fl.enabled(k):
+                            clock_mod.set_value(self.app, key, opts[k])
+                            break
+                    else:
+                        clock_mod.set_value(self.app, key,
+                                            clock_mod.fallback_name())
+                else:
+                    clock_mod.set_value(self.app, key, cur)
+            else:
+                clock_mod.set_value(self.app, key, opts[nxt])
             self._content_cache.pop("scene", None)
             self.touch()
             return

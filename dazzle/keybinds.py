@@ -15,6 +15,8 @@ _DEFAULTS = [
     ("vis_next",      "next visualization",     "N",   ""),
     ("vis_prev",      "previous visualization", "B",   ""),
     ("list_open",     "open list",              "L",   ""),
+    ("filters_popup", "filter list",            "G",   ""),
+    ("fonts_popup",   "clock font list",        "V",   ""),
     ("toggle_hud",    "show/hide overlay",      "H",   ""),
     ("lyrics",        "lyrics overlay",         "K",   ""),
     ("toggle_clock",  "toggle clock overlay",   "C",   ""),
@@ -43,7 +45,8 @@ import pyglet.window.key as _K
 import json
 
 _SYM_BY_NAME = {
-    "A": 65, "B": 66, "C": 67, "D": 68, "F": 70, "H": 72, "K": 75, "L": 76,
+    "A": 65, "B": 66, "C": 67, "D": 68, "F": 70, "G": 71, "H": 72,
+    "K": 75, "L": 76, "V": 86,
     "N": 78, "S": 83, "F11": 290,
     "SPACE": 32, "MINUS": 45, "EQUAL": 61, "GRAVE": 96,
     "BRACKETLEFT": 91, "BRACKETRIGHT": 93, "COMMA": 44, "PERIOD": 46,

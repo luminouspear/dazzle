@@ -69,6 +69,8 @@ CULL_DIST = 68.0         # segments farther than this are culled
 MIN_SEG_LEN = 0.03       # segments shorter than this skip the GPU
 SEG_FLOOR = 320          # governor: spawn extra walkers below this
 GOV_MAX_EXTRA = 64       # governor: max extra concurrent walkers
+RETIRE_PRESSURE = 0.92   # fraction of POP_CAP that triggers recycling
+RETIRE_DIST = 24.0       # beyond this, fog has fully erased a pipe
 
 # GARDEN mode: camera parks; walkers build into a cube around it
 GARDEN_HALF = 9.0        # cube half-size in cells (cube is 18 wide)
@@ -1028,7 +1030,7 @@ class PipesScene(Scene):
         # spawn extra walkers until it recovers. Flight modes only —
         # GARDEN's cube is a closed economy.
         if len(self.segs) >= POP_CAP:
-            target_n = 0            # population at ceiling: stop spawning
+            target_n = 0            # at ceiling: mint NO new walkers ...
         elif len(self.segs) < SEG_FLOOR and not self.garden:
             seg_floor = max(SEG_FLOOR, int(3.2 * target_n))
             deficit = seg_floor - len(self.segs)
@@ -1053,7 +1055,16 @@ class PipesScene(Scene):
                     occ[key] = True
             self._occ = occ
             self._occ_dirty = False
-        while len(self.walkers) < target_n:
+        # SPAWN THROTTLE, NOT WALKER MASSACRE: a population at the
+        # ceiling must not pop LIVE walkers (that wiped every growing
+        # pipe the moment POP_CAP was hit — the "~30 s in, everything
+        # stops, then a field of nubs" bug). Existing walkers are
+        # sacred; we simply mint no NEW ones until the recyclers
+        # (below) free budget behind the camera.
+        spare = 0
+        if len(self.walkers) > target_n and len(self.segs) >= POP_CAP:
+            spare = len(self.walkers) - target_n
+        while len(self.walkers) < target_n - spare:
             spawn()
 
         # ---- walkers move and lay pipe -------------------------------
@@ -1074,11 +1085,19 @@ class PipesScene(Scene):
                 spawn()
         if any(w["dead"] for w in self.walkers):
             self.walkers = [w for w in self.walkers if not w["dead"]]
-        while len(self.walkers) > target_n:
-            w = self.walkers.pop()
-            if w["seg"]["state"] == "grow":
-                w["seg"]["state"] = "hold"
-                w["seg"]["att"] = False
+        # NEVER pop LIVE walkers when the population is at/over cap or
+        # over-recruited: trimming used to finalize every growing
+        # segment into a 2-second nub that the nub-prune then deleted,
+        # leaving a screen of tiny stubs (screenshot 0013). Live
+        # walkers finish their runs; budget comes from the recycler.
+        over_recruit = len(self.walkers) > target_n and \
+            len(self.segs) >= POP_CAP
+        if not over_recruit:
+            while len(self.walkers) > target_n:
+                w = self.walkers.pop()
+                if w["seg"]["state"] == "grow":
+                    w["seg"]["state"] = "hold"
+                    w["seg"]["att"] = False
 
         # ---- lifecycle for non-growing segments ----------------------
         live = []
@@ -1136,6 +1155,31 @@ class PipesScene(Scene):
                 if mx * mx + my * my + mz * mz <= c2:
                     kept.append(seg)
             self.segs = kept
+
+        # PRESSURE RECYCLER: when population nears the cap, budgets
+        # for new on-screen growth must come from pipes the viewer
+        # can no longer see. Under RETIRE_PRESSURE we flip the
+        # farthest HELD segments (past RETIRE_DIST, where fog has
+        # already blended them fully into the background) to
+        # retracting; DRAW mode included — persistence is preserved
+        # only where the eye can reach.
+        ref = self.park_pos if self.garden else self.cam_pos
+        if len(self.segs) >= POP_CAP * RETIRE_PRESSURE:
+            need = len(self.segs) - int(POP_CAP * RETIRE_PRESSURE) + 8
+            far = []
+            r2 = RETIRE_DIST * RETIRE_DIST
+            for seg in self.segs:
+                if seg["state"] != "hold":
+                    continue
+                mx = (seg["a"][0] + seg["b_cur"][0]) * 0.5 - ref[0]
+                my = (seg["a"][1] + seg["b_cur"][1]) * 0.5 - ref[1]
+                mz = (seg["a"][2] + seg["b_cur"][2]) * 0.5 - ref[2]
+                d2 = mx * mx + my * my + mz * mz
+                if d2 >= r2:
+                    far.append((d2, seg))
+            far.sort(key=lambda x: -x[0])
+            for _, seg in far[:need]:
+                seg["state"] = "retract"
 
         # hard POPULATION cap: when retraction lags behind spawning
         # (dense configs), the soft "retire + retract" approach lets

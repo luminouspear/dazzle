@@ -252,11 +252,27 @@ def randomize_any_scene(app, auto=False, clear_filter=False):
     vis file are skipped (a different one is already chosen next
     press)."""
     from .scenes import SCENE_REGISTRY
-    sids = [s for s in SCENE_REGISTRY if s != app.vis.get("scene")]
-    if not sids:
+    import json as _json
+    from .vismanage import _scene_list_sync
+    _scene_list_sync(app)          # reflect current files/disabled set
+    # one pass over the library: scene_id -> any enabled vis file uses it
+    enabled_scenes = set()
+    for i, (path, _) in enumerate(app.lib.files):
+        if not app.scene_list.enabled(i):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                sid = _json.load(f).get("scene")
+        except (OSError, ValueError):
+            continue
+        if isinstance(sid, str):
+            enabled_scenes.add(sid)
+    candidates = [s for s in SCENE_REGISTRY
+                  if s != app.vis.get("scene") and s in enabled_scenes]
+    if not candidates:
         app.randomize_config()
         return
-    target = random.choice(sids)
+    target = random.choice(candidates)
     if not app._switch_to_scene(target):
         return
     app.randomize_config()

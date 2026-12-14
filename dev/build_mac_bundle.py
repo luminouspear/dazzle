@@ -200,6 +200,15 @@ var env = ProcessInfo.processInfo.environment
 env["PYTHONHOME"] = fwHome
 env["PYTHONPATH"] = pyPath
 env["PYTHONEXECUTABLE"] = interp
+// Never write __pycache__ into the bundle: the app ships without
+// .pyc files, and Python byte-compiling on first run adds files
+// INSIDE the signed bundle, breaking the codesign seal. macOS then
+// treats the app as modified and TCC refuses to attach Screen
+// Recording grants to it (helper runs -> silent denial -> no audio
+// when launched from Finder; terminal launch attributed to Terminal
+// masked this). Site-packages/dist-info caches are the app's data
+// dirs' problem, not the bundle's.
+env["PYTHONDONTWRITEBYTECODE"] = "1"
 
 // ---- exec: single process, identity stays inside the bundle ----
 var argv = [interp, mainPy] + Array(CommandLine.arguments.dropFirst())

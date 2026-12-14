@@ -575,6 +575,73 @@ class Overlays:
                             (spk.get("min") or 0.0) * 1000.0))
         return lines
 
+    # ---- audio input meter (debug HUD block) -------------------------
+    METER_DB_LO = -72.0    # bar left edge, dBFS
+    METER_DB_HI = 0.0      # bar right edge, dBFS
+    METER_PEAK_HOLD_S = 2.0
+
+    def _dbfs(self, rms):
+        """Linear RMS -> dBFS, floored at the bar's left edge."""
+        import math
+        if rms <= 1e-7:
+            return self.METER_DB_LO
+        return max(self.METER_DB_LO,
+                   min(self.METER_DB_HI, 20.0 * math.log10(rms)))
+
+    def _hud_meter_lines(self, app):
+        """Raw input level in dBFS + learned noise floor + effective
+        gate + AGC gain, for tuning the silence gate with the
+        audio_tuning.json bias (Ctrl+Up/Down while this HUD is up)."""
+        lines = []
+        data = getattr(app, "_tap_cache", None)
+        if not data or "rms" not in data:
+            return lines
+        import math
+        now = time.monotonic()
+        rms = float(data.get("rms") or 0.0)
+        db = self._dbfs(rms)
+        pk = getattr(self, "meter_peak_db", self.METER_DB_LO)
+        until = getattr(self, "meter_peak_until", 0.0)
+        if db >= pk or now > until:
+            self.meter_peak_db = db
+            self.meter_peak_until = now + self.METER_PEAK_HOLD_S
+            pk = db
+        # dB bar: -72..0 mapped onto BAR_WIDTH cells, peak marker
+        lo, hi = self.METER_DB_LO, self.METER_DB_HI
+        span = hi - lo
+        cur_cells = int(round(max(0.0, (db - lo) / span) * BAR_WIDTH))
+        pk_cells = int(round(max(0.0, (pk - lo) / span) * BAR_WIDTH))
+        bar = [" "] * BAR_WIDTH
+        for c in range(min(cur_cells, BAR_WIDTH)):
+            bar[c] = "#"
+        if 0 <= pk_cells < BAR_WIDTH and pk > db:
+            bar[pk_cells] = "|"
+        floor_rms = float(data.get("floor_rms") or 0.0)
+        gate_rms = float(data.get("gate_rms") or 0.0)
+        gain = float(data.get("agc_gain") or 0.0)
+        bias = None
+        try:
+            from .audio import load_audio_tuning
+            bias, _ = load_audio_tuning()
+        except Exception:
+            pass
+        src = str(data.get("source", "?"))
+        lines.append("METER  input %.1f dBFS  peak %.1f  [%s]"
+                     % (db, pk, "".join(bar)))
+        if floor_rms > 0.0:
+            fdb = self._dbfs(floor_rms)
+            gdb = self._dbfs(gate_rms)
+            lines.append("  floor %.1f dBFS  gate %.1f dBFS"
+                         "  bias %+.1f dB" % (fdb, gdb, bias or 0.0))
+        else:
+            lines.append("  floor not learned  gate off "
+                         "(loopback fixed)  bias %+.1f dB"
+                         % (bias or 0.0))
+        lines.append("  agc gain x%.1f  src %s"
+                     "   (CTRL+UP/DOWN bias +/-0.5 dB)"
+                     % (gain, src))
+        return lines
+
     # ---- auto-randomizer fire meter ----------------------------------
     def _compute_fire(self, app):
         """Compute fire-meter state (self.fire_frac / self.fire_text).
@@ -744,13 +811,19 @@ class Overlays:
 
         if getattr(app, "perf_hud", False):
             autolines = self._hud_auto_lines(app)
+            meterlines = self._hud_meter_lines(app)
         else:
             autolines = []
+            meterlines = []
             # Fire state must still refresh in normal mode so the
             # meter lerps white->orange live.
             self._compute_fire(app)
         if autolines:
             lines.extend(autolines)
+            lines.append("─" * 40)
+
+        if meterlines:
+            lines.extend(meterlines)
             lines.append("─" * 40)
 
         if show_eq:

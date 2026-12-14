@@ -60,9 +60,9 @@ import zipfile
 APP_NAME = "dazzle"
 BUNDLE_NAME = "dazzle.app"
 BUNDLE_ID = "net.dazzle.visualizer"
-ENTITLEMENTS = os.path.join(ROOT, "mac_entitlements.plist")
 VERSION = "1.0"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENTITLEMENTS = os.path.join(ROOT, "mac_entitlements.plist")
 VENV_PY = os.path.join(ROOT, ".venv", "bin", "python")
 # Filled in by build_python_framework() (the interpreter-copy step):
 # ORIG_FW_ROOT = framework root on the BUILD machine (e.g.
@@ -120,6 +120,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
     <key>CFBundleExecutable</key>        <string>dazzle</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleIconFile</key>          <string>dazzle</string>
+    <key>LSMinimumSystemVersion</key>    <string>12.3</string>
     <key>NSHighResolutionCapable</key>   <true/>
     <key>NSPrincipalClass</key>          <string>NSApplication</string>
 </dict>
@@ -272,7 +273,9 @@ def stage_payload():
                 "build time (post-sign compilation breaks the seal).")
         os.makedirs(helper_dir, exist_ok=True)
         helper = os.path.join(helper_dir, "dazzle_audio")
-        rc = run(["swiftc", "-O", "-o", helper, swift]).returncode
+        rc = run(["swiftc", "-O", "-o", helper, swift],
+                 env={**os.environ,
+                      "MACOSX_DEPLOYMENT_TARGET": "14.0"}).returncode
         if rc != 0:
             raise SystemExit("audio helper compile failed (rc=%d)" % rc)
         # Sign the helper with the SAME stable identity as the bundle:
@@ -506,7 +509,9 @@ def build_app():
         raise SystemExit(
             "swiftc not found — install Command Line Tools: "
             "xcode-select --install")
-    rc = run(["swiftc", "-O", "-o", exe, src]).returncode
+    rc = run(["swiftc", "-O", "-o", exe, src],
+             env={**os.environ,
+                  "MACOSX_DEPLOYMENT_TARGET": "12.3"}).returncode
     if rc != 0:
         raise SystemExit("launcher compile failed (rc=%d)" % rc)
     os.chmod(exe, 0o755)

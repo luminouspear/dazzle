@@ -7,7 +7,7 @@
 import os
 
 block_cipher = None
-ROOT = os.path.abspath(".")
+ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 # Scene modules are discovered at RUNTIME via pkgutil.iter_modules +
 # importlib.import_module("." + name) in dazzle/scenes/__init__.py.
@@ -40,8 +40,10 @@ hiddenimports = [
 
 datas = [
     # (source_dir, destination) - shipped data the app reads at runtime
-    ("dazzle/assets", "dazzle/assets"),
-    ("user_plugins", "user_plugins"),
+    # Sources are anchored to the repo ROOT (the spec lives in dev/,
+    # and PyInstaller resolves relative datas against the spec dir).
+    (os.path.join(ROOT, "dazzle", "assets"), "dazzle/assets"),
+    (os.path.join(ROOT, "user_plugins"), "user_plugins"),
     # NOTE: visualizations/ deliberately NOT shipped. VisLibrary.refresh()
     # seeds every BUILTINS entry into VIS_DIR at startup — the runtime is
     # the generator. Shipping the JSONs duplicated that output and let the
@@ -51,7 +53,7 @@ datas = [
 ]
 
 a = Analysis(
-    ["main.py"],
+    [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
     binaries=[],
     datas=datas,

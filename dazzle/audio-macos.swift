@@ -294,7 +294,14 @@ func buildStreamConfiguration(sampleRate: Int) -> SCStreamConfiguration {
     cfg.height = 120
     cfg.showsCursor = false
     cfg.capturesAudio = true
-    cfg.excludesCurrentProcessAudio = excludeSelfAudio
+    // macOS 13+: silence our own process's audio contribution. On
+    // macOS 12.3–12.x this property doesn't exist; self-audio is not
+    // excluded there (SCK had no such capability yet), which only
+    // matters when dazzle itself is playing through the captured
+    // output — acceptable degradation on those systems.
+    if #available(macOS 13.0, *) {
+        cfg.excludesCurrentProcessAudio = excludeSelfAudio
+    }
     cfg.sampleRate = sampleRate
     cfg.channelCount = CHANNELS
     // Deliver audio promptly instead of batching sparse buffers.
@@ -490,10 +497,13 @@ signal(SIGINT) { _ in exit(0) }
 
 parseArgs()
 
-// macOS version gate: ScreenCaptureKit needs 13.0+.
-if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 13 {
+// macOS version gate: ScreenCaptureKit needs 12.3+ (shipped in the
+// 12.3 update; the excludes-self-audio nicety is 13+ and guarded).
+if #available(macOS 12.3, *) {
+    // fine
+} else {
     FileHandle.standardError.write(
-        Data("AUDIOMACOS: requires macOS 13+\n".utf8))
+        Data("AUDIOMACOS: requires macOS 12.3+\n".utf8))
     exit(3)
 }
 

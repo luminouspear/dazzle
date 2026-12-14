@@ -222,6 +222,24 @@ def on_key(app, symbol, modifiers):
     # ---- plain play mode ----
     scene_obj = app.current_scene_obj()
 
+    # ---- audio gate tuning (only while ';' debug HUD is up) ----
+    # CTRL+UP/CTRL+DOWN: nudge the mic silence-gate bias +/-0.5 dB,
+    # saved to audio_tuning.json and picked up by the worker at
+    # next spawn (restart the app or toggle the audio source to
+    # apply; the meter shows the target gate immediately).
+    if getattr(app, "perf_hud", False) \
+            and (modifiers & K.MOD_CTRL) \
+            and not (modifiers & K.MOD_SHIFT) \
+            and symbol in (K.UP, K.DOWN):
+        from .audio import load_audio_tuning, save_audio_tuning
+        bias, _path = load_audio_tuning()
+        step = 0.5 if symbol == K.UP else -0.5
+        bias = min(max(bias + step, -20.0), 20.0)
+        save_audio_tuning(bias)
+        app._meter_bias = bias
+        app.preset_toast("MIC GATE BIAS %+.1f dB" % bias)
+        return EVENT_HANDLED
+
     # ---- fixed keys: never remappable ----
     if symbol in (KEY_GRAVE, KEY_TILDE):
         if modifiers & K.MOD_SHIFT:

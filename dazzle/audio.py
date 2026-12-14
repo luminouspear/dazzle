@@ -60,6 +60,7 @@ import collections
 import multiprocessing as mp
 import shutil
 import subprocess
+import json
 import traceback
 
 import threading
@@ -150,7 +151,7 @@ SILENCE_DECAY = 0.95
 # ---- shared-memory layout ----
 # [0..4] groups, [5] rms, [6] beat, [7] seq, [8] macOS permission flag
 # (2 = helper reports Screen Recording denied, 0 = OK/unknown).
-_SHARED_N = 16
+_SHARED_N = 20
 # shared-array layout (append-only contract):
 #   0:5  band groups (existing)
 #   5    rms (existing)
@@ -163,7 +164,11 @@ _SHARED_N = 16
 #   12   side-energy RMS (L-R)/2     (new; stereo width signal)
 #   13   spectral centroid 0..1      (new; normalized brightness)
 #   14   spectral flux 0..1          (new; normalized onset energy)
-#   15   reserved (future multichannel)
+#   15   capture source (SOURCE_SLOT) / reserved (future multichannel)
+#   16   effective gate RMS this block (meter; post-bias)
+#   17   median effective AGC gain (meter)
+#   18   learned ambient noise-floor RMS (meter; pre-bias)
+#   19   reserved
 
 # ------------- auto-detect active playback source -------------
 _DETECT_SAMPLE_S = 1.2      # seconds to sample each candidate
@@ -192,6 +197,59 @@ MIC_RETRY_DELAY = 2.0          # seconds between mic reconnect attempts
 MIC_FAST_FAIL_LIMIT = 3.0      # death faster than this = "fast fail"
 MIC_FAST_FAIL_RUN = 3          # consecutive fast fails -> RuntimeError
 SOURCE_SLOT = 15               # shared slot: 0 = output, 1 = input
+
+# ---- shared-slot layout v2 (append-only; slots 16-19) ----
+#   16   effective gate RMS this block (post-bias; 0.0 = not learned)
+#   17   median effective AGC gain (min(gain, g_max))
+#   18   learned ambient noise-floor RMS (pre-bias; 0.0 = not learned)
+#   19   reserved
+METER_GATE_SLOT = 16
+METER_GAIN_SLOT = 17
+METER_FLOOR_SLOT = 18
+
+# ---- user tuning file (audio_tuning.json) ----
+# Written by the ; debug overlay (Ctrl+Up/Down, 0.5 dB steps). The
+# worker reads it once at spawn: mic_floor_bias_db shifts the learned
+# silence gate so a noisy or an overly-hot-tuned room can be nudged
+# without code edits.
+# DEFAULT BIAS (2026-12-14): -14.0 dB — chosen from the author's
+# live tuning in a human-quiet room (bars visibly hot in silence at
+# bias 0). A fresh install (no audio_tuning.json) starts here.
+TUNING_FILE = "audio_tuning.json"
+TUNING_KEYS = ("mic_floor_bias_db",)
+TUNING_DEFAULT_BIAS_DB = -14.0
+
+
+def load_audio_tuning():
+    """Read the user tuning file; returns (bias_db, path or None if
+    absent/corrupt). Never raises. Missing file -> TUNING_DEFAULT_BIAS_DB."""
+    from .constants import DATA_DIR
+    path = os.path.join(DATA_DIR, TUNING_FILE)
+    if not os.path.isfile(path):
+        return TUNING_DEFAULT_BIAS_DB, path
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        bias = float(data.get("mic_floor_bias_db",
+                              TUNING_DEFAULT_BIAS_DB))
+        bias = min(max(bias, -20.0), 20.0)
+        return bias, path
+    except Exception:
+        return TUNING_DEFAULT_BIAS_DB, path
+
+
+def save_audio_tuning(bias_db):
+    """Persist the bias. Returns the path written, or None on failure."""
+    from .constants import DATA_DIR
+    path = os.path.join(DATA_DIR, TUNING_FILE)
+    try:
+        payload = {"mic_floor_bias_db": round(float(bias_db), 2)}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        return path
+    except Exception as exc:
+        print("Audio: tuning save failed: %r" % exc, flush=True)
+        return None
 
 
 def _normalize_source(raw):
@@ -528,8 +586,14 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     # rel; replaces the single cross-band rel_med tracker
     peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
     loud_env = 0.0              # slow loudness envelope (tier input)
+    # user tuning (audio_tuning.json): dB bias on the learned mic gate
+    bias_db, _tune_path = load_audio_tuning()
+    bias_mult = 10.0 ** (bias_db / 20.0)
     helper = _find_mac_helper()
     sample_rate = _mac_sample_rate(worker_settings)
+    # user tuning (audio_tuning.json): dB bias on the learned mic gate
+    bias_db, _tune_path = load_audio_tuning()
+    bias_mult = 10.0 ** (bias_db / 20.0)
 
     def _feed(mono, st_frames=None):
         """Same per-block analysis pipeline as the worker's feed():
@@ -553,6 +617,17 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
         # (feedback detection: any prior loud block re-arms the
         # floor learner's bypass so speech never lifts the floor)
         gate = floor.step(rms) if source_is_mic else SILENCE_RMS
+        if source_is_mic:
+            # user bias: shift the learned gate up (quieter visuals in
+            # ambient noise) or down (hot rooms look less reactive)
+            gate *= bias_mult
+        with shared.get_lock():
+            shared[METER_GATE_SLOT] = gate
+            shared[METER_FLOOR_SLOT] = (float(floor.floor)
+                                        if floor.floor is not None else 0.0)
+            shared[METER_GAIN_SLOT] = float(np.median(np.minimum(
+                gain, MIC_GAIN_EFFECTIVE_MAX if source_is_mic
+                else GAIN_EFFECTIVE_MAX)))
         if rms < gate:
             if silent_since is None:
                 silent_since = now
@@ -1073,13 +1148,17 @@ def _get_or_build_lsui_element_worker():
 # ------------------------------------------------------------------
 
 def _macos_ok():
-    """True on macOS 13+ (ScreenCaptureKit minimum)."""
+    """True on macOS 12.3+ (ScreenCaptureKit's actual minimum).
+
+    ScreenCaptureKit shipped in macOS 12.3; the audio helper now
+    compiles against a 12.3 deployment target, so Monterey users get
+    real system-audio capture. Pre-12.3 systems fall back to mic."""
     if not sys.platform.startswith("darwin"):
         return False
     try:
         majors = tuple(int(v) for v in
                        platform.mac_ver()[0].split(".")[:2])
-        return len(majors) >= 2 and majors >= (13, 0)
+        return len(majors) >= 2 and majors >= (12, 3)
     except Exception:
         return False
 
@@ -1402,7 +1481,7 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr,
                         time.sleep(_MAC_PERMISSION_WAIT_S)
                         break          # respawn helper, re-probe
                     if rc == 3:
-                        print("AUDIO-MACOS: macOS 13+ required "
+                        print("AUDIO-MACOS: macOS 12.3+ required "
                               "for system-audio capture.",
                               flush=True)
                         raise RuntimeError(
@@ -1617,6 +1696,17 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             # adaptive gate (mic mode learns the room's ambient floor;
             # loopback keeps the fixed SILENCE_RMS constant)
             gate = floor.step(rms) if worker_on_mic else SILENCE_RMS
+            if worker_on_mic:
+                # user bias (audio_tuning.json): shift the learned gate
+                gate *= bias_mult
+            with shared.get_lock():
+                shared[METER_GATE_SLOT] = gate
+                shared[METER_FLOOR_SLOT] = (float(floor.floor)
+                                            if floor.floor is not None
+                                            else 0.0)
+                shared[METER_GAIN_SLOT] = float(np.median(np.minimum(
+                    gain, MIC_GAIN_EFFECTIVE_MAX if worker_on_mic
+                    else GAIN_EFFECTIVE_MAX)))
             # silence gate: decay, never amplify noise.
             # The warning fires ONCE per silence episode;
             # a lone loud block does not re-arm it — signal
@@ -2322,7 +2412,8 @@ class AudioTap:
                 "rms": 0.0, "beat": 0.0, "source": "output",
                 "l_rms": 0.0, "r_rms": 0.0, "balance": 0.0,
                 "corr": 0.0, "side": 0.0,
-                "centroid": 0.0, "flux": 0.0}
+                "centroid": 0.0, "flux": 0.0,
+                "gate_rms": 0.0, "agc_gain": 0.0, "floor_rms": 0.0}
 
     def poll(self):
         if getattr(self, "_audio_suppressed", False):
@@ -2338,6 +2429,14 @@ class AudioTap:
         else:
             source_is_mic = False
         source = "mic" if source_is_mic else "output"
+        # meter slots (16-18): gate / AGC gain / learned noise floor.
+        # Raw RMS is already slot 5; overlays convert to dBFS.
+        gate_rms = vals[METER_GATE_SLOT] if len(vals) > METER_GATE_SLOT \
+            else 0.0
+        agc_gain = vals[METER_GAIN_SLOT] if len(vals) > METER_GAIN_SLOT \
+            else 0.0
+        floor_rms = vals[METER_FLOOR_SLOT] \
+            if len(vals) > METER_FLOOR_SLOT else 0.0
         if seq != self._seq:
             self._seq = seq
             self._last_update = time.monotonic()
@@ -2354,7 +2453,10 @@ class AudioTap:
                     "corr": vals[11] if len(vals) > 11 else 0.0,
                     "side": vals[12] if len(vals) > 12 else 0.0,
                     "centroid": vals[13] if len(vals) > 13 else 0.0,
-                    "flux": vals[14] if len(vals) > 14 else 0.0}
+                    "flux": vals[14] if len(vals) > 14 else 0.0,
+                    "gate_rms": gate_rms,
+                    "agc_gain": agc_gain,
+                    "floor_rms": floor_rms}
         if self._thread_mode:
             # macOS thread pipeline: "stalled" means the thread died
             # (exception/exit); respawn via _spawn_worker as usual.

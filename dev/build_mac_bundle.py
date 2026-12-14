@@ -123,6 +123,11 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
     <key>LSMinimumSystemVersion</key>    <string>12.3</string>
     <key>NSHighResolutionCapable</key>   <true/>
     <key>NSPrincipalClass</key>          <string>NSApplication</string>
+    <!-- Required for TCC to prompt/allow microphone capture (soundcard
+         input mode). Without this key macOS SILENTLY denies mic access
+         on 12.3+ — no dialog, no Settings entry, no audio. -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>dazzle reacts to the music you play — allow microphone access so the visualizer can hear audio when system-loopback capture is unavailable.</string>
 </dict>
 </plist>
 """

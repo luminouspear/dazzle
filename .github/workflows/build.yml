@@ -61,7 +61,7 @@ jobs:
           cat dazzle/_version.py
 
       - name: Build exe with PyInstaller
-        run: pyinstaller dazzle_win.spec --noconfirm
+        run: pyinstaller dev/dazzle_win.spec --noconfirm
 
       - name: Smoke-test the bundle
         # The exe is windowed (console=False): stdout/stderr are
@@ -233,7 +233,7 @@ jobs:
         # 2026-12-05 run launched the app and verified the foreground
         # window before the registry check failed). The bundler's own
         # code-seal verification still runs.
-        run: python3 build_mac_bundle.py --clean --skip-smoke
+        run: python3 dev/build_mac_bundle.py --clean --skip-smoke
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}

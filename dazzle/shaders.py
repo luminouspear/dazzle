@@ -520,55 +520,6 @@ vec3 sceneAurora(vec2 uv, float t) {
 }
 
 // ------------------------------------------------------------------
-// 8: LASER RAVE — strobe softened (epilepsy safety), otherwise intact.
-// ------------------------------------------------------------------
-vec3 sceneLaserRave(vec2 uv, float t) {
-    float speed = u_s[0];
-    float glow = u_s[3] * 1.5;
-
-    float sx = (hash11(u_seed) - 0.5) * 0.5
-             + 0.45 * sin(t * 0.23 + u_seed * 0.01)
-             + 0.20 * sin(t * 0.61 + 2.0);
-    float sy = -0.25 - 0.3 * hash11(u_seed + 4.2)
-             + 0.22 * sin(t * 0.17 + 1.3);
-
-    float seg = floor(t / 18.0);
-    float h0 = hash11(seg + u_seed * 0.001);
-    float h1 = hash11(seg + 1.0 + u_seed * 0.001);
-    float blend = smoothstep(16.0, 18.0, mod(t, 18.0));
-    float hueA = u_s[1] + mix(h0, h1, blend) * 0.85 + h0;
-
-    float hRot = hash11(u_seed + 9.1);
-    vec2 src = vec2(sx, sy);
-    float r = length(uv - src);
-    vec2 dir = uv - src;
-    float da = atan(dir.y, dir.x);
-
-    vec3 col = hsv(fract(hueA + 0.65 + hRot * 0.2), 0.85,
-                   (0.12 + 1.0 * u_bv[0] + 0.4 * u_beat)
-                   * exp(-abs(uv.y - sy) * 3.5) * glow);
-
-    float nl = 4.0 + u_s[2] * 8.0;
-    float sweep = sin(da * nl + t * (1.0 + 2.0 * u_bv[3]) * speed);
-    float sweep2 = sin(da * nl - t * (1.3 + 1.4 * u_bv[2]) * speed + 2.0);
-    float laser = pow(max(sweep, 0.0), 20.0) + pow(max(sweep2, 0.0), 20.0);
-    col += hsv(fract(hueA + 0.1 + hRot + da * 0.05), 0.9,
-               laser * (0.5 + 2.5 * u_bv[2]) * exp(-r * 1.1) * glow);
-
-    float strobe = u_beat * step(0.6, hash11(floor(t * 8.0)));
-    col += vec3(strobe * 0.20 * (0.4 + u_bv[0]));
-
-    float sp = pow(hash21(floor(uv * u_res / 7.0) + floor(t * 30.0)), 16.0);
-    col += hsv(fract(hueA + hRot + hash21(floor(uv * 15.0))), 0.5,
-               sp * u_bv[4] * 3.0);
-
-    float ring = exp(-abs(r - fract(t * 0.7) * 1.8) * 12.0)
-               * u_bv[1] * 1.4;
-    col += hsv(fract(hueA + 0.3 + hRot), 0.8, ring);
-    return col;
-}
-
-// ------------------------------------------------------------------
 // 9: PLASMA SWIRL (kept as-is)
 // ------------------------------------------------------------------
 vec3 sceneSwirl(vec2 uv, float t) {
@@ -1237,7 +1188,6 @@ void main() {
     else if (u_scene == 5) outCol = vec4(sceneLightshow(v_uv - 0.5, t), 1.0);
     else if (u_scene == 6) outCol = vec4(sceneFlyingStars(v_uv - 0.5, t), 1.0);
     else if (u_scene == 7) outCol = vec4(sceneAurora(v_uv - 0.5, t), 1.0);
-    else if (u_scene == 8) outCol = vec4(sceneLaserRave(v_uv - 0.5, t), 1.0);
     else if (u_scene == 9) outCol = vec4(sceneSwirl(v_uv - 0.5, t), 1.0);
     else if (u_scene == 11) outCol = vec4(sceneVortex(uv, t), 1.0);
     else if (u_scene == 12) outCol = vec4(sceneRibbons(v_uv - 0.5, t), 1.0);
@@ -1304,7 +1254,7 @@ void main() { frag = texture(u_tex, v_uv); }
 
 SCENES = {None: 0, "parts": 0, "tunnel": 1, "pipes": 2, "fractal": 3,
           "starfield": 4, "lightshow": 5, "flyingstars": 6, "aurora": 7,
-          "laserrave": 8, "swirl": 9, "etch": 10, "vortexstorm": 11,
+          "swirl": 9, "etch": 10, "vortexstorm": 11,
           "ribbons": 12, "bloom": 13, "plasmawarp": 14, "plasmatide": 15,
           "comets": 16, "synthwave": 17, "soundwave": 18}
 

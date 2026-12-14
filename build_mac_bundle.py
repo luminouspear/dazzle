@@ -481,6 +481,9 @@ def _team_id_from_signed_binary(path):
 def build_app():
     if platform.system() != "Darwin":
         raise SystemExit("build_mac_bundle.py runs on macOS.")
+    if not os.path.isfile(ENTITLEMENTS):
+        raise SystemExit("entitlements file missing: %s — is it committed?"
+                         % ENTITLEMENTS)
     if not os.access(VENV_PY, os.X_OK):
         raise SystemExit("repo .venv missing — create it first")
     venv_root = os.path.dirname(os.path.dirname(VENV_PY))

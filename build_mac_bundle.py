@@ -195,7 +195,7 @@ let pyPath = [
 // Python.app). A relocated framework binary needs PYTHONHOME to find
 // its stdlib + base prefix.
 let fwHome = resDir.appendingPathComponent("Python.framework"
-    + "/Versions/3.14").path
+    + "/Versions/%s").path
 var env = ProcessInfo.processInfo.environment
 env["PYTHONHOME"] = fwHome
 env["PYTHONPATH"] = pyPath
@@ -501,7 +501,8 @@ def build_app():
     exe = os.path.join(MACOS_DIR, "dazzle")
     src = os.path.join(DIST, "launcher.swift")
     with open(src, "w", newline="\n") as f:
-        f.write(SWIFT_LAUNCHER)
+        f.write(SWIFT_LAUNCHER
+                % ".".join(platform.python_version_tuple()[:2]))
     if shutil.which("swiftc") is None:
         raise SystemExit(
             "swiftc not found — install Command Line Tools: "

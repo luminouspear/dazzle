@@ -239,17 +239,18 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
+      - name: Rename DMG with release tag
+        run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos.dmg"
+
       - name: Verify notarization
         # Loud, greppable confirmation; fails visibly if stapling
-        # silently failed while creds were present.
+        # silently failed while creds were present. Runs AFTER the
+        # rename so it validates the artifact actually being shipped.
         run: |
           if [[ -n "${{ secrets.APPLE_ID }}" ]]; then
             xcrun stapler validate "dazzle-${{ github.ref_name }}-macos.dmg" \
               || { echo "::warning::DMG not stapled — check notarization logs above"; exit 0; }
           fi
-
-      - name: Rename DMG with release tag
-        run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos.dmg"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4

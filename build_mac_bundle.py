@@ -65,6 +65,15 @@ ENTITLEMENTS = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 VERSION = "1.0"
 ROOT = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.path.join(ROOT, ".venv", "bin", "python")
+# Filled in by build_python_framework() (the interpreter-copy step):
+# ORIG_FW_ROOT = framework root on the BUILD machine (e.g.
+# /opt/homebrew/opt/python@3.13/Frameworks/Python.framework or
+# /Library/Frameworks/Python.framework). Stdlib dylibs copied verbatim
+# into Resources/Python.framework carry ABSOLUTE deps rooted there,
+# and on CI that path does not exist — vendor_dylibs() maps them onto
+# the bundled copies via this pair instead of exiting.
+ORIG_FW_ROOT = None
+BUNDLED_FW_ROOT = None
 PKG = os.path.join(ROOT, "dazzle")
 DIST = os.path.join(ROOT, "dist")
 APP_STAGING = os.path.join(DIST, "dazzle.staging")
@@ -516,6 +525,13 @@ def build_app():
     fw_lib = os.path.join(fw_ver, "Python")
     if not os.path.isfile(fw_lib):
         raise SystemExit("framework libpython not found: %s" % fw_lib)
+    # remember build-machine framework root + where it lands in the
+    # bundle, so vendor_dylibs() can redirect stdlib dylibs' absolute
+    # deps (missing on CI) onto the bundled copies
+    global ORIG_FW_ROOT, BUNDLED_FW_ROOT
+    ORIG_FW_ROOT = fw_root
+    BUNDLED_FW_ROOT = os.path.join(
+        "@executable_path", "..", "Resources", "Python.framework")
     exe_bin = os.path.join(MACOS_DIR, "dazzle-bin")
     shutil.copy2(fw_fwbin, exe_bin)
     os.chmod(exe_bin, 0o755)
@@ -725,6 +741,36 @@ def _realpath_if_symlink(path):
     return os.path.realpath(path)
 
 
+def _remap_fw_dep(dep):
+    """Map a build-machine Python.framework dependency onto the copy
+    bundled at Contents/Resources/Python.framework.
+
+    Stdlib dylibs (e.g. _curses -> libncurses, _ssl -> libssl) and the
+    dylibs inside the vendored framework's lib/ keep ABSOLUTE install
+    names rooted at the build machine's framework (e.g.
+    /Library/Frameworks/Python.framework/...). That path does not
+    exist on CI runners or user Macs. When the dep lies under the
+    original framework root AND the same relative path exists inside
+    the bundle, rewrite it to an @executable_path-relative name —
+    dazzle-bin sits in Contents/MacOS/, so that resolves into the
+    bundled framework from any Mach-O under Contents/.
+    Returns the new name, or None if this dep isn't a framework dep.
+    """
+    if not (ORIG_FW_ROOT and BUNDLED_FW_ROOT):
+        return None
+    if not dep.startswith(ORIG_FW_ROOT + os.sep):
+        return None
+    rel = dep[len(ORIG_FW_ROOT) + 1:]
+    bundled_target = os.path.join(BUNDLE_CONTENTS, "Resources",
+                                  "Python.framework", rel)
+    if not os.path.isfile(bundled_target):
+        print("warning: framework dep %s has no bundled counterpart "
+              "(%s missing)" % (dep, bundled_target))
+        return None
+    return (BUNDLED_FW_ROOT + "/" +
+            rel.replace(os.sep, "/"))
+
+
 def vendor_dylibs():
     # what we've already vendored, keyed by the ABSOLUTE path as seen
     # by whoever references it (symlink vs Cellar path both map to the
@@ -787,6 +833,13 @@ def vendor_dylibs():
                         or dep.startswith(BUNDLE_CONTENTS)):
                     continue
                 if not os.path.isfile(dep):
+                    # not on this machine (CI: python.org framework
+                    # paths) — but if it lives in the build framework,
+                    # a bundled copy already exists; rewrite in place
+                    remapped = _remap_fw_dep(dep)
+                    if remapped:
+                        fixes.append((dep, remapped))
+                        rpaths_needed = False
                     continue
                 new = ensure_vendored(dep)
                 if new and new != dep:

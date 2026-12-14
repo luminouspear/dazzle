@@ -727,9 +727,20 @@ def _deps_of(binary):
                        capture_output=True, text=True)
     if r.returncode != 0:
         return out
+    # own LC_ID_DYLIB: fat/universal binaries repeat it once per arch
+    # in `otool -L`, and only the first occurrence is skipped by the
+    # line-1 rule — filter every occurrence explicitly
+    d = subprocess.run(["otool", "-D", binary],
+                       capture_output=True, text=True)
+    own_id = ""
+    if d.returncode == 0:
+        dl = d.stdout.strip().splitlines()
+        if dl:
+            own_id = dl[-1].strip()
     for line in r.stdout.splitlines()[2:]:
         name = line.strip().split(" ")[0]
-        if name.startswith("/") and not name.endswith(":"):
+        if name.startswith("/") and not name.endswith(":") \
+                and name != own_id:
             out.add(name)
     return out
 
@@ -741,7 +752,7 @@ def _realpath_if_symlink(path):
     return os.path.realpath(path)
 
 
-def _remap_fw_dep(dep):
+def _remap_fw_dep(dep, ref_path=None):
     """Map a build-machine Python.framework dependency onto the copy
     bundled at Contents/Resources/Python.framework.
 
@@ -751,9 +762,15 @@ def _remap_fw_dep(dep):
     /Library/Frameworks/Python.framework/...). That path does not
     exist on CI runners or user Macs. When the dep lies under the
     original framework root AND the same relative path exists inside
-    the bundle, rewrite it to an @executable_path-relative name —
-    dazzle-bin sits in Contents/MacOS/, so that resolves into the
-    bundled framework from any Mach-O under Contents/.
+    the bundle, rewrite it to a RELATIVE loader/exec name — relative
+    names need no rpath entries (zero load-command growth) and, being
+    shorter than the original absolute path, always fit.
+
+    Candidates (shortest wins):
+      * @loader_path/<relpath from the referencing file's dir>  — only
+        when the referencing file is itself inside the bundle;
+      * @executable_path/../Resources/Python.framework/<rel>.
+
     Returns the new name, or None if this dep isn't a framework dep.
     """
     if not (ORIG_FW_ROOT and BUNDLED_FW_ROOT):
@@ -767,8 +784,30 @@ def _remap_fw_dep(dep):
         print("warning: framework dep %s has no bundled counterpart "
               "(%s missing)" % (dep, bundled_target))
         return None
-    return (BUNDLED_FW_ROOT + "/" +
-            rel.replace(os.sep, "/"))
+    cands = []
+    if ref_path and os.path.dirname(ref_path):
+        r = os.path.relpath(bundled_target, os.path.dirname(ref_path))
+        cands.append("@loader_path/" + r.replace(os.sep, "/"))
+    cands.append(BUNDLED_FW_ROOT + "/" + rel.replace(os.sep, "/"))
+    return min(cands, key=len)
+
+
+def _own_id_is_abs(p):
+    """True if p's LC_ID_DYLIB (otool -D) is an absolute non-system,
+    non-bundle path. Fat/universal binaries repeat their own id per
+    architecture in `otool -L`, so the vendoring sanity check sees it
+    as a lingering dependency unless the id itself is rewritten."""
+    d = subprocess.run(["otool", "-D", p],
+                       capture_output=True, text=True)
+    if d.returncode != 0:
+        return False
+    lines = d.stdout.strip().splitlines()
+    if not lines:
+        return False
+    oid = lines[-1].strip()
+    return (oid.startswith("/")
+            and not oid.startswith(SYSTEM_PREFIXES)
+            and not oid.startswith(BUNDLE_CONTENTS))
 
 
 def vendor_dylibs():
@@ -836,7 +875,7 @@ def vendor_dylibs():
                     # not on this machine (CI: python.org framework
                     # paths) — but if it lives in the build framework,
                     # a bundled copy already exists; rewrite in place
-                    remapped = _remap_fw_dep(dep)
+                    remapped = _remap_fw_dep(dep, ref_path=p)
                     if remapped:
                         fixes.append((dep, remapped))
                         rpaths_needed = False
@@ -863,7 +902,24 @@ def vendor_dylibs():
         subprocess.run(["codesign", "--remove-signature", p],
                        capture_output=True)
         for old, new in fixes:
+            # -change shrinks the LC_LOAD_DYLIB in place (no growth);
+            # skip the no-op rewrite of a dylib's own identity
+            if old == new:
+                continue
             run(["install_name_tool", "-change", old, new, p])
+        # fat/universal binaries: -change only patches the arches whose
+        # load command matches; if any dep fix shrank a load command,
+        # the OTHER architecture can carry a stale copy — -change per
+        # arch handles this automatically, but the own-id rewrite needs
+        # an explicit pass so the sanity check sees the bundled name
+        if _own_id_is_abs(p):
+            d = subprocess.run(["otool", "-D", p],
+                               capture_output=True, text=True).stdout
+            oid = d.strip().splitlines()[-1].strip()
+            if oid.startswith(ORIG_FW_ROOT + os.sep):
+                new_id = _remap_fw_dep(oid, ref_path=p) or oid
+                if new_id != oid:
+                    run(["install_name_tool", "-id", new_id, p])
         if rpaths_needed:
             # add an rpath pointing at Frameworks relative to THIS
             # binary's location; skip if already present

@@ -43,7 +43,7 @@ DisableProgramGroupPage=yes
 ; installer be run as admin anyway, but defaults to no UAC prompt.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-OutputDir=dist
+OutputDir=..\dist
 OutputBaseFilename=dazzle-setup
 Compression=lzma2/max
 SolidCompression=yes
@@ -59,7 +59,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
 
 [Files]
 ; Ship the whole PyInstaller COLLECT output.
-Source: "dist\dazzle-win\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\dazzle-win\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

@@ -602,6 +602,7 @@ def build_app():
                     os.path.join(ver_dst, "lib"),
                     ignore=shutil.ignore_patterns("__pycache__",
                                                   "*.pyc",
+                                                  "*.o",
                                                   "*.dist-info"))
     os.symlink(os.path.basename(ver_dst),
                os.path.join(fw_dst, "Versions", "Current"))

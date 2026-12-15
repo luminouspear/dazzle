@@ -38,6 +38,8 @@ from .shaders import VERT_SRC, BLIT_FRAG_SRC, SCENES
 from .schema import sanitize_vis, pack_parts_for_shader
 from .bands import BandState
 from .audio import AudioTap
+from .roles import is_display as roles_is_display
+from .display_child import DisplayChild
 from .library import VisLibrary
 from .menu import Menu
 from .welcome import WelcomeModal
@@ -312,7 +314,14 @@ class App:
             or welcome_needed(self.settings)
         self.tap = AudioTap(
             self.settings,
-            start_delay=WELCOME_DEFER if self._welcome_pending else None)
+            start_delay=WELCOME_DEFER if self._welcome_pending else None) \
+            if not roles_is_display() else None
+        if self.tap is None:
+            # Display-role child: no capture, no welcome, no audio
+            # tuning. Band data arrives over the IPC channel instead
+            # (display_child.DisplayChild owns it).
+            self._welcome_pending = False
+            self.display_child = DisplayChild(self)
 
         set_overlay_bold(bool(self.settings.get("editor_bold", False)))
         self.toast_text = ""
@@ -410,6 +419,16 @@ class App:
         # ---- window (delegated to windowing) ----
         self.win, self.restored_fullscreen, self.target_monitor = \
             create_window(self)
+
+        # ---- DISPLAY ROLE post-connect: hello + first state fetch.
+        # The DisplayChild was constructed earlier (pre-window); the
+        # supervisor connection and heartbeat clock start now that the
+        # render loop is imminent.
+        self._display_mode = roles_is_display()
+        if self._display_mode:
+            dc = getattr(self, "display_child", None)
+            if dc is not None:
+                dc.start()
 
         # live window-tracking state (create_window populates it; this
         # fallback keeps the attributes defined in every code path)
@@ -664,6 +683,10 @@ class App:
                 
     # ------------- settings save (thin delegate) -------------
     def persist_state(self, final=False):
+        # DISPLAY ROLE: children never write settings.json — the
+        # supervisor is the sole writer (race-prevention policy).
+        if getattr(self, "display_child", None) is not None:
+            return
         persist_state(self, final=final)
         
     def on_window_close(self):
@@ -867,9 +890,20 @@ class App:
         now = time.perf_counter()
         if now - getattr(self, "_tap_last", 0.0) > 0.02:
             self._tap_last = now
-            self._tap_cache = self.tap.poll()
-            self._band_vals = self.band.update(
-                self.last_dt, self._tap_cache["groups"])
+            if self.tap is None and getattr(self, "display_child",
+                                            None) is not None:
+                # DISPLAY ROLE: bands arrive over IPC; no tap. Feed the
+                # child's latest raw groups straight into the shared
+                # Bands state machine so every uniform path is
+                # unchanged downstream.
+                self._tap_cache = {"groups":
+                                   self.display_child.band_raw_groups()}
+                self._band_vals = self.band.update(
+                    self.last_dt, self._tap_cache["groups"])
+            else:
+                self._tap_cache = self.tap.poll()
+                self._band_vals = self.band.update(
+                    self.last_dt, self._tap_cache["groups"])
         return self._tap_cache, self._band_vals
     
     # ------------- toasts (shared by the split modules) -------------
@@ -976,6 +1010,15 @@ class App:
         if not hasattr(self, "_perf"):
             self._perf = {}
         self.last_dt = dt
+        # ---- DISPLAY ROLE channel pump: consume supervisor messages
+        # (bands/state/transition), fire due coordinated transitions,
+        # and send the periodic heartbeat. Skipped entirely in normal
+        # single-process launches.
+        _dc = getattr(self, "display_child", None)
+        if _dc is not None:
+            _dc.pump()
+            _dc.tick_transition()
+            _dc.hb_due()
         # ---- frame-time ring (microstutter instrument; see
         # glmonitor.report_frame_times) — O(1) per frame
         try:
@@ -1116,7 +1159,8 @@ class App:
         now = time.perf_counter() - self.t0
         self._auto_tick(data, now)
         detect_tick(self)
-        audio_source_tick(self)
+        if getattr(self, "display_child", None) is None:
+            audio_source_tick(self)
 
         # ---- stale pinned audio_device watchdog ----
         # If the pinned capture device stays silent while the OS
@@ -1124,16 +1168,19 @@ class App:
         # to the default output (auto-heal; persists immediately).
         # np_provider.playing() is a COM call — throttle to 1 Hz;
         # a per-frame COM round-trip stalls the render loop.
-        if not getattr(self, "_detect", None):
-            _stale_now = time.monotonic()
-            if _stale_now - getattr(self, "_stale_chk_last", 0.0) > 1.0:
-                self._stale_chk_last = _stale_now
-                try:
-                    if self.tap.maybe_clear_stale_device(
-                            np_provider.playing()):
-                        self.persist_state()
-                except Exception:
-                    pass
+        # DISPLAY ROLE: no tap, no device watchdog, no audio-source
+        # cycling — the supervisor owns all of it.
+        if getattr(self, "display_child", None) is None:
+            if not getattr(self, "_detect", None):
+                _stale_now = time.monotonic()
+                if _stale_now - getattr(self, "_stale_chk_last", 0.0) > 1.0:
+                    self._stale_chk_last = _stale_now
+                    try:
+                        if self.tap.maybe_clear_stale_device(
+                                np_provider.playing()):
+                            self.persist_state()
+                    except Exception:
+                        pass
 
         # ---- visualization snapshot + scene id for the legacy path --
         # (`vis` had gone missing here: the legacy uniform block below
@@ -1292,6 +1339,12 @@ class App:
                     break
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
+        elif getattr(self, "monitor_menu", None) is not None:
+            # MULTI-MONITOR GRID modal: top of the overlay ladder
+            # alongside welcome. input.py routes all keys into it.
+            if self.show_hud:
+                self.overlays.draw_hud(self, vals, scene_obj)
+            self.monitor_menu.draw()
         elif self.welcome_modal is not None:
             # WELCOME first-launch modal: full-window overlay. Sits at
             # the TOP of the overlay ladder (drawn last), above HUD/

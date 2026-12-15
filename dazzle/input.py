@@ -300,7 +300,17 @@ def on_key(app, symbol, modifiers):
             (10 if symbol == K._0 else symbol - K._1 + 1)
         _handle_digit(app, symbol, modifiers, slot)
     elif symbol == K.M and not (modifiers & K.MOD_CTRL):
-        windowing.toggle_mirror(app)
+        # MULTI-MONITOR GRID (2026-12-15): replaces the old mirror
+        # toggle binding (dan: mirror was 'a crude implementation of
+        # what I am trying to do here'). Opens the monitor enumeration
+        # modal; mirrors remain available programmatically.
+        from .monitor_menu import MonitorMenu
+        app.monitor_menu = MonitorMenu(app)
+        return EVENT_HANDLED
+    if getattr(app, "monitor_menu", None) is not None:
+        # Modal active: it swallows every key (arrows/space/enter/M/esc).
+        app.monitor_menu.on_key(symbol, modifiers)
+        return EVENT_HANDLED
     elif symbol == K.SEMICOLON:
         # perf HUD toggle: undocumented debug key
         if modifiers & K.MOD_SHIFT:

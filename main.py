@@ -107,39 +107,80 @@ if "-h" in sys.argv or "--help" in sys.argv:
 
 _args = sys.argv[1:]
 _rest = []
-while _args:
-    _arg = _args.pop(0)
-    if _arg == "--bench":
-        os.environ.setdefault("DAZZLE_BENCH", "1")
-    elif _arg.startswith("--bench="):
-        try:
+
+# ROLE GATE (multiprocess display mode): a display child re-imports
+# this module on spawn exactly like the audio worker does. It must not
+# apply the supervisor's CLI filtering to its own (empty) argv, and it
+# must skip the bench/self-integration hooks entirely. Detection is
+# env-based (see dazzle/roles.py) and import-safe here because roles.py
+# touches nothing but os/sys.
+if not __import__("dazzle.roles", fromlist=["is_role_process"]) \
+        .is_role_process():
+    while _args:
+        _arg = _args.pop(0)
+        if _arg == "--bench":
+            os.environ.setdefault("DAZZLE_BENCH", "1")
+        elif _arg.startswith("--bench="):
+            try:
+                os.environ["DAZZLE_BENCH"] = "1"
+                _secs = float(_arg.split("=", 1)[1])
+                if _secs > 0:
+                    os.environ["DAZZLE_BENCH_TIME"] = str(_secs)
+            except ValueError:
+                print("--bench=N ignored: %r is not a number" % _arg)
+        elif _arg.startswith("--bench-scenes=") \
+                or _arg.startswith("--bench-scene="):
             os.environ["DAZZLE_BENCH"] = "1"
-            _secs = float(_arg.split("=", 1)[1])
-            if _secs > 0:
-                os.environ["DAZZLE_BENCH_TIME"] = str(_secs)
-        except ValueError:
-            print("--bench=N ignored: %r is not a number" % _arg)
-    elif _arg.startswith("--bench-scenes=") \
-            or _arg.startswith("--bench-scene="):
-        os.environ["DAZZLE_BENCH"] = "1"
-        os.environ["DAZZLE_BENCH_SCENES"] = _arg.split("=", 1)[1]
-    elif _arg.startswith("--bench-fps="):
-        os.environ["DAZZLE_BENCH"] = "1"
-        os.environ["DAZZLE_BENCH_FPS"] = _arg.split("=", 1)[1]
-    elif _arg.startswith("--bench-mode="):
-        os.environ["DAZZLE_BENCH"] = "1"
-        os.environ["DAZZLE_BENCH_MODE_TEST"] = _arg.split("=", 1)[1]
-    elif _arg == "--welcome":
-        # STARTUP --welcome (2026-12-13): force the full first-launch
-        # welcome sequence on ANY launch: show the modal (ignoring a
-        # saved welcome_shown), and on macOS wipe dazzle's own TCC
-        # Screen Recording entry on ack (tccutil reset per bundle id)
-        # so the user re-authorizes as though on a brand-new install.
-        # Other apps' grants are untouched.
-        os.environ["DAZZLE_WELCOME"] = "1"
-    else:
-        _rest.append(_arg)          # keep for pyglet (its flags)
+            os.environ["DAZZLE_BENCH_SCENES"] = _arg.split("=", 1)[1]
+        elif _arg.startswith("--bench-fps="):
+            os.environ["DAZZLE_BENCH"] = "1"
+            os.environ["DAZZLE_BENCH_FPS"] = _arg.split("=", 1)[1]
+        elif _arg.startswith("--bench-mode="):
+            os.environ["DAZZLE_BENCH"] = "1"
+            os.environ["DAZZLE_BENCH_MODE_TEST"] = _arg.split("=", 1)[1]
+        elif _arg == "--welcome":
+            # STARTUP --welcome (2026-12-13): force the full first-launch
+            # welcome sequence on ANY launch: show the modal (ignoring a
+            # saved welcome_shown), and on macOS wipe dazzle's own TCC
+            # Screen Recording entry on ack (tccutil reset per bundle id)
+            # so the user re-authorizes as though on a brand-new install.
+            # Other apps' grants are untouched.
+            os.environ["DAZZLE_WELCOME"] = "1"
+        elif _arg == "--display-grid" or _arg.startswith("--display-grid="):
+            # MULTI-MONITOR MODE (milestone 1): this launch becomes the
+            # multi-monitor supervisor — it spawns one display child per
+            # extra monitor, owns audio + settings + autorandom, and
+            # brokers band data / coordinated transitions over a local
+            # channel (see dazzle/supervisor.py). The env vars below are
+            # INTERNAL PLUMBING ONLY (the role gate and child spawn
+            # protocol read them); users always use this flag.
+            #   --display-grid       supervisor + children
+            #   --display-grid=only  supervisor WITHOUT spawning children
+            #                        (protocol smoke test; children can
+            #                        be launched manually with
+            #                        DAZZLE_ROLE=display exported by
+            #                        developers/tests)
+            os.environ["DAZZLE_ROLE"] = "supervisor"
+            if _arg.endswith("=only"):
+                os.environ["DAZZLE_GRID_NO_SPAWN"] = "1"
+        else:
+            _rest.append(_arg)          # keep for pyglet (its flags)
 sys.argv = sys.argv[:1] + _rest
+
+# SUPERVISOR ENTRY (multiprocess display mode): with
+# DAZZLE_ROLE=supervisor set we divert from the normal run() before it
+# constructs an App — the supervisor is a headless broker that will
+# spawn the display children itself (see dazzle/supervisor.py). The
+# env var is unset here so the subsequent `from dazzle.app import run`
+# module import stays a plain import (no side effects either way).
+if os.environ.get("DAZZLE_ROLE") == "supervisor":
+    _role_env = os.environ.pop("DAZZLE_ROLE")
+    try:
+        from dazzle.supervisor import run_supervisor_test
+        run_supervisor_test()
+    finally:
+        os.environ["DAZZLE_ROLE"] = _role_env
+    sys.exit(0)
 
 from dazzle.app import run
 

@@ -20,6 +20,7 @@
 # killing the display children per monitor comes with the supervisor
 # integration.
 
+import math
 import time
 
 import pyglet
@@ -54,14 +55,13 @@ def enumerate_monitors_ui():
         IS_WIN = False
     if IS_WIN:
         try:
-            from .windowing import _win32_monitors
+            from .windowing import _win32_monitors, _rect_of
             out = []
             for i, e in enumerate(_win32_monitors(), start=1):
-                try:
-                    dm = e[0]
-                    w = int(dm.DesktopWidth)
-                    h = int(dm.DesktopHeight)
-                except Exception:
+                rc = _rect_of(e)   # same accessor create_mirror_window uses
+                w = int(rc.right - rc.left)
+                h = int(rc.bottom - rc.top)
+                if w <= 0 or h <= 0:
                     w, h = 1920, 1080
                 out.append((i, str(e[1]), w, h))
             if out:
@@ -141,6 +141,7 @@ class MonitorMenu(object):
         self.sel = current_monitor_ordinal(app) - 1
         self.sel = max(0, min(self.sel, len(self.mons) - 1))
         self._thumb_geo = []     # (x, y, w, h) per monitor, computed at draw
+        self._enabled_saved = list(self.enabled)   # ESC-cancel restore point
 
     # ---------- input ----------
 
@@ -156,8 +157,15 @@ class MonitorMenu(object):
                     self.enabled[self.sel] = False
             else:
                 self.enabled[self.sel] = True
-        elif symbol in (K.ENTER, K.NUM_ENTER, K.M, K.ESCAPE):
+        elif symbol in (K.ENTER, K.NUM_ENTER, K.M):
             self.close()
+        elif symbol == K.ESCAPE:
+            # ESC = cancel: close WITHOUT saving — matches the
+            # editor/scene-list convention (explicit save via ENTER/M
+            # only). Restore in-memory enabled state so a later reopen
+            # starts from the last saved configuration.
+            self.enabled = list(self._enabled_saved)
+            self.app.monitor_menu = None
         return True    # swallow everything while the menu is up
 
     def close(self):
@@ -205,6 +213,16 @@ class MonitorMenu(object):
             x += g[2] + gap
         self._thumb_geo = [tuple(g) for g in geo]
 
+    # ---------- draw helpers ----------
+
+    @staticmethod
+    def _frame(x, y, w, h, t, color):
+        """Rectangle outline of thickness `t` px as four filled strips."""
+        for bx, by, bw, bh in (
+                (x, y, w, t), (x, y + h - t, w, t),
+                (x, y, t, h), (x + w - t, y, t, h)):
+            pyglet.shapes.Rectangle(bx, by, bw, bh, color).draw()
+
     def draw(self):
         app = self.app
         w, h = app.win.get_framebuffer_size()
@@ -224,14 +242,21 @@ class MonitorMenu(object):
             on = self.enabled[i]
             fill = FILL if on else (8, 8, 12, 200)
             pyglet.shapes.Rectangle(tx, ty, tw, th, fill).draw()
-            border = (BORDER_SEL if i == self.sel else
-                      (BORDER_ON if on else BORDER_OFF))
-            # 1px border: four thin rectangles
-            for bx, by, bw, bh in (
-                    (tx, ty, tw, 1), (tx, ty + th - 1, tw, 1),
-                    (tx, ty, 1, th), (tx + tw - 1, ty, 1, th)):
-                pyglet.shapes.Rectangle(bx, by, bw, bh,
-                                        border).draw()
+            if i == self.sel:
+                # SELECTED: strong yellow, pulsing brightness, thicker
+                # frame than the resting 1px — unmistakable affordance.
+                pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(now * 5.0))
+                sel_col = (int(255 * pulse), int(230 * pulse),
+                           int(60 * pulse), 255)
+                bt = 2   # border thickness px for selection
+                self._frame(tx - bt, ty - bt, tw + 2 * bt, th + 2 * bt,
+                            bt, sel_col)
+                # inner resting border so the outline reads as doubled
+                self._frame(tx, ty, tw, th, 1, BORDER_ON if on
+                            else BORDER_OFF)
+            else:
+                col = BORDER_ON if on else BORDER_OFF
+                self._frame(tx, ty, tw, th, 1, col)
             # number (+ asterisk for the running monitor)
             label = "%d%s" % (o, "*" if o == cur_ord else "")
             lab = self.panel.lab(label, L["fs"])

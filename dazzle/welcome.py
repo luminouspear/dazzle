@@ -77,7 +77,7 @@ HEADING = "welcome to dazzle"
 NEXT_LABEL = "   START   "
 
 BOX_COLS = 72              # outer box width in cells (incl. walls)
-PAD_X = 8                  # content pad, cells, EACH side
+PAD_X = 4                  # content pad, cells, EACH side
 PAD_Y = 2                  # content pad, rows, top AND bottom
 COPY_COLS = 64             # copy wrap width, cells (frozen: v12 tune)
 FONT_SIZE = 12             # welcome text pt (fixed, never scaled)

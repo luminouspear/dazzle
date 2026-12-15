@@ -3,11 +3,12 @@ numpy>=1.24
 moderngl>=5.10
 pyglet>=2.0
 soundcard>=0.4.5
-# NOTE: deliberately NO pyobjc here. pyobjc-core has no wheels for the
-# CLT Python 3.9.6 (stub bootstrap) and fails to compile from source on
-# Python 3.14 (Homebrew) as of 2026-12 — verified locally. The Dock
-# icon is handled entirely by the .app bundle (Info.plist + icns +
-# compiled Swift stub as CFBundleExecutable); see build_mac_bundle.py.
+# macOS mic-permission probe (dazzle/audio.py _mac_mic_probe):
+# AVFoundation requestAccess must run IN the app's own process to
+# surface the TCC prompt (a spawned helper gets silently auto-denied).
+# Wheels exist for 3.13/3.14 on arm64+x86_64 (the old no-wheel note
+# below was true for pyobjc on CLT 3.9.6, which is no longer relevant).
+pyobjc-framework-AVFoundation>=10.0 ; sys_platform == "darwin"
 # Windows now-playing metadata is OPTIONAL and installed best-effort
 # by install.bat (never a hard dependency): winsdk is abandoned (last
 # release 1.0.0b10, 2023 — fresh installs of it fail on every modern

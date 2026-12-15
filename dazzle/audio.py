@@ -319,6 +319,71 @@ def audio_source_tick(app):
 
 # ---- microphone capture (soundcard, all platforms) ----
 
+def _mac_mic_probe(helper_path=None):
+    """Ensure the app's Microphone TCC grant exists — MUST be called
+    from the APP'S OWN PROCESS, not a spawned helper. helper_path is
+    accepted for call-site compatibility but unused: the request runs
+    entirely in-process via pyobjc.
+
+    ROOT CAUSE (2026-12-14, the whole Finder-launch saga): Microphone
+    TCC permission is granted to the REQUESTING process itself, and
+    TCC looks up the requesting process's Info.plist usage keys via
+    ITS bundle identity. A bare spawned executable (our Swift helper,
+    plain soundcard in a terminal) either inherits the LAUNCHING
+    app's grant (terminal: works) or — when launched via Finder/open,
+    where the requester is a bundle child with no Info.plist of its
+    own — gets INSTANTLY, SILENTLY denied: no prompt, no Settings
+    entry, pure zeros. Screen Recording differs (attributed to the
+    responsible process = the app), which is why output audio and its
+    prompt always worked in every launch mode.
+
+    FIX: request from THIS Python process (dazzle-bin — the process
+    macOS recognizes as the app, with the plist key we ship). Done via
+    pyobjc AVFoundation on first mic use; pyobjc ships in the bundle's
+    site-packages. The run loop must pump while the modal prompt is
+    up, so this runs its own NSRunLoop pump with a generous timeout
+    (first-run prompt waits for a human to click).
+
+    Best-effort: any failure prints and skips — capture proceeds and
+    surfaces whatever the OS then decides. Never raises."""
+    if not sys.platform.startswith("darwin"):
+        return
+    try:
+        from .constants import DATA_DIR as _dd
+        stamp = os.path.join(_dd, ".mic_probe_done")
+        if os.path.exists(stamp):
+            return
+        os.makedirs(_dd, exist_ok=True)
+        try:
+            import AVFoundation
+            from Foundation import NSRunLoop, NSDate
+            granted_box = [False]
+            done = [False]
+
+            def cb(g):
+                granted_box[0] = bool(g)
+                done[0] = True
+
+            AVFoundation.AVCaptureDevice.requestAccessForMediaType_completionHandler_(
+                AVFoundation.AVMediaTypeAudio, cb)
+            # pump the run loop while TCC's modal prompt is showing;
+            # long timeout = user reading the dialog
+            deadline = time.monotonic() + 300
+            while not done[0] and time.monotonic() < deadline:
+                NSRunLoop.currentRunLoop().runMode_beforeDate_(
+                    "kCFRunLoopDefaultMode",
+                    NSDate.dateWithTimeIntervalSinceNow_(0.2))
+            print("AUDIO-MACOS: mic-probe granted=%s" % granted_box[0],
+                  flush=True)
+        except ImportError:
+            print("AUDIO-MACOS: pyobjc AVFoundation unavailable — "
+                  "skipping in-process mic probe", flush=True)
+        with open(stamp, "w") as f:
+            f.write("ok\n")
+    except Exception as exc:
+        print("AUDIO-MACOS: mic-probe skipped (%r)" % exc, flush=True)
+
+
 def _resolve_mic():
     """Pick the default microphone (auto-pick policy: no pinning).
     Raises RuntimeError when no input device exists."""
@@ -366,6 +431,21 @@ def _mic_capture_frames():
     RuntimeError so the auto-mode source ladder can try the next
     stage. Permission-classified denials raise _PermissionDenied (a
     RuntimeError subclass) so callers can show the right guidance."""
+    # macOS: capture through the Swift helper (AVFoundation). The
+    # soundcard/AURemoteIO path is silently TCC-denied for Finder-/
+    # open-launched bundles (no prompt surfaces from a Python worker
+    # thread; pure zeros) while the helper's request path prompts
+    # correctly in every launch mode — so mic capture rides the same
+    # proven IPC as output capture. Falls back to soundcard only if
+    # the helper is missing (source checkouts without a compiled
+    # helper).
+    if sys.platform.startswith("darwin"):
+        helper = _find_mac_helper()
+        if helper is not None:
+            _mac_mic_probe(helper)
+            rate = SAMPLE_RATE
+            yield from _mac_mic_capture_frames(helper, rate)
+            return
     fast = 0
     perm = None            # last permission-classified error
     zero_blocks = 0        # consecutive perfectly-digital-silent blocks
@@ -1428,6 +1508,80 @@ class _PermissionDenied(RuntimeError):
     rather than a transient device failure."""
 
 
+def _mac_mic_capture_frames(helper_path, sample_rate):
+    """Run the bundled helper in --mic mode (AVFoundation capture) and
+    yield mono float32 blocks of shape (BLOCK,) — the same contract as
+    the soundcard mic path and _mac_capture_frames' mono payload.
+    Exit-code semantics (shared helper contract): 0 = deliberate quit
+    (SIGTERM/SIGINT), 2 = Microphone permission not granted, 4 = setup
+    failure (respawn). Permission denials raise _PermissionDenied so
+    the source ladder / input mode can present the right guidance."""
+    argv = [helper_path, "--mic", "--rate", str(sample_rate)]
+    while True:
+        proc = None
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=None,      # inherit: helper diagnostics reach console
+                bufsize=0)
+            print("AUDIO-MACOS: mic helper started (pid %d, %d Hz)."
+                  % (proc.pid, sample_rate), flush=True)
+            carry = b""
+            bytes_per_frame = 2        # int16 x 1ch (helper outputs mono)
+            need = BLOCK * bytes_per_frame
+            while True:
+                chunk = proc.stdout.read(need - len(carry))
+                if not chunk:
+                    rc = proc.wait()
+                    if rc == 2:
+                        print("AUDIO-MACOS: Microphone permission not "
+                              "granted — approve dazzle under System "
+                              "Settings > Privacy & Security > "
+                              "Microphone, then restart dazzle.",
+                              flush=True)
+                        raise _PermissionDenied("Microphone not granted")
+                    if rc == 3:
+                        raise RuntimeError("macOS helper: version too old")
+                    print("AUDIO-MACOS: mic helper exited (rc=%s) — "
+                          "respawning in 2s." % rc, flush=True)
+                    time.sleep(2.0)
+                    break
+                carry += chunk
+                while len(carry) >= need:
+                    raw = carry[:need]
+                    carry = carry[need:]
+                    mono = np.frombuffer(raw, dtype="<i2") \
+                        .astype(np.float32) / 32768.0
+                    yield mono
+        except GeneratorExit:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            raise
+        except _PermissionDenied:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            raise
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            time.sleep(MIC_RETRY_DELAY)
+
+
 def _mac_capture_frames(helper_path, sample_rate, device_substr,
                         _fallback_on_permission=False):
     """Run the bundled ScreenCaptureKit helper and yield mono float32
@@ -2261,6 +2415,30 @@ class AudioTap:
         # covers it) rather than a defect.
         src_mode = _normalize_source(self.settings.get("audio_source"))
         if sys.platform.startswith("darwin") and _macos_ok():
+            # PROACTIVE PERMISSION REQUEST: ask for Microphone access
+            # at STARTUP, regardless of the current source mode, so
+            # the one-time TCC prompt happens where the user expects
+            # it (first launch, right after the welcome) instead of
+            # silently never appearing until they try input mode.
+            # Screen Recording has no equivalent ask-at-launch API
+            # (ScreenCaptureKit prompts on first capture only), but
+            # Microphone does — use it.
+            #
+            # Threading: requestAccess + run-loop pumping MUST be on
+            # the MAIN thread for TCC's dialog to draw app-modally
+            # (a background thread gets instant-false on some macOS
+            # versions). This therefore runs INLINE, before capture
+            # starts, but ONLY on first install (the stamp file gates
+            # it): every subsequent launch skips instantly. The
+            # block-at-worst-case-5-minutes only ever happens on the
+            # first launch, while the user sits at the welcome flow.
+            try:
+                from .constants import DATA_DIR as _dd
+                if not os.path.exists(
+                        os.path.join(_dd, ".mic_probe_done")):
+                    _mac_mic_probe(None)
+            except Exception:
+                pass
             if src_mode == "input":
                 print("AUDIO SOURCE: input — microphone capture "
                       "only (approves via the launching app under "

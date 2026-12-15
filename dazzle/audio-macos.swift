@@ -40,6 +40,7 @@
 import Foundation
 import ScreenCaptureKit
 import CoreGraphics
+import AVFoundation
 
 // ---- wire-format constants (must match dazzle's audio.py) ----
 let CHANNELS: Int = 2
@@ -477,6 +478,10 @@ func parseArgs() {
             i += 1
         case "--app-only":
             excludeSelfAudio = true
+        case "--mic-probe":
+            micProbe()   // never returns
+        case "--mic":
+            micCapture(sampleRate: gSampleRate)   // never returns
         case "--verbose":
             verboseLogging = true
         default:
@@ -494,6 +499,151 @@ signal(SIGTERM) { _ in
     exit(0)
 }
 signal(SIGINT) { _ in exit(0) }
+
+// --mic-probe: request microphone permission via AVFoundation and
+// exit. Purpose: TCC attaches mic grants to the RESPONSIBLE process.
+// When dazzle is Finder/open-launched, the responsible process is the
+// app itself; soundcard's AURemoteIO open from a Python worker thread
+// never surfaces the TCC prompt in that configuration, so macOS
+// silently denies and feeds zeros. Requesting through AVFoundation
+// here — from the same bundle-identified process — reliably triggers
+// the standard prompt; the grant then covers the app identity and the
+// later soundcard open succeeds in every launch mode.
+func micProbe() -> Never {
+    // AVFoundation import is at file scope below (avf marker).
+    AVCaptureDevice.requestAccess(for: .audio) { granted in
+        // Always exit 0 with a terse result line; a DENIAL is not an
+        // error for the caller (capture will surface it properly).
+        FileHandle.standardError.write(
+            Data("AUDIOMACOS: mic-probe granted=\(granted)\n".utf8))
+        fflush(stderr)
+        exit(0)
+    }
+    // keep the runloop alive until the callback fires (first-run
+    // prompt waits for user interaction; long timeout = user reading)
+    Thread.sleep(forTimeInterval: 300)
+    exit(0)
+}
+
+// -----------------------------------------------------------------------------
+// Microphone capture (--mic): AVCaptureSession -> int16 PCM on stdout.
+//
+// WHY THIS EXISTS: soundcard's AURemoteIO mic open, run from a Python
+// worker thread inside an `open`/Finder-launched bundle, is silently
+// TCC-denied — no prompt, no error, pure zeros (terminal-launched
+// inherits the launching terminal's grant and works). AVFoundation's
+// request path from this bundle child DOES surface the prompt and,
+// once granted, delivers real samples in every launch mode. Wire
+// contract mirrors the SCK path exactly: int16 stereo PCM on stdout,
+// human diagnostics on stderr, exit 0 on SIGTERM/SIGINT, exit 4 on
+// setup failure. Mono devices deliver the same frame on both channels
+// (Python side RMS-mixes identical channels harmlessly).
+// -----------------------------------------------------------------------------
+
+final class MicDelegate: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+    private let ioLock = NSLock()
+    private var wroteHeader = false
+
+    func captureOutput(_ output: AVCaptureOutput,
+                       didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let samples = AudioSamples.int16(from: sampleBuffer) else {
+            return
+        }
+        if !wroteHeader {
+            wroteHeader = true
+            if let asbd = sampleBuffer.formatDescription?.audioStreamBasicDescription {
+                let msg = String(format: "AUDIOMACOS: mic format ch=%d rate=%.0f bits=%d\n",
+                                 asbd.mChannelsPerFrame,
+                                 asbd.mSampleRate,
+                                 asbd.mBitsPerChannel)
+                FileHandle.standardError.write(msg.data(using: .utf8)!)
+            }
+        }
+        ioLock.lock()
+        defer { ioLock.unlock() }
+        do {
+            try samples.withUnsafeBytes { buf in
+                try FileHandle.standardOutput.write(contentsOf: Data(buf))
+            }
+        } catch {
+            exit(0)   // parent gone: die with the app (orphan guard)
+        }
+    }
+}
+
+func micCapture(sampleRate: Int) -> Never {
+    // 1. Permission gate: requestAccess first (surfaces the prompt on
+    //    first run; returns immediately when already granted/denied).
+    let sema = DispatchSemaphore(value: 0)
+    var granted = false
+    AVCaptureDevice.requestAccess(for: .audio) { g in
+        granted = g
+        sema.signal()
+    }
+    // Pump the main run loop while waiting: the TCC prompt is drawn
+    // over the app and needs the loop alive (same pattern as the SCK
+    // permission probe — never block the main thread).
+    while sema.wait(timeout: .now() + 0.2) == .timedOut {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.2))
+    }
+    guard granted else {
+        logStderr("AUDIOMACOS: microphone permission not granted")
+        exit(2)
+    }
+    logStderr("AUDIOMACOS: microphone permission OK")
+
+    // 2. Device: the default mic (dazzle's auto-pick policy).
+    guard let device = AVCaptureDevice.default(for: .audio) else {
+        logStderr("AUDIOMACOS: no microphone device found")
+        exit(4)
+    }
+    let input: AVCaptureDeviceInput
+    do {
+        input = try AVCaptureDeviceInput(device: device)
+    } catch {
+        logStderr("AUDIOMACOS: cannot open mic: \(error.localizedDescription)")
+        exit(4)
+    }
+
+    // 3. Session: audio output at the requested rate, mono.
+    let session = AVCaptureSession()
+    session.beginConfiguration()
+    session.sessionPreset = .high
+    if session.canAddInput(input) {
+        session.addInput(input)
+    } else {
+        logStderr("AUDIOMACOS: cannot add mic input to session")
+        exit(4)
+    }
+    let output = AVCaptureAudioDataOutput()
+    output.audioSettings = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: Double(sampleRate),
+        AVNumberOfChannelsKey: 1,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsBigEndianKey: false,
+    ]
+    let delegate = MicDelegate()
+    let queue = DispatchQueue(label: "dazzle.mic.tap")
+    output.setSampleBufferDelegate(delegate, queue: queue)
+    if session.canAddOutput(output) {
+        session.addOutput(output)
+    } else {
+        logStderr("AUDIOMACOS: cannot add output to session")
+        exit(4)
+    }
+    session.commitConfiguration()
+
+    // 4. Run until killed (SIGTERM/SIGINT handlers already exit 0).
+    session.startRunning()
+    logStderr("AUDIOMACOS: mic capture running (%d Hz)".replacingOccurrences(
+        of: "%d", with: String(sampleRate)))
+    while true {
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.5))
+    }
+}
 
 parseArgs()
 

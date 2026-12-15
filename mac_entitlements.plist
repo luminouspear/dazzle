@@ -2,6 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- com.apple.security.device.audio-input: REQUIRED for the mic
+         under hardened runtime. Without it, tccd's policy DISALLOWS
+         the permission prompt entirely ("kTCCServiceMicrophone
+         requires entitlement com.apple.security.device.audio-input
+         but it is missing" -> "Policy disallows prompt"): no dialog,
+         no Settings entry, silent zeros — in every launch mode.
+         Notarization accepts this entitlement for general apps. -->
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
     <!-- dazzle loads a vendored Homebrew-built Python framework whose
          binaries carry no Team ID; hardened-runtime library validation
          rejects any non-Apple library whose team differs from the main

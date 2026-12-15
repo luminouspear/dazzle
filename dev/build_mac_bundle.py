@@ -287,11 +287,26 @@ def stage_payload():
                 "build time (post-sign compilation breaks the seal).")
         os.makedirs(helper_dir, exist_ok=True)
         helper = os.path.join(helper_dir, "dazzle_audio")
-        rc = run(["swiftc", "-O", "-o", helper, swift],
-                 env={**os.environ,
-                      "MACOSX_DEPLOYMENT_TARGET": "14.0"}).returncode
-        if rc != 0:
-            raise SystemExit("audio helper compile failed (rc=%d)" % rc)
+        # Universal 12.3-floored build: swiftc accepts ONE -target per
+        # invocation and env-var MACOSX_DEPLOYMENT_TARGET is unreliable
+        # on the Xcode 26 toolchain (it left minos=26.0 stamped, which
+        # macOS enforced as "You can't use this version of the
+        # application with this version of macOS" on Ventura). Compile
+        # each arch with an explicit -target, then lipo them together.
+        rc_arm = run(["swiftc", "-O",
+                      "-target", "arm64-apple-macos12.3",
+                      "-o", helper + ".arm64", swift]).returncode
+        rc_x86 = run(["swiftc", "-O",
+                      "-target", "x86_64-apple-macos12.3",
+                      "-o", helper + ".x86_64", swift]).returncode
+        if rc_arm != 0 or rc_x86 != 0:
+            raise SystemExit(
+                "audio helper compile failed (arm=%d x86=%d)"
+                % (rc_arm, rc_x86))
+        run(["lipo", "-create", helper + ".arm64", helper + ".x86_64",
+             "-output", helper])
+        os.remove(helper + ".arm64")
+        os.remove(helper + ".x86_64")
         # Sign the helper with the SAME stable identity as the bundle:
         # swiftc output is linker-signed ad-hoc (fresh cdhash per
         # compile), which re-keys TCC grants on every rebuild for
@@ -523,11 +538,22 @@ def build_app():
         raise SystemExit(
             "swiftc not found — install Command Line Tools: "
             "xcode-select --install")
-    rc = run(["swiftc", "-O", "-o", exe, src],
-             env={**os.environ,
-                  "MACOSX_DEPLOYMENT_TARGET": "12.3"}).returncode
-    if rc != 0:
-        raise SystemExit("launcher compile failed (rc=%d)" % rc)
+    # Universal 12.3-floored launcher (same rationale and method as
+    # the audio helper compile above: explicit per-arch -target + lipo;
+    # env-var deployment targets proved unreliable on Xcode 26).
+    rc_arm = run(["swiftc", "-O",
+                  "-target", "arm64-apple-macos12.3",
+                  "-o", exe + ".arm64", src]).returncode
+    rc_x86 = run(["swiftc", "-O",
+                  "-target", "x86_64-apple-macos12.3",
+                  "-o", exe + ".x86_64", src]).returncode
+    if rc_arm != 0 or rc_x86 != 0:
+        raise SystemExit("launcher compile failed (arm=%d x86=%d)"
+                         % (rc_arm, rc_x86))
+    run(["lipo", "-create", exe + ".arm64", exe + ".x86_64",
+         "-output", exe])
+    os.remove(exe + ".arm64")
+    os.remove(exe + ".x86_64")
     os.chmod(exe, 0o755)
     print("launcher binary compiled -> %s" % exe)
 
@@ -600,8 +626,17 @@ def build_app():
     if rc_it != 0:
         raise SystemExit("install_name_tool -change failed (rc=%d)" % rc_it)
     # the rewrite invalidates the (copied) signature; re-sign now so the
-    # final ad-hoc signature seals the RELOCATABLE binary
-    rc_cs = run(["codesign", "--force", "--deep", "--sign", "-", exe_bin]
+    # final signature seals the RELOCATABLE binary. ENTITLEMENTS MATTER
+    # HERE: dazzle-bin is the process that RUNS PYTHON and therefore
+    # makes the microphone TCC request — tccd checks the REQUESTING
+    # binary's entitlements, and under hardened runtime kTCCService-
+    # Microphone requires com.apple.security.device.audio-input on
+    # THIS binary or the prompt is silently disallowed (observed
+    # 2026-12-14: "Policy disallows prompt" with entitlements only
+    # on other binaries).
+    rc_cs = run(["codesign", "--force", "--options", "runtime",
+                 "--entitlements", ENTITLEMENTS,
+                 "--sign", _find_signing_identity() or "-", exe_bin]
                 ).returncode
     if rc_cs != 0:
         raise SystemExit("codesign dazzle-bin failed (rc=%d)" % rc_cs)
@@ -1132,6 +1167,7 @@ def smoke_test():
                 elif os.path.isdir(p):
                     shutil.rmtree(p, ignore_errors=True)
         rc = run(["codesign", "--force", "--options", "runtime",
+                  "--entitlements", ENTITLEMENTS,
                   "--deep", "-s", _find_signing_identity() or "-", APP])
         vrc = subprocess.run(["codesign", "-v", "--deep", APP],
                              capture_output=True, text=True)

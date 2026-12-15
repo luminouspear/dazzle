@@ -1228,17 +1228,15 @@ def _get_or_build_lsui_element_worker():
 # ------------------------------------------------------------------
 
 def _macos_ok():
-    """True on macOS 12.3+ (ScreenCaptureKit's actual minimum).
-
-    ScreenCaptureKit shipped in macOS 12.3; the audio helper now
-    compiles against a 12.3 deployment target, so Monterey users get
-    real system-audio capture. Pre-12.3 systems fall back to mic."""
+    """True on macOS 13+ (ScreenCaptureKit's audio API minimum —
+    capturesAudio/.audio output/sampleRate/channelCount are all 13.0+;
+    verified by compiling the helper against a 12.3 target)."""
     if not sys.platform.startswith("darwin"):
         return False
     try:
         majors = tuple(int(v) for v in
                        platform.mac_ver()[0].split(".")[:2])
-        return len(majors) >= 2 and majors >= (12, 3)
+        return len(majors) >= 2 and majors >= (13, 0)
     except Exception:
         return False
 
@@ -1635,7 +1633,7 @@ def _mac_capture_frames(helper_path, sample_rate, device_substr,
                         time.sleep(_MAC_PERMISSION_WAIT_S)
                         break          # respawn helper, re-probe
                     if rc == 3:
-                        print("AUDIO-MACOS: macOS 12.3+ required "
+                        print("AUDIO-MACOS: macOS 13+ required "
                               "for system-audio capture.",
                               flush=True)
                         raise RuntimeError(

@@ -434,11 +434,16 @@ func run(sampleRate: Int) -> Never {
             // Audio requires its OWN output registration —
             // capturesAudio in the config only enables SCK's audio
             // tap; without this subscription no audio buffers are
-            // ever delivered.
-            try await stream.addStreamOutput(
-                delegate, type: .audio,
-                sampleHandlerQueue: DispatchQueue(
-                    label: "dazzle.audio.tap"))
+            // ever delivered. The .audio output TYPE is macOS 13.0+;
+            // on 12.3 audio buffers arrive tagged .screen (the
+            // delegate already handles that legacy tagging), so the
+            // screen subscription alone is sufficient there.
+            if #available(macOS 13.0, *) {
+                try await stream.addStreamOutput(
+                    delegate, type: .audio,
+                    sampleHandlerQueue: DispatchQueue(
+                        label: "dazzle.audio.tap"))
+            }
             try await stream.startCapture()
         } catch {
             startError = error
@@ -647,13 +652,15 @@ func micCapture(sampleRate: Int) -> Never {
 
 parseArgs()
 
-// macOS version gate: ScreenCaptureKit needs 12.3+ (shipped in the
-// 12.3 update; the excludes-self-audio nicety is 13+ and guarded).
-if #available(macOS 12.3, *) {
+// macOS version gate: ScreenCaptureKit's AUDIO API (capturesAudio,
+// .audio output, sampleRate, channelCount) is macOS 13.0+. Verified
+// by compiling at 12.3: four unavailable-symbol errors. 13.0 is the
+// helper's true floor.
+if #available(macOS 13.0, *) {
     // fine
 } else {
     FileHandle.standardError.write(
-        Data("AUDIOMACOS: requires macOS 12.3+\n".utf8))
+        Data("AUDIOMACOS: requires macOS 13+\n".utf8))
     exit(3)
 }
 

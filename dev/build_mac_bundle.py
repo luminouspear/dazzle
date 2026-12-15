@@ -120,7 +120,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
     <key>CFBundleExecutable</key>        <string>dazzle</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleIconFile</key>          <string>dazzle</string>
-    <key>LSMinimumSystemVersion</key>    <string>12.3</string>
+    <key>LSMinimumSystemVersion</key>    <string>13.0</string>
     <key>NSHighResolutionCapable</key>   <true/>
     <key>NSPrincipalClass</key>          <string>NSApplication</string>
     <!-- Required for TCC to prompt/allow microphone capture (soundcard
@@ -294,10 +294,10 @@ def stage_payload():
         # application with this version of macOS" on Ventura). Compile
         # each arch with an explicit -target, then lipo them together.
         rc_arm = run(["swiftc", "-O",
-                      "-target", "arm64-apple-macos12.3",
+                      "-target", "arm64-apple-macos13.0",
                       "-o", helper + ".arm64", swift]).returncode
         rc_x86 = run(["swiftc", "-O",
-                      "-target", "x86_64-apple-macos12.3",
+                      "-target", "x86_64-apple-macos13.0",
                       "-o", helper + ".x86_64", swift]).returncode
         if rc_arm != 0 or rc_x86 != 0:
             raise SystemExit(
@@ -542,10 +542,10 @@ def build_app():
     # the audio helper compile above: explicit per-arch -target + lipo;
     # env-var deployment targets proved unreliable on Xcode 26).
     rc_arm = run(["swiftc", "-O",
-                  "-target", "arm64-apple-macos12.3",
+                  "-target", "arm64-apple-macos13.0",
                   "-o", exe + ".arm64", src]).returncode
     rc_x86 = run(["swiftc", "-O",
-                  "-target", "x86_64-apple-macos12.3",
+                  "-target", "x86_64-apple-macos13.0",
                   "-o", exe + ".x86_64", src]).returncode
     if rc_arm != 0 or rc_x86 != 0:
         raise SystemExit("launcher compile failed (arm=%d x86=%d)"

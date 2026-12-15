@@ -807,11 +807,23 @@ class Overlays:
 
     def _build_hud_label(self, app, vals, scene_obj):
         """Assemble HUD text and assign it to the persistent label
-        (called only on rebuild ticks)."""
+        (called only on rebuild ticks). REDUNDANCY SKIP (dan,
+        2026-12-16): assembling lines is cheap; the pyglet .text /
+        .width SETTERS are brutally expensive on macOS (full
+        IncrementalTextLayout teardown + vertex-list re-creation —
+        multi-second in watchdog dumps, worst 8.6s frames in Matrix).
+        Compare the assembled string and last-applied width first;
+        only touch the label when something actually changed."""
+        import time as _t
         from .constants import N_GROUPS
+        _t0 = _t.monotonic()
 
         w, _h = app.win.get_framebuffer_size()
-        self.hud_label.width = w - 20
+        # width setter only on real change (resize) — re-assigning an
+        # equal width still triggers pyglet's full layout reflow.
+        if getattr(self, "_hud_label_width", None) != w - 20:
+            self.hud_label.width = w - 20
+            self._hud_label_width = w - 20
         wrap_chars = max(40, (w - 20) // PIXELS_PER_CHAR)
         show_eq = bool(app.settings.get("show_eq_in_hud", True))
 
@@ -907,7 +919,25 @@ class Overlays:
                      "(%s) Fullscreen     (%s) Clock       (%s) Clock position"
                      % (ck("toggle_hud"), ck("fullscreen"),
                         ck("toggle_clock"), ck("cycle_clock_pos")))
-        self.hud_label.text = "\n".join(lines)
+        self.fire_label.x = self.hud_label.x
+        # text setter only on real change — the expensive path
+        # (pyglet rebuilds ALL glyph vertex lists on any assignment).
+        # The final string is compared to the last one APPLIED to the
+        # label, not the label's current .text (reading that back is
+        # itself not free, and equality with it is implied by this
+        # cache in every code path that reaches here).
+        _joined = "\n".join(lines)
+        if getattr(self, "_hud_label_text", None) != _joined:
+            self._hud_label_text = _joined
+            self.hud_label.text = _joined
+            # INSTRUMENTATION (leave in, release-safe): a slow HUD
+            # build is the #1 render-stall source on macOS; every
+            # slow build logs once with enough context to diagnose.
+            _dt_build = _t.monotonic() - _t0
+            if _dt_build > 0.05:
+                print("[hud] build %.0fms lines=%d chars=%d w=%d"
+                      % (_dt_build * 1000.0, len(lines), len(_joined),
+                         w), flush=True)
 
     @staticmethod
     def _mode_pair_plain(app, scene_obj, slot):

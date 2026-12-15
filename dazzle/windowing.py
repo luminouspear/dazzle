@@ -1072,6 +1072,22 @@ def create_window(app):
 
     restored_fullscreen = bool(app.settings.get("fullscreen", False))
     target_monitor = app.settings.get("monitor", None)
+    # GRID MASTER OWNS ORDINAL 1 (dan, 2026-12-15): in display-grid mode
+    # the master window must sit on ordinal 1's monitor; the SAVED
+    # monitor can be any display (observed: saved DISPLAY3 collided
+    # with the child assigned to ordinal 2 == DISPLAY3 -> stacked
+    # windows). Children already override placement via their ordinal.
+    try:
+        from .roles import is_display as _isdisp
+        if not _isdisp() and os.environ.get("DAZZLE_GRID_MASTER") == "1":
+            if IS_WIN:
+                _ents = _win32_monitors()
+                if _ents:
+                    target_monitor = _ents[0][1]
+                    print("[grid] master targets ordinal-1 monitor %r"
+                          % (target_monitor,), flush=True)
+    except Exception:
+        pass
 
     config = pyglet.gl.Config(gl_version=(3, 3), double_buffer=True)
     win = pyglet.window.Window(wsize[0], wsize[1], APP_TITLE, config=config,
@@ -1135,6 +1151,64 @@ def create_window(app):
                     "mirrors": sorted(active_mirror_names(app)),
                     "last_change": 0.0}
     app._persist_pending = False
+
+    # DISPLAY CHILD PLACEMENT (dan, 2026-12-15): a child must own its
+    # ASSIGNED ordinal, not the master's saved geometry — otherwise
+    # every child restores the master's monitor and stacks on screen 1
+    # (observed: all children black on the primary). Manual WS_POPUP
+    # fullscreen over the enumerated rect, deferred so the window exists
+    # first (same pattern as the master's _pending_move reveal flow).
+    from .roles import display_ordinal as _disp_ord
+    _ord = _disp_ord()
+    if _ord and _ord >= 2:
+        try:
+            # ENUMERATION PARITY + SCHEDULING FIX (dan, 2026-12-15):
+            # resolve the assigned ordinal through the SAME win32
+            # enumeration the supervisor used; ALWAYS schedule the
+            # fullscreen move when a rect was found. (The previous
+            # nesting put the schedule under 'if rc is None' and read
+            # an undefined 'scr' in its else — win32 children logged
+            # "resolved via win32" then "placement failed: cannot
+            # access local variable 'scr'" and never moved.)
+            rc = None
+            n_screens = 0
+            if IS_WIN:
+                entries = _win32_monitors()
+                n_screens = len(entries)
+                if 1 <= _ord <= n_screens:
+                    r = _rect_of(entries[_ord - 1])
+                    rc = (int(r.left), int(r.top),
+                          int(r.right - r.left), int(r.bottom - r.top))
+                    print("[display %d] resolved via win32: %r"
+                          % (_ord, rc), flush=True)
+            if rc is None:
+                scr = _screens()
+                n_screens = len(scr)
+                if 1 <= _ord <= n_screens:
+                    s = scr[_ord - 1]
+                    rc = (int(s.x), int(s.y),
+                          int(s.width), int(s.height))
+                    print("[display %d] resolved via pyglet: %r"
+                          % (_ord, rc), flush=True)
+            if rc is not None:
+                app._child_fullscreen_rect = rc
+                try:
+                    import pyglet as _pg
+                    _pg.clock.schedule_once(
+                        lambda dt: _apply_child_fullscreen(app, rc), 0.8)
+                    print("[display %d] scheduled fullscreen on %r"
+                          % (_ord, rc), flush=True)
+                except Exception as e:
+                    print("[display %d] schedule failed: %s"
+                          % (_ord, e), flush=True)
+            else:
+                print("[display %d] ordinal out of screen range "
+                      "(%d screens); staying windowed"
+                      % (_ord, n_screens), flush=True)
+        except Exception as e:
+            print("[display %d] placement failed: %s" % (_ord, e),
+                  flush=True)
+
     if restored_fullscreen:
         try:
             import pyglet as _pg
@@ -1169,6 +1243,76 @@ def current_monitor_entry_name(hwnd):
     if entry:
         return entry[1]
     return ""
+
+
+def move_master_to_monitor(app, ordinal):
+    """Jump the interactive window to the 1-based ordinal's monitor
+    (monitor-menu wiring, 2026-12-16). Works in windowed state; if the
+    window is fullscreen it re-covers the NEW monitor's rect instead.
+    Windows: MoveWindow over the win32 rect (DPI-scaled, the same
+    primitive the fullscreen path uses, which is message-pump safe);
+    elsewhere: pyglet set_location to the screen origin + resize.
+    Returns True on success. Updates live tracking + debounced
+    persist so the position survives a restart."""
+    win = getattr(app, "win", None)
+    if win is None:
+        return False
+    try:
+        rect = None
+        if IS_WIN:
+            entries = _win32_monitors()
+            if 1 <= ordinal <= len(entries):
+                r = _rect_of(entries[ordinal - 1])
+                rect = (r.left, r.top, r.right, r.bottom)
+        if rect is None:
+            scr = _screens() or []
+            if 1 <= ordinal <= len(scr):
+                s = scr[ordinal - 1]
+                rect = (int(s.x), int(s.y),
+                        int(s.x + s.width), int(s.y + s.height))
+        if rect is None:
+            print("[monmenu] ordinal %d out of range" % ordinal, flush=True)
+            return False
+        rl, rt, rr, rb = rect
+        w, h = rr - rl, rb - rt
+        hwnd = getattr(win, "_hwnd", None)
+        if getattr(win, "_fullscreen", False) or win.fullscreen:
+            # fullscreen: drop the manual-fullscreen flag (the saved
+            # windowed geometry in _fs_restore is what we re-place),
+            # then move the windowed frame over the new monitor.
+            win._fullscreen = False
+            try:
+                win.fullscreen = False
+            except Exception:
+                pass
+            restore = getattr(app, "_fs_restore", None)
+            if restore and restore.get("size"):
+                w, h = restore["size"]
+        if IS_WIN and hwnd is not None:
+            x, y, w, h = _dpi_scaled_rect((rl, rt, w, h))
+            _user32().MoveWindow(hwnd, int(x), int(y), int(w), int(h), True)
+            _sync_pyglet_size(win, max(320, w), max(240, h))
+        else:
+            _set_client_location(win, rl, rt)
+            try:
+                win.set_size(max(320, w), max(240, h))
+            except Exception:
+                pass
+        # live tracking + debounced persist (same fields reconcile uses)
+        try:
+            app.win_geom["pos"] = list(win.get_location())
+            app.win_geom["size"] = (w, h)
+            app.win_geom["monitor"] = current_monitor_entry_name(hwnd) \
+                if IS_WIN else (ordinal and "screen-%d" % ordinal)
+            app._persist_pending = True
+        except Exception:
+            pass
+        print("[monmenu] master moved to monitor %d rect %r"
+              % (ordinal, rect), flush=True)
+        return True
+    except Exception as e:
+        print("[monmenu] move_master_to_monitor failed: %s" % e, flush=True)
+        return False
 
 
 def current_monitor_name(app):
@@ -1284,6 +1428,118 @@ def is_fullscreen(app):
     return bool(getattr(win, "_fullscreen", False) or win.fullscreen)
 
 
+def _dpi_scaled_rect(rc):
+    """Convert a win32 PHYSICAL monitor rect into the coordinate space
+    MoveWindow expects for THIS process (dan, 2026-12-15). On mixed-DPI
+    rigs (5K primary + 1440p secondaries) a raw physical rect applied
+    without conversion produced small/off-center fullscreen coverage
+    (observed). With PMv2 awareness declared, physical == virtual, so
+    the rect passes through unchanged; without it, we scale by the
+    system DPI ratio. Cheap, safe in both worlds."""
+    try:
+        import ctypes
+        try:
+            import ctypes.wintypes as wt
+        except Exception:
+            wt = None
+        hwnd = None
+        GetDpiForWindow = None
+        user32 = ctypes.windll.user32
+        # primary-monitor DPI (96 = 100%)
+        dpi = user32.GetDeviceCaps(user32.GetDC(0), 88) if hasattr(
+            user32, "GetDeviceCaps") else 96
+        if dpi and dpi != 96:
+            f = dpi / 96.0
+            x, y, w, h = rc
+            # physical -> virtual inverse scale
+            return (int(x / f), int(y / f),
+                    int(w / f), int(h / f))
+    except Exception:
+        pass
+    return tuple(rc)
+
+
+def _apply_child_fullscreen(app, rect):
+    """Cover the child's ASSIGNED monitor with a borderless window
+    (dan, 2026-12-15). Deferred from create_window (window must exist
+    and be mapped first). Windows: win32 style flip + MoveWindow —
+    the same proven primitives fullscreen_on_current uses, but pointed
+    at an EXPLICIT rect instead of MonitorFromWindow (the child must
+    go where the supervisor SENT it, not where the OS thinks it is).
+    Other platforms: pyglet set_location + resize over the screen."""
+    win = getattr(app, "win", None)
+    if win is None:
+        return
+    try:
+        x, y, w, h = [int(v) for v in _dpi_scaled_rect(rect)]
+        if IS_WIN:
+            hwnd = getattr(win, "_hwnd", None)
+            if hwnd is not None:
+                from pyglet.libs.win32.constants import \
+                    WS_POPUP, WS_VISIBLE
+                # SAVE PRE-MOVE STATE so a later fullscreen_on_current
+                # on this child can restore windowed mode without
+                # pyglet's set_fullscreen (which crashes children).
+                try:
+                    app._child_fs_restore = {
+                        "style": _window_style(hwnd),
+                        "rect": (x, y, w, h),
+                    }
+                except Exception:
+                    app._child_fs_restore = None
+                _set_style(hwnd, WS_POPUP | WS_VISIBLE)
+                _force_cover(hwnd,
+                             type("R", (), {"left": x, "top": y,
+                                            "right": x + w,
+                                            "bottom": y + h})())
+                # GL-VIEW SIZE SYNC (dan, 2026-12-15): without this the
+                # OS window covers the monitor but pyglet keeps the OLD
+                # windowed client size and the scene renders small in
+                # the corner (screenshot evidence). This is the exact
+                # sequence the manual fullscreen path needed.
+                _sync_pyglet_size(win, max(320, w), max(240, h))
+                _force_cover(hwnd,
+                             type("R", (), {"left": x, "top": y,
+                                            "right": x + w,
+                                            "bottom": y + h})())
+                _sync_pyglet_size(win, max(320, w), max(240, h))
+                win._fullscreen = True
+                _menubar_hide(app, True)
+                print("[display] manual fullscreen applied on rect "
+                      "%r" % (rect,), flush=True)
+                return
+        # non-win32 fallback: snap the rect to the SCREEN it lies on
+        # (logical pixels) and move + resize over it. (Monitor-menu
+        # wiring, 2026-12-16: supervisor rects come from win32 in
+        # PHYSICAL px on Windows but from pyglet in LOGICAL points on
+        # mac/linux — and a raw set_location/set_size with physical
+        # coords on a Retina display sized the child 2x too big. The
+        # containing screen's own x/y/width/height are already in the
+        # right coordinate space for set_location/set_size.)
+        try:
+            scr = _screens() or []
+            rx, ry, rw, rh = x, y, w, h
+            for s in scr:
+                if s.x <= x < s.x + s.width and s.y <= y < s.y + s.height:
+                    rx, ry, rw, rh = (int(s.x), int(s.y),
+                                      int(s.width), int(s.height))
+                    break
+            win.set_location(rx, ry)
+            win.set_size(rw, rh)
+        except Exception as e:
+            print("[display] snap-to-screen failed, direct move: %s" % e)
+            win.set_location(x, y)
+            win.set_size(w, h)
+        try:
+            win._fullscreen = True
+        except Exception:
+            pass
+        _menubar_hide(app, True)
+        print("[display] moved onto rect %r" % (rect,), flush=True)
+    except Exception as e:
+        print("[display] fullscreen apply failed: %s" % e, flush=True)
+
+
 
 def fullscreen_on_current(app):
     """Toggle MANUAL fullscreen on the monitor the window is ACTUALLY
@@ -1292,7 +1548,35 @@ def fullscreen_on_current(app):
     which freezes its GL buffer at the pre-toggle size (the
     clipped-corner symptom) and guesses the wrong monitor under
     mixed-DPI. Windowed geometry is saved on entry and restored
-    (deferred, re-clamped) on exit."""
+    (deferred, re-clamped) on exit.
+
+    DISPLAY CHILD SAFETY (dan, 2026-12-15): a child placed by
+    _apply_child_fullscreen has NO pyglet fullscreen state, so
+    pyglet's set_fullscreen(False) crashed it ("cannot unpack
+    non-iterable NoneType: _windowed_size", observed on both children
+    when clicking a child window). For children we restore the exact
+    saved style/geometry instead and skip pyglet's path entirely."""
+    # ---- child-window branch: never touch pyglet's set_fullscreen
+    st_child = getattr(app, "_child_fs_restore", None)
+    win = getattr(app, "win", None)
+    if st_child is not None and IS_WIN:
+        hwnd = getattr(win, "_hwnd", None)
+        if hwnd is not None:
+            _set_style(hwnd, st_child["style"])
+            x, y, w, h = st_child["rect"]
+            _force_cover(hwnd, type("R", (), {
+                "left": x, "top": y,
+                "right": x + w, "bottom": y + h})())
+            try:
+                win._fullscreen = False
+            except Exception:
+                pass
+            app._child_fs_restore = None
+            _menubar_hide(app, False)
+            print("[display] exited child fullscreen to %dx%d@%d,%d"
+                  % (w, h, x, y), flush=True)
+            persist_state(app)
+            return
     win = app.win
     hwnd = getattr(win, "_hwnd", None)
     going_full = not getattr(win, "_fullscreen", False)
@@ -1598,8 +1882,14 @@ def persist_state(app, final=False):
             fn = os.path.basename(app.lib.files[app.vis_index][0])
         if fn:
             geom["last_visualization"] = fn
-        print("[diag] persist%s: pos=%r size=%r fullscreen=%r monitor=%r"
-              % ("(final)" if final else "", pos, size, fullscreen, monitor))
+        # QUIET BY DEFAULT (dan, 2026-12-16): this fired on every
+        # debounced geometry persist and flooded the console; now only
+        # with DAZZLE_VERBOSE=1 (or the final at-exit write, which can
+        # matter during shutdown debugging).
+        if final or os.environ.get("DAZZLE_VERBOSE"):
+            print("[diag] persist%s: pos=%r size=%r fullscreen=%r monitor=%r"
+                  % ("(final)" if final else "", pos, size, fullscreen,
+                     monitor))
         app.settings.update(geom)
         save_settings(app.settings)
     except Exception as e:
@@ -1888,6 +2178,8 @@ def splash_show():
     global _SPLASH_HWND, _SPLASH_STATE, _SPLASH_SHOWN_AT
     if not IS_WIN:
         return
+    if _SPLASH_HWND is not None:
+        return    # already up (main.py may show it before app import)
     try:
         atom = _register_mirror_class()
         if not atom:

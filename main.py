@@ -28,6 +28,43 @@ import multiprocessing
 import os
 import sys
 
+# PER-MONITOR DPI AWARENESS (dan, 2026-12-15): without this, Windows
+# lies to the process about monitor coordinates on mixed-DPI rigs
+# (5K primary at 150% + 1440p secondaries): win32 rects are PHYSICAL
+# pixels but MoveWindow/virtual-desktop math runs in virtualized
+# units -> child windows fullscreened "broken" (small/off-center
+# image, observed) and stacked. PMv2 makes physical == virtual for
+# every monitor. Must run before any window creation.
+try:
+    import ctypes
+    try:
+        # Win 10 1703+
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(
+            ctypes.c_void_p(-4))   # PER_MONITOR_AWARE_V2
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PM
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+except Exception:
+    pass
+
+# UNICODE STDOUT/STDERR GUARD (dan, 2026-12-15): display children on
+# Windows inherit a cp1252-codepage pipe (spawned without a console),
+# and ANY print of non-ASCII (fonts.py's '──' banner, scene names,
+# errors with typographic chars) raised UnicodeEncodeError and killed
+# the child before it ever created a window or connected to the
+# supervisor (observed: both children died on the font report). Force
+# UTF-8 with replacement so a console codepage can never crash a boot.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _reconf = getattr(_stream, "reconfigure", None)
+        if _reconf is not None:
+            _reconf(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+os.environ.setdefault("PYTHONUTF8", "1")   # covers any later re-exec
+
 # NOTE (2026-12-04, reverted): an earlier attempt set the Dock icon from
 # Python via pyobjc. Removed for two verified reasons: (1) pyobjc-core
 # cannot build on the toolchains users actually have (CLT Python 3.9.6:
@@ -57,7 +94,7 @@ if getattr(sys, "frozen", False) and sys.stdout is None \
             os.path.dirname(os.path.abspath(sys.executable)),
             "dazzle.log")
         _log = open(_log_path, "a", buffering=1, encoding="utf-8")
-        sys.stdout = _log
+        sys.stdout = _log 
         sys.stderr = _log
         import faulthandler as _fh
         _fh.enable(file=_log)   # Ctrl+Break dumps all threads here
@@ -146,6 +183,19 @@ if not __import__("dazzle.roles", fromlist=["is_role_process"]) \
             # so the user re-authorizes as though on a brand-new install.
             # Other apps' grants are untouched.
             os.environ["DAZZLE_WELCOME"] = "1"
+        elif _arg == "--all-monitors":
+            # START --all-monitors (dan, 2026-12-15): boot as grid
+            # master and spawn a display child on EVERY connected
+            # monitor, ignoring the saved 'monitors' config for this
+            # session (the supervisor applies None = "all on").
+            # DAZZLE_GRID_INTENT marks flags SET BY THIS LAUNCH so the
+            # env hygiene below never scrubs the launch's own intent
+            # (observed: the scrub popped DAZZLE_GRID_MASTER right
+            # after this flag set it — grid mode silently never
+            # started, no supervisor, no children).
+            os.environ["DAZZLE_GRID_MASTER"] = "1"
+            os.environ["DAZZLE_GRID_ALL"] = "1"
+            os.environ["DAZZLE_GRID_INTENT"] = "1"
         elif _arg == "--display-grid" or _arg.startswith("--display-grid="):
             # MULTI-MONITOR MODE (milestone 1): this launch becomes the
             # multi-monitor supervisor — it spawns one display child per
@@ -178,8 +228,29 @@ sys.argv = sys.argv[:1] + _rest
 # app.run's supervisor bootstrap). DAZZLE_ROLE is therefore consumed
 # BELOW, inside run(), rather than diverting here.
 _is_grid_launch = os.environ.get("DAZZLE_ROLE") == "supervisor"
-os.environ.pop("DAZZLE_ROLE", None)
-os.environ.pop("DAZZLE_DISPLAY", None)   # never inherit into master
+if _is_grid_launch:
+    # MASTER LAUNCH ONLY: clear stale role env so the master never
+    # masquerades as a child. DISPLAY CHILDREN MUST NOT HIT THIS PATH —
+    # they spawn with DAZZLE_ROLE=display and re-import this module;
+    # popping their env here made every child boot as a full normal
+    # app (observed 2026-12-15: --all-monitors spawned an unbounded
+    # cascade, no display children connected).
+    os.environ.pop("DAZZLE_ROLE", None)
+# DAZZLE_DISPLAY / DAZZLE_GRID_* scrubbing is MASTER-ONLY (fix, dan
+# 2026-12-15): display children re-import this module on spawn, and
+# popping their DAZZLE_DISPLAY here erased every child's ordinal
+# identity — both children announced "display 0" to the supervisor,
+# collided in the client map, and one starved of band data (observed:
+# 2/3 screens audio-responsive, all windows on one monitor).
+if not __import__("dazzle.roles", fromlist=["is_role_process"]) \
+        .is_role_process():
+    os.environ.pop("DAZZLE_DISPLAY", None)   # never inherit into master
+    if os.environ.get("DAZZLE_GRID_INTENT") != "1":
+        # Stale flags from an EARLIER session: scrub. Flags set by
+        # THIS launch (--all-monitors etc.) are protected — popping
+        # them disabled grid mode entirely (observed 2026-12-15).
+        os.environ.pop("DAZZLE_GRID_MASTER", None)
+        os.environ.pop("DAZZLE_GRID_ALL", None)
 if _is_grid_launch and os.environ.get("DAZZLE_SUP_SMOKE") == "1":
     # developer escape hatch: the old 30s headless protocol smoke
     # harness still exists for channel debugging (python -m
@@ -195,6 +266,19 @@ if _is_grid_launch and os.environ.get("DAZZLE_SUP_SMOKE") == "1":
     sys.exit(0)
 if _is_grid_launch:
     os.environ["DAZZLE_GRID_MASTER"] = "1"   # read by app.run()
+
+# SPLASH BEFORE APP IMPORT (dan, 2026-12-16): the dazzle logo is what
+# the user should see the instant the process starts. Importing
+# dazzle.app pulls numpy/moderngl/pyglet-gl (~seconds on cold start)
+# and App() then scans the library — all AFTER this point.
+# splash_show() is win32-only and idempotent (windowing's own
+# splash_show later in run() is a no-op when already up). Placed after
+# the role/env gates so display children and smoke runs never show it.
+try:
+    from dazzle.windowing import splash_show
+    splash_show()
+except Exception as e:
+    print("[diag] splash unavailable: %s" % e)
 
 from dazzle.app import run
 

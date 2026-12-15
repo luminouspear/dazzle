@@ -34,6 +34,8 @@
 # only and takes no window actions itself.
 
 import math
+import os
+import random
 import time
 
 import pyglet
@@ -47,7 +49,8 @@ PAD_X = 4
 PAD_Y = 2
 FONT_SIZE = 12
 BOX_ROWS_MIN = 16
-GRID_AREA_FRAC = 0.55   # thumbnail strip height as fraction of content
+GRID_AREA_FRAC = 0.55   # unused for layout now; kept for tuning history
+STRIP_CELLS = 8         # thumbnail strip height in FIXED text rows
 GAP_FRAC = 0.06         # gap between thumbnails, fraction of content w
 
 COL_TEXT = (240, 234, 255)
@@ -176,6 +179,38 @@ class MonitorMenu(object):
         # commit snapshots (ESC-cancel restore point + change detection)
         self._saved = (tuple(self.enabled), self.main, self.sync)
         self.phase = "grid"      # "grid" | "confirm"
+        self._status = None      # supervisor display_status snapshot
+        self._status_at = 0.0
+        self._marker_row = 0     # set by _compute_thumbs at draw time
+        self._marker_y = 0.0
+        # SYNC GRADIENT (dan, 2026-12-16): a random Dazzle-like hue
+        # base picked at menu open; enabled thumbnails render a slow
+        # horizontal gradient inside the box. Sync ON: all monitors
+        # share the palette and animate IN PHASE (they will show the
+        # same scene). Sync OFF: each monitor gets its own hue offset
+        # (they will diverge). Disabled: near-black square, no paint.
+        _h = random.random()
+        self._grad_base = _h                     # shared hue base
+        self._phase0 = time.monotonic()          # animation epoch
+
+    def _refresh_status(self):
+        """Poll the supervisor's per-display liveness/scene snapshot at
+        ~1 Hz while the menu is open (monitor-menu wiring, 2026-12-16).
+        Absent supervisor -> None -> thumbnails show no live markers."""
+        if time.monotonic() - self._status_at < 1.0:
+            return
+        self._status_at = time.monotonic()
+        sup = getattr(self.app, "supervisor", None)
+        try:
+            self._status = sup.display_status() if sup is not None else None
+        except Exception:
+            self._status = None
+
+    def _scene_basename(self):
+        """Basename of the master's current scene — the payload the
+        'send scene to monitor' op needs (children match by basename)."""
+        return os.path.basename(str(getattr(self.app, "current_path", "")
+                                    or "")) or None
 
     # ---------- input ----------
 
@@ -215,13 +250,43 @@ class MonitorMenu(object):
                 self.enabled[self.sel] = True
         elif symbol in (K.LSHIFT, K.RSHIFT):
             # DESIGNATE MAIN: the selected monitor becomes the main —
-            # it is forced on and will host the interactive window +
-            # primary render when settings are confirmed.
+            # it is forced on and will host a window after confirm
+            # (either the interactive master or a spawned child).
+            # LIVE INDICATION ONLY (user decision, 2026-12-16): relay
+            # the designation to the supervisor immediately so a child
+            # already running on that monitor draws the edge border;
+            # no window moves until confirm.
             if self.sel + 1 != self.main:
                 self.main = self.sel + 1
                 self.enabled[self.sel] = True
+                sup = self._sup()
+                if sup is not None:
+                    try:
+                        sup.set_main_ordinal(self.main)
+                    except Exception:
+                        pass
         elif symbol == K.S:
             self.sync = not self.sync
+        elif symbol == K.W:
+            # MOVE MASTER WINDOW (monitor-menu wiring, 2026-12-16):
+            # reposition the interactive window onto the selected
+            # monitor. Windows: manual style-safe jump via win32;
+            # elsewhere: pyglet set_location to the screen origin.
+            self._move_master(self.sel + 1)
+        elif symbol == K.C:
+            # SEND SCENE (monitor-menu wiring): the selected monitor
+            # plays the master's CURRENT scene (an override — it stops
+            # following the sync feed until X). Master ordinal is
+            # skipped: the master window IS its display.
+            if self.sel + 1 == self.main:
+                self.app.preset_toast(
+                    "MONITOR %d IS THE MASTER WINDOW" % (self.sel + 1),
+                    force=True)
+            else:
+                self._send_scene(self.sel + 1, self._scene_basename())
+        elif symbol == K.X:
+            # CLEAR OVERRIDE: the selected monitor rejoins scene sync.
+            self._send_scene(self.sel + 1, None)
         elif symbol in (K.ENTER, K.NUM_ENTER, K.M):
             if self._changed():
                 self.phase = "confirm"   # two-step commit
@@ -250,12 +315,26 @@ class MonitorMenu(object):
         self._announce()
         # LIVE APPLY (dan, 2026-12-15): confirming the menu is when
         # the config takes effect — spawn/stop display children now.
+        # Failures are PRINTED, never silent (silent swallow cost us a
+        # debug round: no [grid]/[monapply] lines, no children, no clue).
         try:
             from .monapply import apply_confirmed
-            apply_confirmed(app, self.app.settings["monitors"],
+            apply_confirmed(self.app, self.app.settings["monitors"],
                             bool(self.sync))
-        except Exception:
-            pass
+            # relay the S toggle to an in-process supervisor that
+            # existed BEFORE this confirm (apply_confirmed promotes a
+            # new one with settings already saved, but a pre-existing
+            # supervisor learned sync only at its own startup)
+            sup = getattr(self.app, "supervisor", None)
+            if sup is not None:
+                try:
+                    sup.set_sync_scenes(bool(self.sync))
+                except Exception:
+                    pass
+        except Exception as e:
+            import traceback
+            print("[monapply] LIVE APPLY FAILED:", e, flush=True)
+            traceback.print_exc()
         self.app.preset_toast("MONITORS SAVED")
 
     def _announce(self):
@@ -287,28 +366,108 @@ class MonitorMenu(object):
     def _close_quiet(self):
         self.app.monitor_menu = None
 
+    # ---------- live actions (monitor-menu wiring, 2026-12-16) -------
+
+    def _sup(self):
+        return getattr(self.app, "supervisor", None)
+
+    def _move_master(self, ordinal):
+        """Jump the interactive window to the selected monitor."""
+        try:
+            from .windowing import move_master_to_monitor
+            ok = move_master_to_monitor(self.app, ordinal)
+        except Exception as e:
+            print("[monmenu] move failed: %s" % e, flush=True)
+            ok = False
+        self.app.preset_toast(
+            "MASTER -> MONITOR %d" % ordinal if ok else
+            "MOVE FAILED (SEE CONSOLE)", force=not ok)
+
+    def _send_scene(self, ordinal, scene_basename):
+        """Assign/clear one monitor's scene override via the supervisor
+        (in-process or over IPC). Requires only a running supervisor."""
+        sup = self._sup()
+        if sup is not None:
+            try:
+                sup.set_display_scene(ordinal, scene_basename)
+            except Exception as e:
+                print("[monmenu] set_display_scene failed: %s" % e,
+                      flush=True)
+            return
+        # remote-supervisor topology: send upstream over the channel
+        try:
+            from .roles import channel_port
+            port = channel_port()
+            if port:
+                from .ipc import Client
+                c = Client(port=port)
+                c.connect(timeout=1.0)
+                if c.connected:
+                    c.send({"t": "cmd", "op": "set_display_scene",
+                            "display": ordinal,
+                            "scene": scene_basename})
+                    return
+        except Exception as e:
+            print("[monmenu] upstream scene send failed: %s" % e,
+                  flush=True)
+        self.app.preset_toast(
+            "NO SUPERVISOR RUNNING (CONFIRM LAYOUT FIRST)", force=True)
+
     # ---------- draw ----------
 
     def _compute_thumbs(self, L, cw, ch):
-        """Aspect-true, relatively-sized thumbnails in one row inside
-        the padded content area. Area proportional to pixel count."""
+        """Aspect-true, relatively-sized thumbnails in one row INSIDE
+        THE UPPER PART of the padded content area (menu re-layout,
+        2026-12-16: all text/options moved UNDERNEATH the strip, so the
+        boxes anchor to the top and the lower half holds rows of text).
+        Area proportional to pixel count."""
         n = len(self.mons)
         if not n:
             self._thumb_geo = []
             return
         px_areas = [w * h for (_o, _n, w, h) in self.mons]
         ref = px_areas[0]
-        # base height so the row fits: total width dominates
         gap = GAP_FRAC * L["cwidth"]
-        # try largest height that fits both width and area budget
-        strip_max = GRID_AREA_FRAC * L["cheight"]
-        # heights from sqrt(area) scaling: h_i = k * sqrt(area_i)
-        # width_i = h_i * aspect_i; solve k so sum(widths)+gaps fits
+        # BOTTOM-ANCHORED LAYOUT (fix 2026-12-16 #3): rows are pinned
+        # from the TRUE bottom of the padded area (L["cbot"]), not a
+        # computed row index — the text block is flush with the padding
+        # and the strip budget is whatever remains above the markers.
+        # Order bottom-up: footer lines (wrapped) -> markers row ->
+        # strip. Markers and footer are SEPARATE rows (the 15:54 shot
+        # showed them sharing one row and colliding).
+        total_rows = max(1, int(L["cheight"] / L["ch"]))
+        cw = L["cw"]
+        ncols = max(20, int(L["cwidth"] / cw))
+        # footer: wrapped lines, bottom-most drawn at the very last row
+        if self.phase == "confirm":
+            foot_lines = ["APPLY NEW MONITOR LAYOUT? WINDOWS WILL RESPAWN.",
+                          "enter: apply   esc: back to grid"]
+        else:
+            foot_lines = self._wrap(
+                "arrows: select   space: on/off   shift: set main",
+                ncols) + self._wrap(
+                "w: move master here   c: send current scene   "
+                "x: clear scene override", ncols) + self._wrap(
+                "s: sync-scenes: %s   enter: save   esc: cancel"
+                % ("ON" if self.sync else "OFF"), ncols)
+        # row indices (0 = top of content): footer occupies the LAST
+        # len(foot_lines) rows, flush against the padded bottom.
+        n_foot = len(foot_lines)
+        foot_first_row = total_rows - n_foot
+        # markers row: one row above the footer block
+        marker_row = foot_first_row - 2
+        self._marker_row = marker_row
+        self._foot_rows = (foot_first_row, foot_lines)
+        marker_y = L["row_y"](marker_row)
+        self._marker_y = marker_y           # shared marker baseline y
+        strip_top = L["row_y"](1) - L["ch"] * 0.9
+        strip_bottom = marker_y + L["ch"] * 1.3
+        budget = max(L["ch"] * 3, strip_top - strip_bottom)
         aspects = [w / float(h) for (_o, _n, w, h) in self.mons]
         k_w = (L["cwidth"] - gap * max(0, n - 1)) / (
             sum(a * (pa / ref) ** 0.5 for a, pa in zip(aspects, px_areas)))
-        k_h = strip_max / max((pa / ref) ** 0.5
-                              for pa in px_areas)
+        k_h = budget / max((pa / ref) ** 0.5
+                           for pa in px_areas)
         k = min(k_w, k_h)
         geo = []
         total_w = 0.0
@@ -319,14 +478,67 @@ class MonitorMenu(object):
             total_w += w
         total_w += gap * max(0, n - 1)
         x = L["ccenter"] - total_w * 0.5
-        cy = (L["ctop"] + L["cbot"]) * 0.5
         for g in geo:
             g[0] = x
-            g[1] = cy - g[3] * 0.5
+            # vertically CENTER each box in the strip region so the
+            # row reads as one band regardless of size differences
+            g[1] = strip_bottom + (budget - g[3]) * 0.5
             x += g[2] + gap
         self._thumb_geo = [tuple(g) for g in geo]
 
     # ---------- draw helpers ----------
+
+    @staticmethod
+    def _wrap(text, ncols):
+        """Greedy word-wrap to `ncols` character columns."""
+        out, line = [], ""
+        for word in text.split():
+            cand = (line + " " + word).strip()
+            if len(cand) > ncols and line:
+                out.append(line)
+                line = word
+            else:
+                line = cand
+        if line:
+            out.append(line)
+        return out or [""]
+
+    # ---- sync gradient (dan, 2026-12-16) ----
+    # A Dazzle-flavored two-stop hue gradient drawn as N stacked
+    # horizontal bands inside a thumbnail. Slow drift via t.
+
+    _GRAD_BANDS = 6          # vertical bands per thumbnail
+    _GRAD_DRIFT_HZ = 1.0 / 24.0   # full hue cycle in ~24s — slow
+
+    def _grad_color(self, frac, t, hue_offset):
+        """Band color at vertical fraction `frac` (0=top .. 1=bottom),
+        drifting hue, Dazzle-like saturation/value curve."""
+        from .editor_theme import hsv_to_rgb
+        hue = (self._grad_base + hue_offset
+               + frac * 0.18 + t * self._GRAD_DRIFT_HZ) % 1.0
+        # deep-purple-ish shadows -> bright tops: value follows 1-frac
+        r, g, b = hsv_to_rgb(hue, 0.55 + 0.25 * frac,
+                             0.35 + 0.55 * (1.0 - frac))
+        return (r, g, b, 235)
+
+    def _draw_gradient(self, tx, ty, tw, th, t, hue_offset):
+        """Paint the animated gradient inside the box rect. Bands are
+        plain rectangles — flat, cheap, and consistent with the menu's
+        solid-color language."""
+        n = self._GRAD_BANDS
+        bh = th / n
+        for i in range(n):
+            frac = (i + 0.5) / n
+            col = self._grad_color(frac, t, hue_offset)
+            pyglet.shapes.Rectangle(tx, ty + th - (i + 1) * bh,
+                                    tw, bh, col).draw()
+
+    def _thumb_hue_offset(self, i):
+        """Per-monitor hue offset: 0 for all when synced (they animate
+        identically), a spread when unsynced (each diverges)."""
+        if self.sync:
+            return 0.0
+        return [0.0, 0.13, 0.29, 0.47, 0.61, 0.73][i % 6]
 
     @staticmethod
     def _frame(x, y, w, h, t, color):
@@ -344,75 +556,132 @@ class MonitorMenu(object):
         self._compute_thumbs(L, L["cw"], L["ch"])
 
         pyglet.shapes.Rectangle(0, 0, w, h, (0, 0, 0, 230)).draw()
+        # MAIN-SCREEN EDGE BORDER (dan, 2026-12-16): when THIS window
+        # sits on the designated MAIN monitor, a bright white frame
+        # around the whole screen edge makes the main display obvious
+        # even though the panel is small relative to a real monitor.
+        if current_monitor_ordinal(app) == self.main:
+            et = 6
+            for bx, by, bw, bh in (
+                    (0, 0, w, et), (0, h - et, w, et),
+                    (0, 0, et, h), (w - et, 0, et, h)):
+                pyglet.shapes.Rectangle(
+                    bx, by, bw, bh, (255, 255, 255, 230)).draw()
         self.panel.draw_panel(L, now)
 
         self.panel.put_centered(L, 0, "connected monitors", COL_TEXT)
 
-        # legend (explains the markers)
-        self.panel.put_centered(
-            L, 1, "* enabled   M main   ! this window   "
-                  "S sync-scenes: %s" % ("ON" if self.sync else "OFF"),
-            COL_DIM)
+        # selected-monitor info line (what the highlight is sitting on
+        # + its live state — the only text ABOVE the strip)
+        self._refresh_status()
+        sel_o = self.sel + 1
+        st = self._sel_status(sel_o)
+        if sel_o == self.main:
+            info = "monitor %d — master window here" % sel_o
+        elif st is None:
+            info = "monitor %d — no supervisor running" % sel_o
+        else:
+            alive, scene = st
+            if alive:
+                info = "monitor %d — live%s" % (
+                    sel_o, " — scene: %s" % scene if scene else
+                    " — synced")
+            else:
+                info = ("monitor %d — child not running%s"
+                        % (sel_o, " (disabled)" if not self.enabled[sel_o - 1]
+                           else ""))
+        self.panel.put_centered(L, 1, info, COL_TEXT)
 
-        # thumbnails
+        # ---- thumbnails: PURE VISUALS, no text inside -------------
+        #   selected  : thick pulsing WHITE halo (3px outer)
+        #   on        : 2px bright amber border + ANIMATED GRADIENT
+        #               (shared palette, in-phase when synced; per-
+        #               monitor hues when unsynced)
+        #   main      : DOUBLE border (3px white outer + 1px amber in)
+        #   off       : 1px dim border, near-black fill (NO gradient)
+        # All labels/key hints live UNDER the strip (rows below).
         cur_ord = current_monitor_ordinal(app)
+        gt = time.monotonic() - self._phase0    # gradient epoch
         for i, ((o, name, mw, mh), (tx, ty, tw, th)) in enumerate(
                 zip(self.mons, self._thumb_geo)):
             on = self.enabled[i]
-            fill = FILL if on else (8, 8, 12, 200)
-            pyglet.shapes.Rectangle(tx, ty, tw, th, fill).draw()
+            if on:
+                # gradient replaces the flat fill for active monitors;
+                # the phase is SHARED (same gt for every box) so synced
+                # monitors animate in lockstep — that IS the indicator
+                self._draw_gradient(tx, ty, tw, th, gt,
+                                    self._thumb_hue_offset(i))
+            else:
+                fill = (8, 8, 12, 200)
+                pyglet.shapes.Rectangle(tx, ty, tw, th, fill).draw()
             if i == self.sel:
-                # SELECTED: strong yellow, pulsing brightness, thicker
-                # frame than the resting 1px — unmistakable affordance.
+                # SELECTION HALO: strong white, pulsing brightness,
+                # drawn OUTSIDE the resting borders so it never masks
+                # the enabled/main affordance it surrounds.
                 pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(now * 5.0))
-                sel_col = (int(255 * pulse), int(230 * pulse),
-                           int(60 * pulse), 255)
-                bt = 2   # border thickness px for selection
+                sel_col = (int(255 * pulse), int(255 * pulse),
+                           int(255 * pulse), 255)
+                bt = 3
                 self._frame(tx - bt, ty - bt, tw + 2 * bt, th + 2 * bt,
                             bt, sel_col)
-                # inner resting border so the outline reads as doubled
-                self._frame(tx, ty, tw, th, 1, BORDER_ON if on
-                            else BORDER_OFF)
+            if on and o == self.main:
+                # PRIMARY: TRIPLE border with a slow pulse (user,
+                # 2026-12-16) — white outer ring breathing, solid white
+                # mid, amber inner. Reads as 'main' even next to a
+                # selection halo.
+                mp = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(now * 2.0))
+                self._frame(tx - 4, ty - 4, tw + 8, th + 8, 3,
+                            (int(255 * mp), int(255 * mp),
+                             int(255 * mp), 255))
+                self._frame(tx - 1, ty - 1, tw + 2, th + 2, 3,
+                            BORDER_SEL)
+                self._frame(tx, ty, tw, th, 1, BORDER_ON)
+            elif on:
+                # ENABLED: solid bright amber, thicker than before
+                self._frame(tx, ty, tw, th, 2, BORDER_ON)
             else:
-                col = BORDER_MAIN if (on and o == self.main) else \
-                    (BORDER_ON if on else BORDER_OFF)
-                self._frame(tx, ty, tw, th, 1, col)
-            # label markers: '*' enabled, '!' this window's monitor,
-            # 'M' designated main (e.g. "2M*!" = main, enabled, here).
+                # DISABLED: faint
+                self._frame(tx, ty, tw, th, 1, BORDER_OFF)
+
+            # labels UNDER the box: ordinal + markers, colored to
+            # reinforce state (amber = on, dim = off)
             stars = ""
             if on:
                 stars += "*"
             if o == cur_ord:
-                stars += "!"
+                stars += "\u25b2"    # this window is here
             if o == self.main:
                 stars += "M"
             label = "%d%s" % (o, stars)
             lab = self.panel.lab(label, L["fs"])
             lab.x = tx + tw * 0.5 - len(label) * L["cw"] * 0.5 \
                 + self.panel._pad
-            lab.y = ty + th * 0.5 - L["ch"] * 0.3
+            lab.y = self._marker_y
             lab.color = tuple(COL_YELLOW if on else COL_DIM)
             lab.draw()
 
-        # footer hints (row indices from top of padded content)
-        foot = 1
-        if self.phase == "confirm":
+        # ---- footer: wrapped lines, flush with the padded bottom ---
+        # (indices/lines computed in _compute_thumbs; drawn here)
+        foot_first_row, foot_lines = self._foot_rows
+        for j, txt in enumerate(foot_lines):
             self.panel.put_centered(
-                L, foot + 2,
-                "APPLY NEW MONITOR LAYOUT? WINDOWS WILL RESPAWN.",
-                COL_YELLOW)
-            self.panel.put_centered(
-                L, foot + 3,
-                "enter: apply   esc: back to grid",
-                COL_DIM)
-        else:
-            self.panel.put_centered(
-                L, foot + 2,
-                "arrows: select   space: on/off   shift: set main   "
-                "s: sync   enter: save   esc: cancel",
-                COL_DIM)
+                L, foot_first_row + j, txt,
+                COL_YELLOW if (self.phase == "confirm" and j == 0)
+                else COL_DIM)
+
+    def _sel_status(self, ordinal):
+        """(alive, scene_or_None) for the selected ordinal from the
+        latest supervisor snapshot; None when there is no snapshot."""
+        if not self._status:
+            return None
+        for o, alive, scene in self._status:
+            if o == ordinal:
+                return (bool(alive), scene)
+        return None
 
     def _rows_needed(self):
-        # heading + legend + thumbnail strip (fixed cell budget) + gap
-        # + footer (2 rows when confirming)
-        return 4 + int(GRID_AREA_FRAC * BOX_ROWS_MIN) + 3
+        # title + info (2 rows) + strip region (~STRIP_CELLS) +
+        # marker row + spacer + wrapped footer (up to 4 lines).
+        # The footer wraps dynamically, so budget generously; the
+        # layout itself pins rows from the true padded bottom.
+        return 2 + STRIP_CELLS + 1 + 1 + 4

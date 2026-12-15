@@ -38,9 +38,14 @@ class DisplayChild(object):
         port = roles.channel_port() or 0
         self.client = ipc.Client(port=port)
         self._raw_groups = [0.0] * 5
+        self._raw_rms = 0.0
+        self._raw_beat = 0.0
         self._have_state = False
+        self._last_band_rx = 0.0     # monotonic time of last bands frame
+        self._band_stall_warned = False
         self._pending_transition = None   # (scene, params, at)
         self._last_hb_tx = 0.0
+        self._main_ordinal = 0   # designated main (0 = unknown yet)
 
     # ------------- channel -------------
 
@@ -68,12 +73,21 @@ class DisplayChild(object):
             return
         t = msg.get("t")
         if t == "bands":
+            self._last_band_rx = time.monotonic()
+            self._band_stall_warned = False
             g = msg.get("groups")
             if isinstance(g, list) and len(g) == len(self._raw_groups):
                 try:
                     self._raw_groups = [float(x) for x in g]
                 except (TypeError, ValueError):
                     pass
+            # meters ride along (dan 2026-12-15): u_rms/u_beat-driven
+            # scenes need them; absent = zero (old supervisors OK).
+            try:
+                self._raw_rms = float(msg.get("rms") or 0.0)
+                self._raw_beat = float(msg.get("beat") or 0.0)
+            except (TypeError, ValueError):
+                pass
         elif t == "state":
             scene = msg.get("scene")
             if scene:
@@ -88,8 +102,20 @@ class DisplayChild(object):
                 at = time.time()
             if sc:
                 self._pending_transition = (sc, msg.get("params"), at)
+        elif t == "main":
+            # MAIN DESIGNATION (dan, 2026-12-16): this child's ordinal
+            # is the designated main — draw the full-screen edge border
+            # (overlays read display_child.is_main_window).
+            try:
+                self._main_ordinal = int(msg.get("ordinal"))
+            except (TypeError, ValueError):
+                pass
         elif t == "quit":
             raise SystemExit(0)
+
+    def is_main_window(self):
+        """True if THIS child sits on the designated main monitor."""
+        return self._main_ordinal == self.display and self.display > 0
 
     def _switch_scene(self, scene_path):
         """Switch to a scene by library path. v1 mapping: basename
@@ -133,10 +159,35 @@ class DisplayChild(object):
 
     def band_raw_groups(self):
         """Replacement for tap.poll()["groups"] in the child: bands.
-        Bands.update consumes exactly this shape (list of 5 floats)."""
-        return self._raw_groups
+        Bands.update consumes exactly this shape (list of 5 floats).
+        FULL METER SHAPE (fix, dan 2026-12-15): consumers downstream
+        (autorandom reads data["rms"]) expect every key tap.poll()
+        returns; a groups-only dict raised KeyError 'rms' per frame in
+        the child render loop. Zeros are correct — the child has no
+        meters; meter-derived UI is master-side."""
+        return {"groups": self._raw_groups,
+                "rms": self._raw_rms, "beat": self._raw_beat,
+                "source": "display-child",
+                "l_rms": 0.0, "r_rms": 0.0, "balance": 0.0,
+                "corr": 0.0, "side": 0.0,
+                "centroid": 0.0, "flux": 0.0,
+                "gate_rms": 0.0, "agc_gain": 0.0, "floor_rms": 0.0}
 
     def hb_due(self):
+        # BAND STALL DIAGNOSTIC (dan 2026-12-15): a child rendering with
+        # dead band data (EQ frozen, no audio response) printed nothing
+        # before; if no bands frame arrives for 5s, say so ONCE per
+        # episode with the connection state — distinguishes "supervisor
+        # never sends me" from "I am not connected" from "connected but
+        # colliding ordinal".
+        now = time.monotonic()
+        if now - self._last_band_rx > 5.0 and not self._band_stall_warned:
+            self._band_stall_warned = True
+            print("[display %d] NO BANDS for %.0fs (connected=%s, "
+                  "ordinal=%s, pid=%d) — supervisor not streaming to "
+                  "me" % (self.display, now - self._last_band_rx,
+                          self.client.connected, self.display,
+                          os.getpid()), flush=True)
         now = time.monotonic()
         if now - self._last_hb_tx >= HB_INTERVAL_S:
             self._last_hb_tx = now

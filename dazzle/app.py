@@ -704,10 +704,42 @@ class App:
             return
         persist_state(self, final=final)
         
+    def grid_shutdown_children(self):
+        """Quit every display child NOW, visibly (dan, 2026-12-15):
+        any close path must first dismiss the extra windows, then the
+        main window — leaving orphan visualizer windows on the other
+        monitors looked broken. Idempotent; safe on every exit path
+        (X button, double-ESC confirm, SIGTERM, dock-quit) because it
+        just forwards a stop to the in-process supervisor, whose stop()
+        already terminates the child processes."""
+        sup = getattr(self, "supervisor", None)
+        if sup is not None and not getattr(self, "_grid_children_down",
+                                           False):
+            self._grid_children_down = True
+            print("[grid] closing display children...", flush=True)
+            try:
+                sup.stop()
+            except Exception as e:
+                print("[grid] child close failed: %s" % e, flush=True)
+            self.supervisor = None   # teardown hook won't double-stop
+
     def on_window_close(self):
         """X button / system close: shut down cleanly instead of
         destroying the window while the event loop keeps running."""
         print("[diag] window close requested (X button)")
+        # DISPLAY CHILD BYE (fix, dan 2026-12-15): announce 'bye'
+        # BEFORE anything else so the supervisor retires this ordinal
+        # and the watchdog never respawn-cycles a deliberately closed
+        # window (observed: closed windows resurrecting after ~8s).
+        _dc = getattr(self, "display_child", None)
+        if _dc is not None:
+            try:
+                _dc.client.send({"t": "bye", "display": _dc.display})
+                print("[display %d] bye sent" % _dc.display, flush=True)
+            except Exception:
+                pass
+        # CLOSE ORDER (dan, 2026-12-15): extra windows first, main last.
+        self.grid_shutdown_children()
         # The app runs a MANUAL pump loop (run() in app.py), not
         # pyglet's event loop, so pyglet.app.exit() is a no-op here.
         # Raise the flag the pump loop actually checks.
@@ -903,6 +935,23 @@ class App:
         polling it and recomputing band values every render call wastes
         ~95% of the work when unlocked. Cache at 50 Hz."""
         now = time.perf_counter()
+        # FIRST-FRAME GUARD (dan 2026-12-15): the throttled poll only
+        # runs every 20ms, so the very first render frame(s) call this
+        # BEFORE any poll has populated _tap_cache — returning the raw
+        # attr raised AttributeError, and consumers downstream hit
+        # KeyError 'rms' (autorandom reads data["rms"]). Always return
+        # a COMPLETE tap-shaped dict (zeros = silence, no crash).
+        if not hasattr(self, "_tap_cache"):
+            self._tap_cache = {"groups": [0.0] * 5,
+                               "rms": 0.0, "beat": 0.0,
+                               "source": "pre-poll",
+                               "l_rms": 0.0, "r_rms": 0.0,
+                               "balance": 0.0, "corr": 0.0,
+                               "side": 0.0, "centroid": 0.0,
+                               "flux": 0.0, "gate_rms": 0.0,
+                               "agc_gain": 0.0, "floor_rms": 0.0}
+            self._band_vals = self.band.update(self.last_dt,
+                                               self._tap_cache["groups"])
         if now - getattr(self, "_tap_last", 0.0) > 0.02:
             self._tap_last = now
             if self.tap is None and getattr(self, "display_child",
@@ -910,9 +959,27 @@ class App:
                 # DISPLAY ROLE: bands arrive over IPC; no tap. Feed the
                 # child's latest raw groups straight into the shared
                 # Bands state machine so every uniform path is
-                # unchanged downstream.
-                self._tap_cache = {"groups":
-                                   self.display_child.band_raw_groups()}
+                # unchanged downstream. band_raw_groups() returns a
+                # COMPLETE tap-shaped dict (fix, dan 2026-12-15: the
+                # old wrapper {"groups": <full dict>} double-nested it,
+                # so data["rms"] raised KeyError per frame — black
+                # windows).
+                _raw = self.display_child.band_raw_groups()
+                # SHAPE-TOLERANT (dan 2026-12-15): older display_child
+                # returns a bare list (crash-observed when app.py was
+                # updated but display_child.py was stale: "list indices
+                # must be integers"). Accept both shapes; meters zeroed.
+                if isinstance(_raw, dict):
+                    self._tap_cache = _raw
+                else:
+                    self._tap_cache = {"groups": _raw,
+                                       "rms": 0.0, "beat": 0.0,
+                                       "source": "display-child",
+                                       "l_rms": 0.0, "r_rms": 0.0,
+                                       "balance": 0.0, "corr": 0.0,
+                                       "side": 0.0, "centroid": 0.0,
+                                       "flux": 0.0, "gate_rms": 0.0,
+                                       "agc_gain": 0.0, "floor_rms": 0.0}
                 self._band_vals = self.band.update(
                     self.last_dt, self._tap_cache["groups"])
             else:
@@ -925,7 +992,9 @@ class App:
                 # transmits whatever is newest).
                 sup = getattr(self, "supervisor", None)
                 if sup is not None:
-                    sup.feed_bands(self._tap_cache["groups"])
+                    sup.feed_bands(self._tap_cache["groups"],
+                                   self._tap_cache.get("rms", 0.0),
+                                   self._tap_cache.get("beat", 0.0))
         return self._tap_cache, self._band_vals
     
     # ------------- toasts (shared by the split modules) -------------
@@ -1178,8 +1247,40 @@ class App:
         # capture worker delivers, flat zeros otherwise — no synthetic
         # idle signal exists anywhere in the pipeline anymore
         data, vals = self.tap_poll_throttled()
+
+        # COORDINATION RULE (dan 2026-12-15): display children NEVER
+        # run their own autorandom — the master owns the clock and
+        # broadcasts scene changes; independent child clocks made every
+        # window hop scenes on its own schedule.
+        _is_child = getattr(self, "display_child", None) is not None
+        # DATA NORMALIZER (dan 2026-12-15): any consumer below reads
+        # meter keys with [] — a malformed/legacy cache shape crashed
+        # the whole frame loop (observed: KeyError 'rms' kill-loop in
+        # display children, black screens + respawn cycle). Fill any
+        # missing key with silence; .get() everywhere else still works.
+        for _k, _v in (("rms", 0.0), ("beat", 0.0), ("source", "output"),
+                       ("l_rms", 0.0), ("r_rms", 0.0), ("balance", 0.0),
+                       ("corr", 0.0), ("side", 0.0), ("centroid", 0.0),
+                       ("flux", 0.0), ("gate_rms", 0.0),
+                       ("agc_gain", 0.0), ("floor_rms", 0.0)):
+            if _k not in data:
+                data[_k] = _v
+        if not isinstance(data.get("groups"), (list, tuple)):
+            data["groups"] = [0.0] * 5
         now = time.perf_counter() - self.t0
-        self._auto_tick(data, now)
+        # children never run their own autorandom — master owns the
+        # clock and broadcasts scene changes (coordination, 2026-12-15)
+        if not _is_child:
+            self._auto_tick(data, now)
+        # GRID STATE SYNC: when the master's current scene changes,
+        # push it to every child so all screens flip together.
+        if not _is_child:
+            sup = getattr(self, "supervisor", None)
+            if sup is not None and self.current_path:
+                _p = os.path.basename(self.current_path)
+                if _p != getattr(self, "_grid_last_scene", None):
+                    self._grid_last_scene = _p
+                    sup.broadcast_state(_p, None)
         detect_tick(self)
         if getattr(self, "display_child", None) is None:
             audio_source_tick(self)
@@ -1367,6 +1468,17 @@ class App:
             if self.show_hud:
                 self.overlays.draw_hud(self, vals, scene_obj)
             self.monitor_menu.draw()
+        elif getattr(self, "display_child", None) is not None \
+                and self.display_child.is_main_window():
+            # MAIN-MONITOR EDGE BORDER (dan, 2026-12-16): a display
+            # child sitting on the designated main monitor draws a
+            # bright frame around its screen edge — makes the main
+            # display identifiable at a glance on a multi-monitor rig.
+            # The border itself is drawn AFTER the screenshot capture
+            # below (decor must never bake into a shot); this branch
+            # only ensures the HUD draws like the normal branch.
+            if self.show_hud:
+                self.overlays.draw_hud(self, vals, scene_obj)
         elif self.welcome_modal is not None:
             # WELCOME first-launch modal: full-window overlay. Sits at
             # the TOP of the overlay ladder (drawn last), above HUD/
@@ -1397,31 +1509,52 @@ class App:
             self.overlays.draw_clock(self)
             self._menu_rect = None
         if not self.list_open:
+            # SCREENSHOT CAPTURE (unified, dan 2026-12-16): runs for
+            # EVERY overlay-ladder branch above. The old HUD-on capture
+            # lived inside this same block, but nested under
+            # `if self.show_hud:` — fine — while the LADDER grew new
+            # branches (monitor menu, main-window border) that silently
+            # bypassed capture (regression after the multi-monitor
+            # grid: toast showed, no PNG). Capture now keys on the
+            # request flag alone; the HUD-off case is still served by
+            # the earlier clean-art site (flag already cleared there,
+            # so this block is a no-op for it). Capture BEFORE the
+            # toast pass so "SCREENSHOT SAVED"/cooldown toasts never
+            # bake into the image.
+            if self._screenshot_requested:
+                self._screenshot_requested = False
+                self._screenshot_last = time.monotonic()
+                try:
+                    screenshots_mod.take_screenshot(self)
+                except Exception:
+                    traceback.print_exc()
+                    print("!! screenshot failed — continuing", flush=True)
+                # Same drain rationale as the HUD-off branch above:
+                # clear any sticky error the readback raised before
+                # draw_toast makes the next checked GL call.
+                for _ in range(8):
+                    if self.ctx.error is None:
+                        break
             # toast only when the HUD is visible: stray text on clean
-            # artwork is worse than no confirmation. Capture BEFORE the
-            # toast pass: toasts (including "SCREENSHOT SAVED" from a
-            # previous shot, and any toast set by the shot itself) must
-            # never be baked into the image.
+            # artwork is worse than no confirmation.
             if self.show_hud:
-                if self._screenshot_requested:
-                    self._screenshot_requested = False
-                    self._screenshot_last = time.monotonic()
-                    try:
-                        screenshots_mod.take_screenshot(self)
-                    except Exception:
-                        traceback.print_exc()
-                        print("!! screenshot failed — continuing",
-                              flush=True)
-                    # Same drain rationale as the HUD-off branch above:
-                    # clear any sticky error the readback raised before
-                    # draw_toast makes the next checked GL call.
-                    for _ in range(8):
-                        if self.ctx.error is None:
-                            break
                 self.overlays.draw_toast(self)
         # ---- screenshot capture is complete (HUD on: before the toast
         # pass above; HUD off: before overlays drew at all). Toasts and
-        # overlay text are never baked into shots.
+        # overlay text are never baked into shots. ----
+        # ---- MAIN-MONITOR EDGE BORDER (drawn AFTER capture) ----
+        # The border is decor identifying the main display; it must
+        # never appear in a screenshot of this window, so it draws
+        # only after the capture above has consumed the flag.
+        _dc = getattr(self, "display_child", None)
+        if _dc is not None and _dc.is_main_window():
+            w, h = self.win.get_framebuffer_size()
+            et = 6
+            for bx, by, bw, bh in (
+                    (0, 0, w, et), (0, h - et, w, et),
+                    (0, 0, et, h), (w - et, 0, et, h)):
+                pyglet.shapes.Rectangle(
+                    bx, by, bw, bh, (255, 255, 255, 230)).draw()
         # ---- mirror windows: expose the presented frame ----
         self.last_present_tex = present_fbo.color_attachments[0]
         # first frame drawn: schedule the splash dismissal — the logo
@@ -1465,25 +1598,30 @@ class App:
 
 def run():
     global _shutdown_requested
+    # SPLASH FIRST (dan, 2026-12-16): show the dazzle logo before ANY
+    # heavy startup work. Previously splash_show() ran after the App
+    # constructor (settings load + VisLibrary scan + GL context +
+    # window creation), which delayed the logo by seconds — the splash
+    # existed to cover exactly that work, so it must precede it.
+    try:
+        from .windowing import splash_show
+        splash_show()
+    except Exception as e:
+        print("[diag] splash unavailable: %s" % e)
+
     removed = ensure_builtin_files(write_json)
     if removed:
         print("Removed %d stale builtin visualization file(s)." % removed)
 
     app = App()
 
-    # Show the launch splash (dazzle logo, primary monitor) while
-    # warm-up runs. The window itself stays HIDDEN (see note below)
+    # The window itself stays HIDDEN (see note below)
     # until reconcile_window reveals it after the deferred monitor
     # move + first real render — the splash is what the user sees in
     # that window instead of a white rectangle. splash_show() is
     # Windows-only (win32/GDI layered window) and self-guards on
     # other platforms. Dismissal happens on the first drawn frame
     # (render() -> splash_dismiss()).
-    try:
-        from .windowing import splash_show
-        splash_show()
-    except Exception as e:
-        print("[diag] splash unavailable: %s" % e)
 
     # NOTE: run() must NOT call app.win.set_visible(True) here. The
     # window is created hidden by create_window(); reconcile_window
@@ -1535,31 +1673,6 @@ def run():
         promote_grid_master(app)
 
 
-def promote_grid_master(app):
-    """Attach an in-process Supervisor to a running master (dan
-    2026-12-15). Called (a) at run() startup when launched with
-    --display-grid, and (b) LIVE from monapply.apply_confirmed when a
-    normal-launch user confirms a multi-monitor layout in the M menu —
-    the menu becomes the front door to multi-monitor, no flag needed.
-    Idempotent; failure leaves the app single-window, never fatal."""
-    if getattr(app, "supervisor", None) is not None:
-        return app.supervisor
-    try:
-        from .supervisor import Supervisor
-        sup = Supervisor()
-        sup.start()
-        app.supervisor = sup
-        os.environ["DAZZLE_GRID_MASTER"] = "1"   # tap feed + teardown arms
-        print("[grid] master-supervisor active on port %d, "
-              "monitors=%s" % (sup._port,
-                               [(m.index, m.name) for m in sup.monitors]),
-              flush=True)
-        return sup
-    except Exception as e:
-        print("[grid] supervisor bootstrap failed (running "
-              "single-window): %s" % e, flush=True)
-        app.supervisor = None
-        return None
 
     # ---- benchmark sweep (--bench / DAZZLE_BENCH env): after the
     # initial load so the runner starts from a clean known state.
@@ -2041,6 +2154,14 @@ def promote_grid_master(app):
         # taps/mirrors but BEFORE the settings flush — sup.stop() quits
         # every display child (terminate + 'quit' msgs) so no orphan
         # windows survive the master exiting.
+        # CLOSE ORDER (dan, 2026-12-15): funnel through the same
+        # idempotent closer the X-button path uses — children stop
+        # first on EVERY exit path (double-ESC, SIGTERM, bench end).
+        if getattr(app, "grid_shutdown_children", None) is not None:
+            try:
+                app.grid_shutdown_children()
+            except Exception:
+                pass
         if getattr(app, "supervisor", None) is not None:
             try:
                 app.supervisor.stop()
@@ -2077,3 +2198,29 @@ def promote_grid_master(app):
                 os.close(_interrupt_fd)
             except Exception:
                 pass
+
+def promote_grid_master(app):
+    """Attach an in-process Supervisor to a running master (dan
+    2026-12-15). Called (a) at run() startup when launched with
+    --display-grid, and (b) LIVE from monapply.apply_confirmed when a
+    normal-launch user confirms a multi-monitor layout in the M menu —
+    the menu becomes the front door to multi-monitor, no flag needed.
+    Idempotent; failure leaves the app single-window, never fatal."""
+    if getattr(app, "supervisor", None) is not None:
+        return app.supervisor
+    try:
+        from .supervisor import Supervisor
+        sup = Supervisor()
+        sup.start()
+        app.supervisor = sup
+        os.environ["DAZZLE_GRID_MASTER"] = "1"   # tap feed + teardown arms
+        print("[grid] master-supervisor active on port %d, "
+              "monitors=%s" % (sup._port,
+                               [(m.index, m.name) for m in sup.monitors]),
+              flush=True)
+        return sup
+    except Exception as e:
+        print("[grid] supervisor bootstrap failed (running "
+              "single-window): %s" % e, flush=True)
+        app.supervisor = None
+        return None

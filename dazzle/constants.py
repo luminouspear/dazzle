@@ -282,20 +282,39 @@ def _is_orphan(obj):
 
 
 def ensure_builtin_files(write_fn):
-    """Remove every stale 'builtin*' file and rewrite the current set,
-    then quarantine non-builtin JSONs that reference unknown scenes by
+    """Refresh the builtin JSON set. Content-checked (dan, 2026-12-16):
+    a builtin file is deleted and rewritten ONLY when it is missing or
+    its content differs from the current BUILTINS entry — previously
+    every file was removed and rewritten unconditionally on every
+    start, so 'Removed 35...' printed every launch and meant nothing.
+    Now the count reports GENUINE staleness (version skew, corruption).
+    Also quarantines non-builtin JSONs referencing unknown scenes by
     MOVING them to VIS_DIR/_orphaned/ (nothing is deleted — rescue is
     possible if a scene is renamed back later)."""
     os.makedirs(VIS_DIR, exist_ok=True)
     removed = 0
+    want = dict(zip(BUILTIN_FILENAMES, BUILTINS))
     for fn in os.listdir(VIS_DIR):
-        if fn.lower().startswith("builtin") and fn.endswith(".json"):
+        if not (fn.lower().startswith("builtin") and fn.endswith(".json")):
+            continue
+        path = os.path.join(VIS_DIR, fn)
+        cur = want.get(fn)
+        if cur is None:
+            # not part of the current builtin set at all: stale leftover
             try:
-                os.remove(os.path.join(VIS_DIR, fn))
+                os.remove(path)
                 removed += 1
             except OSError:
                 pass
-    for fn, vis in zip(BUILTIN_FILENAMES, BUILTINS):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                same = json.load(f) == cur
+        except (OSError, ValueError):
+            same = False    # unreadable/corrupt: rewrite it
+        if not same:
+            removed += 1    # content skew: will be rewritten below
+    for fn, vis in want.items():
         write_fn(os.path.join(VIS_DIR, fn), vis)
     quarantined = 0
     for fn in os.listdir(VIS_DIR):

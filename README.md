@@ -40,7 +40,7 @@ All platforms render identically; only the audio-capture backend differs per OS.
 
 **Everything you need is on the [GitHub Releases page](https://github.com/luminouspear/dazzle/releases)** — prebuilt apps for all three platforms, no Python or tools required:
 
-- **macOS** — `dazzle-vX.Y.Z-macos.dmg`: See "macOS (release)" below for the one permission you'll be asked for.
+- **macOS** — pick by chip (Apple menu → About This Mac): **Apple Silicon (M1/M2/M3/M4…)** — `dazzle-vX.Y.Z-macos.dmg`; **Intel** — `dazzle-vX.Y.Z-macos-intel.dmg`. Both signed and notarized. See "macOS (release)" below for the one permission you'll be asked for.
 - **Windows** — two options: `dazzle-setup.exe` (installs to your user folder, adds Start Menu/desktop shortcuts; per-user, no admin) or the `.zip` (portable, unzip and run `dazzle.exe`).
 - **Linux** — `dazzle-vX.Y.Z-x86_64.AppImage`: `chmod +x` it and run. No install, works on any recent distro.
 

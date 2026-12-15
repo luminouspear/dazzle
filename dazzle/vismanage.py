@@ -39,20 +39,28 @@ def load_index(app, index, reseed=True):
         # Differences between consecutive samples quantify exactly what
         # a swap leaks (old scene's programs/FBOs/vertex arrays not
         # released). One gc walk per switch, quiescent point, cheap.
-        try:
-            from .glmonitor import sample as _glmon_sample, \
-                format_delta as _glmon_delta
-            ctx = getattr(app, "ctx", None)
-            s = _glmon_sample("switch->[%d] %s" % (index, vis["name"]),
-                              ctx=ctx)
-            prev = getattr(app, "_glmon_prev", None)
-            if prev is not None:
-                d = _glmon_delta(prev, s)
-                if d != "no change":
-                    print("[glmon] since last: " + d, flush=True)
-            app._glmon_prev = s
-        except Exception:
-            pass
+        # QUIET BY DEFAULT (dan, 2026-12-16): fired at EVERY scene
+        # switch and flooded the console; now only with
+        # DAZZLE_VERBOSE=1. The 5-minute cadence sampler in app.render
+        # keeps soak coverage without per-switch spam.
+        # NOTE: the gc.collect() BELOW stays unconditional — it is
+        # functional (settles GL teardown at a quiescent point; skipping
+        # it wedged the driver during rapid scene exploration).
+        if os.environ.get("DAZZLE_VERBOSE"):
+            try:
+                from .glmonitor import sample as _glmon_sample, \
+                    format_delta as _glmon_delta
+                ctx = getattr(app, "ctx", None)
+                s = _glmon_sample("switch->[%d] %s" % (index, vis["name"]),
+                                  ctx=ctx)
+                prev = getattr(app, "_glmon_prev", None)
+                if prev is not None:
+                    d = _glmon_delta(prev, s)
+                    if d != "no change":
+                        print("[glmon] since last: " + d, flush=True)
+                app._glmon_prev = s
+            except Exception:
+                pass
         # Scene switches generate a wave of garbage from the old
         # scene's GPU resources. Letting GC fire later — possibly
         # mid-repaint while new labels/buffers are being built — is

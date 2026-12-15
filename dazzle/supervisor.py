@@ -8,7 +8,7 @@
 #     single-monitor fallback elsewhere for dev smoke tests)
 #   * spawn one display child per EXTRA monitor (monitor 1 keeps the
 #     interactive master for v1; children cover 2..N)
-#   * own the AudioTap: ONE capture session, one analysis pipeline
+#   * own the AudioTap: ONE capture session, one analysis pipeline 
 #   * stream band data to every child at ~50 Hz
 #   * fan out coordinated autorandom transitions: the supervisor runs
 #     the auto_tick clock against a shadow app-like state object and
@@ -52,19 +52,39 @@ class _MonitorInfo(object):
 
 def enumerate_monitors():
     """Cross-platform monitor enumeration. Windows: Win32 enums via
-    windowing's helpers. Elsewhere (dev on mac/linux): single fake
+    windowing's helpers. Elsewhere: pyglet screens (same order/index
+    contract monitor_menu.enumerate_monitors_ui uses, so ordinals
+    agree between the menu, the supervisor and the children). Only if
+    NO real enumeration works does it fall back to a single fake
     monitor so the broker still runs for protocol smoke tests."""
+    out = []
     try:
         from .windowing import _win32_monitors, _rect_of
-        out = []
         for i, e in enumerate(_win32_monitors(), start=1):
             r = _rect_of(e)
             out.append(_MonitorInfo(i, e[1],
                                     (r.left, r.top, r.right, r.bottom)))
-        if out:
-            return out
     except Exception:
         pass
+    if out:
+        return out
+    # pyglet path (mac/linux dev) — logical-pixel geometry. Kept as
+    # (left, top, right, bottom) to match the win32 rect shape; on a
+    # Retina display s.width/height are LOGICAL points, which is what
+    # the non-win32 child-placement path expects.
+    try:
+        from .windowing import _screens
+        scr = _screens() or []
+    except Exception:
+        scr = []
+    for i, s in enumerate(scr, start=1):
+        out.append(_MonitorInfo(i, getattr(s, "name", None)
+                                or ("screen-%d" % i),
+                                (int(s.x), int(s.y),
+                                 int(s.x + s.width),
+                                 int(s.y + s.height))))
+    if out:
+        return out
     # Fallback: pretend there is one 1920x1080 monitor at origin.
     return [_MonitorInfo(1, "primary", (0, 0, 1920, 1080))]
 
@@ -97,6 +117,7 @@ class Supervisor(object):
         self._thread = None
         self._band_thread = None
         self._spawn_procs = {}          # display_ordinal -> Popen
+        self._retired = set()           # ordinals closed by the user
         self._last_bands_tx = 0.0
         # saved settings snapshot (settings.json loaded fresh here —
         # the supervisor is the sole writer and reads its own copy)
@@ -108,10 +129,21 @@ class Supervisor(object):
         # Shadow state the broker owns for autorandom decisions. v1:
         # group levels averaged from the newest band frame.
         self._raw_groups = [0.0] * 5
+        self._raw_rms = 0.0
+        self._raw_beat = 0.0
         self._raw_lock = threading.Lock()
         self._pending_transition = None  # (scene, params, at_unix, reason)
         self.auto_enabled = False
         self.next_auto_check = 0.0
+        # SCENE-SYNC + PER-DISPLAY DIVERSION (monitor-menu wiring,
+        # 2026-12-16): sync_scenes=True (menu default) pushes the
+        # master's scene to every child; a per-display override lets
+        # one monitor play its own scene (menu 'C'/'X'). While a
+        # display is overridden it is excluded from broadcast_state.
+        self._sync_scenes = bool(self._settings.get("sync_scenes", True))
+        self._display_scene = {}        # display_ordinal -> basename or None
+        self._alive_seen = set()        # ordinals seen connected this run
+        self._main_ord = 1              # designated main (menu SHIFT)
 
     # ---------------- lifecycle ----------------
 
@@ -146,6 +178,27 @@ class Supervisor(object):
         except OSError:
             pass
 
+    def _child_logs(self, display_ordinal):
+        """Log files for a display child (dan, 2026-12-15). Children
+        were spawned with DEVNULL stdout/stderr, so a child dying at
+        import/GLError time was invisible (observed: children 2/3
+        spawned, never connected, no clue why). Logs live next to
+        settings.json and are OVERWRITTEN per spawn; open in append
+        within the run so heartbeats/errors interleave cleanly."""
+        import tempfile
+        try:
+            from .windowing import SETTINGS_PATH
+            d = os.path.dirname(SETTINGS_PATH) or "."
+        except Exception:
+            d = tempfile.gettempdir()
+        os.makedirs(d, exist_ok=True)
+        tag = "dazzle-display%d" % display_ordinal
+        out = open(os.path.join(d, tag + ".log"), "w", buffering=1,
+                   encoding="utf-8", errors="replace")
+        err = open(os.path.join(d, tag + ".err.log"), "w", buffering=1,
+                   encoding="utf-8", errors="replace")
+        return out, err
+
     # ---------------- children ----------------
 
     def _config_enabled(self, m):
@@ -164,28 +217,116 @@ class Supervisor(object):
 
     def _spawn_children(self):
         """(Initial) conform children to the saved config."""
-        self.apply_monitors(self._settings.get("monitors"))
+        if os.environ.get("DAZZLE_GRID_ALL") == "1":
+            # --all-monitors: ignore the saved config this session —
+            # every enumerated monitor gets a child (master covers 1).
+            self.apply_monitors(None)
+        else:
+            self.apply_monitors(self._settings.get("monitors"))
+    def rebuild_session(self, mons):
+        """CLEAN REBUILD of the display session (dan, 2026-12-16 —
+        'confirm = fresh session'): stop EVERY display child, wipe all
+        per-session bookkeeping (spawn table, retire marks, per-display
+        scene overrides, aliveness), re-enumerate monitors, then spawn
+        a fresh child for every enabled ordinal. Replaces the old
+        diff/spawn/stop logic for CONFIRMS; on a fresh --display-grid
+        launch there is nothing running so it degenerates to plain
+        spawn-all (one code path for both). Main-ordinal rules live in
+        apply_monitors below (monitor 1 aside — see that docstring).
+        DAZZLE_GRID_NO_SPAWN disables spawning (smoke test)."""
+        # 1) STOP EVERYTHING — graceful quit over the channel first
+        #    (child exits its render loop cleanly), then hard-terminate
+        #    any straggler process after a short grace period.
+        for d, c in list(self.clients.items()):
+            try:
+                c.send({"t": "quit"})
+            except Exception:
+                pass
+        time.sleep(0.3)
+        for d, p in list(self._spawn_procs.items()):
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            print("[supervisor] rebuild: stopped display child %d" % d,
+                  flush=True)
+        self._spawn_procs.clear()
+        for d in list(self.clients):
+            self._drop_client(d)
+        # 2) WIPE session state — retirement marks and scene overrides
+        #    were per-instance; a rebuilt session starts clean. Confirm
+        #    is the source of truth: a manually-closed child DOES come
+        #    back if its monitor is enabled in the confirmed config.
+        self._retired.clear()
+        self._display_scene.clear()
+        self._alive_seen.clear()
+        # 3) fresh children for everything enabled
+        self.apply_monitors(mons)
 
     def apply_monitors(self, mons):
-        """LIVE CONFIG APPLY (confirmed from the monitor menu, dan
-        2026-12-15). Diff the requested set against running children:
-        spawn newly-enabled ordinals, terminate (main exempted and
-        extra monitor 1 aside — monitor 1 hosts the interactive
-        master) disabled ordinals. DAZZLE_GRID_NO_SPAWN disables
-        spawning (smoke test). Idempotent; callable repeatedly."""
+        """Conform children to the requested config. CALLED FROM TWO
+        PATHS (dan, 2026-12-16): rebuild_session (confirm/fresh start —
+        state already wiped, spawns fresh) and _spawn_children at
+        launch. Ordinal rules: the MAIN ordinal hosts the interactive
+        master and never gets a spawned child; OTHER enabled monitors
+        get one each. Main can therefore be any ordinal — if the user
+        designates 3 as main while the master sits on 1, monitor 3
+        gets a spawned (non-interactive) window at confirm and the
+        master window simply stays where it is (user decision,
+        2026-12-16: 'new main gets a spawned window, master stays
+        put'). DAZZLE_GRID_NO_SPAWN disables spawning (smoke test)."""
         if os.environ.get("DAZZLE_GRID_NO_SPAWN") == "1":
             print("[supervisor] --display-grid=only: not spawning "
                   "children")
             return
+        # MAIN ORDINAL (confirmed-layout era): read it from the config
+        # being applied — the menu always writes exactly one main:true
+        # entry. Falls back to the old convention (ordinal 1) for
+        # legacy/absent configs. The main ordinal never gets a child;
+        # every OTHER enabled ordinal does.
+        main_ord = 1
+        if isinstance(mons, list):
+            for i, e in enumerate(mons):
+                if isinstance(e, dict) and e.get("main"):
+                    main_ord = i + 1
+                    break
+        # relay the designation so children on the main can draw the
+        # full-screen edge border (user, 2026-12-16: 'if that
+        # monitor's already got a dazzle window, the window should get
+        # the overlay border'). Sent at hello AND via broadcast below.
+        self._main_ord = main_ord
+        self._broadcast_main()
+        # RE-ENUMERATE + UN-RETIRE (monitor-menu wiring, 2026-12-16):
+        # a live confirm can arrive after a monitor was hot-plugged or
+        # after the user closed a child — re-scan displays so a newly
+        # plugged monitor is spawnable, and clear the retired mark for
+        # any ordinal the menu says should be running (a re-enabled
+        # monitor must be respawnable; the 'bye' retirement only means
+        # 'stop managing THIS instance', not 'forever').
+        try:
+            self.monitors = enumerate_monitors()
+        except Exception as e:
+            print("[supervisor] re-enumerate failed: %s" % e)
+        for m in self.monitors:
+            if self._config_enabled_for(m, mons):
+                self._retired.discard(m.index)
         base_env = dict(os.environ)
         base_env.update(roles.child_env(0, self._port))
         base_env.pop(roles.DISPLAY_ENV, None)  # set per child below
+        # ENV HYGIENE (fixes spawn cascade, dan 2026-12-15): children
+        # inherited DAZZLE_GRID_MASTER/DAZZLE_GRID_ALL from the master's
+        # environment, so each child re-booted as ITS OWN grid master —
+        # recursive spawn storm, nobody ever acted as a display child.
+        base_env.pop("DAZZLE_GRID_MASTER", None)
+        base_env.pop("DAZZLE_GRID_ALL", None)
         for m in self.monitors:
-            want = self._config_enabled_for(m, mons)
+            want = self._config_enabled_for(m, mons) and \
+                (m.index not in self._retired)
             has = m.index in self._spawn_procs and \
                 self._spawn_procs[m.index].poll() is None
-            if m.index == 1:
-                continue    # monitor 1 hosts the interactive master
+            if m.index == main_ord:
+                continue    # the main ordinal hosts the interactive master
             if want and not has:
                 env = dict(base_env)
                 env[roles.DISPLAY_ENV] = str(m.index)
@@ -193,9 +334,10 @@ class Supervisor(object):
                                         os.path.dirname(os.path.dirname(
                                             os.path.abspath(__file__))))
                 try:
+                    lo, le = self._child_logs(m.index)
                     p = subprocess.Popen(argv, env=env,
-                                         stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL,
+                                         stdout=lo,
+                                         stderr=le,
                                          stdin=subprocess.DEVNULL,
                                          close_fds=False)
                     self._spawn_procs[m.index] = p
@@ -228,14 +370,19 @@ class Supervisor(object):
             return bool(e)
         return True
 
-    def _feed_bands(self, groups):
+    def _feed_bands(self, groups, rms=0.0, beat=0.0):
         """Called by the master's tap integration (see app.py hook) —
-        single writer, tiny critical section."""
+        single writer, tiny critical section. rms/beat ride along so
+        display children can drive u_rms/u_beat-driven scenes too
+        (dan 2026-12-15: children previously got groups only, so
+        rms-driven scenes looked frozen on one window)."""
         with self._raw_lock:
             self._raw_groups[:] = groups
+            self._raw_rms = float(rms)
+            self._raw_beat = float(beat)
 
-    def feed_bands(self, groups):
-        self._feed_bands(groups)
+    def feed_bands(self, groups, rms=0.0, beat=0.0):
+        self._feed_bands(groups, rms, beat)
 
     # ---------------- server loop ----------------
 
@@ -253,13 +400,35 @@ class Supervisor(object):
                 hello = self._read_hello(conn)
                 if hello is not None:
                     d = hello.get("display")
-                    if isinstance(d, int):
+                    if isinstance(d, int) and d >= 1:
+                        # DUPLICATE-ORDINAL GUARD (dan, 2026-12-15): a
+                        # child that lost its ordinal (env scrub bug)
+                        # announced display 0/0 and silently overwrote
+                        # the first — one fed, one starved. Reject
+                        # non-positive ordinals loudly; a second hello
+                        # for an OCCUPIED ordinal drops the old socket
+                        # explicitly (respawn case) instead of leaking.
+                        if d in self._retired:
+                            print("[supervisor] refusing hello from "
+                                  "retired display %d" % d, flush=True)
+                            try:
+                                c.send({"t": "quit"})
+                                c.close()
+                            except Exception:
+                                pass
+                            conn = None
+                        elif d in self.clients:
+                            print("[supervisor] display %d RE-HELLO — "
+                                  "replacing old connection" % d)
+                            self._drop_client(d)
                         self.clients[d] = _DisplayClient(conn, addr, d)
+                        self._alive_seen.add(d)
                         print("[supervisor] display %d connected (pid %s)"
                               % (d, hello.get("pid")))
                         # bring the newcomer up to date immediately
                         c = self.clients[d]
-                        c.send(self._state_msg())
+                        c.send(self._state_msg_for(d))
+                        c.send({"t": "main", "ordinal": self._main_ord})
                         if self._pending_transition:
                             sc, par, at, rs = self._pending_transition
                             c.send({"t": "transition", "scene": sc,
@@ -282,12 +451,31 @@ class Supervisor(object):
                 elif t == "cmd":
                     self._handle_command(d, msg)
                 elif t == "bye":
+                    # DELIBERATE CLOSE (dan, 2026-12-15): retire the
+                    # ordinal — no respawn on the subsequent heartbeat
+                    # silence (closed windows must stay closed).
+                    print("[supervisor] display %d retired (closed by "
+                          "user)" % d, flush=True)
+                    self._retired.add(d)
                     self._drop_client(d)
+                    # kill the process if it's still running — a
+                    # lingering child would otherwise reconnect and
+                    # re-register (then stall again and respawn-loop)
+                    p = self._spawn_procs.pop(d, None)
+                    if p is not None and p.poll() is None:
+                        try:
+                            p.terminate()
+                        except Exception:
+                            pass
 
             # watchdog: respawn stalled children
             now = time.monotonic()
             for d, c in list(self.clients.items()):
                 if now - c.last_hb > HB_TIMEOUT_S:
+                    if d in self._retired:
+                        # user closed this window; do not resurrect
+                        self._drop_client(d)
+                        continue
                     print("[supervisor] display %d stalled; dropping"
                           % d)
                     self._drop_client(d)
@@ -333,6 +521,13 @@ class Supervisor(object):
     def _respawn(self, d):
         if os.environ.get("DAZZLE_GRID_NO_SPAWN") == "1":
             return
+        if d in self._retired:
+            # user closed this window; never resurrect (fix, dan
+            # 2026-12-15: the retire set existed but _respawn ignored
+            # it, so any stale-stall path re-spawned closed windows)
+            print("[supervisor] not respawning retired display %d"
+                  % d, flush=True)
+            return
         p = self._spawn_procs.get(d)
         if p is not None and p.poll() is None:
             try:
@@ -341,13 +536,18 @@ class Supervisor(object):
                 pass
         env = dict(os.environ)
         env.update(roles.child_env(d, self._port))
+        # ENV HYGIENE (same fix as _spawn_children): respawn must not
+        # leak master-mode flags into a display child.
+        env.pop("DAZZLE_GRID_MASTER", None)
+        env.pop("DAZZLE_GRID_ALL", None)
         argv = roles.child_argv(sys.executable,
                                 os.path.dirname(os.path.dirname(
                                     os.path.abspath(__file__))))
         try:
+            lo, le = self._child_logs(d)
             p = subprocess.Popen(argv, env=env,
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL,
+                                 stdout=lo,
+                                 stderr=le,
                                  stdin=subprocess.DEVNULL,
                                  close_fds=False)
             self._spawn_procs[d] = p
@@ -364,9 +564,16 @@ class Supervisor(object):
         while not self._stop.is_set():
             start = time.monotonic()
             with self._raw_lock:
-                groups = list(self._raw_groups)
+                # JSON-plain floats (fix, dan 2026-12-15): the tap's
+                # groups arrive as numpy float32 — json.dumps raised
+                # TypeError: Object of type float32 is not JSON
+                # serializable, killing the band thread per frame.
+                groups = [float(g) for g in self._raw_groups]
+                rms = self._raw_rms
+                beat = self._raw_beat
             for c in list(self.clients.values()):
-                c.send({"t": "bands", "seq": seq, "groups": groups})
+                c.send({"t": "bands", "seq": seq, "groups": groups,
+                        "rms": rms, "beat": beat})
             seq += 1
             delay = interval - (time.monotonic() - start)
             if delay > 0:
@@ -378,11 +585,74 @@ class Supervisor(object):
         return {"t": "state", "scene": self._current_scene(),
                 "params": self._current_params()}
 
+    def _state_msg_for(self, display):
+        """State packet for ONE display: its override scene if it has
+        one, else the synced scene (monitor-menu wiring, 2026-12-16)."""
+        ov = self._display_scene.get(display)
+        return {"t": "state", "scene": ov or self._current_scene(),
+                "params": self._current_params()}
+
     def _current_scene(self):
         return getattr(self, "_scene_override", None)
 
     def _current_params(self):
         return {}
+
+    def set_sync_scenes(self, sync):
+        """Menu 'S' toggle relayed from monapply (live apply)."""
+        self._sync_scenes = bool(sync)
+        print("[supervisor] sync_scenes=%s" % self._sync_scenes, flush=True)
+
+    def set_main_ordinal(self, ordinal):
+        """Designate the main ordinal live (menu SHIFT before confirm —
+        the visual edge border follows the designation immediately, no
+        window is moved; user decision 2026-12-16)."""
+        try:
+            self._main_ord = int(ordinal)
+        except (TypeError, ValueError):
+            return False
+        self._broadcast_main()
+        print("[supervisor] main ordinal -> %d" % self._main_ord,
+              flush=True)
+        return True
+
+    def _broadcast_main(self):
+        """Tell every connected child which ordinal is main (children
+        on the main draw the full-screen edge border)."""
+        for c in list(self.clients.values()):
+            try:
+                c.send({"t": "main", "ordinal": self._main_ord})
+            except Exception:
+                pass
+
+    def set_display_scene(self, display, scene_basename):
+        """Per-display scene override. scene_basename None clears the
+        override (that display rejoins scene sync). Ignores unknown
+        ordinals and the master's own ordinal (1)."""
+        if not isinstance(display, int) or display < 2:
+            return False
+        if scene_basename:
+            self._display_scene[display] = str(scene_basename)
+        else:
+            self._display_scene.pop(display, None)
+        c = self.clients.get(display)
+        if c is not None:
+            c.send(self._state_msg_for(display))
+        print("[supervisor] display %d scene -> %s"
+              % (display, scene_basename or "(sync)"), flush=True)
+        return True
+
+    def display_status(self):
+        """Snapshot for the monitor menu thumbnails: per ordinal,
+        whether a live child is connected and what scene it plays.
+        [(ordinal, connected, scene_or_None), ...]."""
+        out = []
+        for m in self.monitors:
+            c = self.clients.get(m.index)
+            alive = (c is not None
+                     and (time.monotonic() - c.last_hb) < 6.0)
+            out.append((m.index, alive, self._display_scene.get(m.index)))
+        return out
 
     def _handle_command(self, d, msg):
         """Route child commands. v1: commands from ANY display are
@@ -405,8 +675,24 @@ class Supervisor(object):
             except Exception:
                 pass
             mons = msg.get("monitors", self._settings.get("monitors"))
+            if "sync" in msg:
+                self.set_sync_scenes(bool(msg.get("sync")))
             self.apply_monitors(mons)
             print("[supervisor] applied monitors from remote confirm")
+        # MENU OPS (monitor-menu wiring, 2026-12-16): 'set_sync'
+        # relays the S toggle; 'set_display_scene' assigns/clears one
+        # monitor's scene (arg None = clear override); 'set_main'
+        # designates the main ordinal live (edge border follows).
+        elif msg.get("t") == "cmd":
+            op = msg.get("op")
+            if op == "set_sync":
+                self.set_sync_scenes(bool(msg.get("sync")))
+            elif op == "set_display_scene":
+                self.set_display_scene(
+                    msg.get("display"),
+                    msg.get("scene"))
+            elif op == "set_main":
+                self.set_main_ordinal(msg.get("ordinal"))
 
     def drain_command(self):
         """Master polls this: the newest forwarded command or None."""
@@ -423,6 +709,14 @@ class Supervisor(object):
         self._scene_override = scene
         self._params_override = params
         for c in list(self.clients.values()):
+            # SYNC-AWARE (monitor-menu wiring, 2026-12-16): a display
+            # with its own scene override is skipped while sync is on;
+            # with sync OFF every display keeps whatever it has unless
+            # it has no override (then it follows anyway — sync off
+            # means 'diverge allowed', not 'freeze everyone').
+            if self._sync_scenes and \
+                    c.display in self._display_scene:
+                continue
             c.send({"t": "state", "scene": scene, "params": params})
 
 

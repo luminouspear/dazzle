@@ -50,6 +50,10 @@ FLOOR_Y = -0.46
 CEIL_Y = 0.52
 WALL_X = 0.96
 SIM_STEP = 1.0 / 60.0
+# Max physics catch-up steps per frame (dan 2026-12-16): bounds the
+# worst case after a stall to 5 steps (~83ms of sim) — a stall no
+# longer compounds into multi-second frames via the O(n^2) pair loop.
+SIM_MAX_CATCHUP = 5
 COLLIDE_R = 0.052
 COLLIDE_ELAST = 0.80
 
@@ -309,7 +313,7 @@ class _Card:
     __slots__ = ("x", "y", "vx", "vy", "live", "seated", "home_x",
                  "home_y", "flying", "bounces", "color", "hop_y",
                  "hop_v", "hue", "level", "regen", "wscale", "sidx",
-                 "trail", "tsample")
+                 "trail", "tsample", "air_t")
 
     def __init__(self):
         self.live = False
@@ -333,6 +337,8 @@ class _Card:
         # trail: list of [x, y, wscale, fade, (r,g,b)]
         self.trail = []
         self.tsample = 0
+        # consecutive seconds airborne (stuck-guard, dan 2026-12-16)
+        self.air_t = 0.0
 
 
 def _hsv_rgb(h, s, v):
@@ -374,6 +380,12 @@ class SolitaireScene(Scene):
         self._yen = 0
         self._ten = 1
         self.splashes = []                  # [x, y, age, size, color]
+        # Stuck-card guard (dan 2026-12-16): a flying card whose
+        # horizontal velocity was cancelled by collisions bounces
+        # vertically in place FOREVER — it can never reach the exit
+        # margin (|x| > EXIT_MARGIN*aspect) and _pop_card only
+        # relaunches seated cards. Max airtime bounds the stranding.
+        self.max_air_t = 8.0
         self._cardb = np.zeros((N_CARDS, 4), dtype="f4")
         self._colb = np.zeros((N_CARDS, 4), dtype="f4")
         self._spb = np.zeros((16, 4), dtype="f4")
@@ -505,21 +517,46 @@ class SolitaireScene(Scene):
         if i < 78:
             pid = 0 if i < 39 else 1     # left / right pyramid
             j = i - pid * 39
-            r = 0
-            n = 1
+            # Triangular decomposition into (row, k within row).
+            # ROW versus COUNT (bugfix, dan 2026-12-16): r is the
+            # cumulative card count of PREVIOUS rows — it must not
+            # double as the row index. Using it as both made row
+            # offsets run 0,1,3,6,10,... (triangular), stretching the
+            # pyramid quadratically off the bottom of the screen
+            # (observed: only the top stub visible in PYRAMID mode).
+            row = 0
+            n = 1                        # cards in the current row
+            r = 0                        # cards before this row
             while j >= r + n:
                 r += n
                 n += 1
+                row += 1
             k = j - r
-            pitch = CARD_W * 2.1
-            axis = (-0.525 * self.aspect if pid == 0
-                    else 0.525 * self.aspect)
+            # GEOMETRY (fix 2, dan 2026-12-16): the old axis
+            # (±0.525*aspect) sat OUTSIDE the screen (world x is
+            # ±0.5*aspect) and the base pitch made each pyramid wider
+            # than half the screen — only the base rows' inner edge
+            # clipped into view (screenshot 0006: diagonal staircases
+            # hugging the screen edges). Anchor the apex inboard and
+            # size the pitch so the 8-card base fits its half:
+            #   base width = 8 * 1.55*CARD_W ~= 0.74 world units,
+            #   axis = ±0.25*aspect leaves ~0.07 clearance to the
+            #   screen edge and ~0.04 to screen centre.
+            pitch = CARD_W * 1.55
+            axis = (-0.25 * self.aspect if pid == 0
+                    else 0.25 * self.aspect)
             c.home_x = axis + (k - (n - 1) * 0.5) * pitch
-            c.home_y = CEIL_Y - 0.10 - r * (CARD_H * 1.45)
-            c.level = (r + pid * 3) % 6
+            # row pitch tightened so row 8 lands just ABOVE the floor
+            # (8 * 1.25*CARD_H ~= 0.84 below the top row at
+            # CEIL_Y-0.04 -> bottom ~ -0.36 vs FLOOR_Y -0.46).
+            c.home_y = CEIL_Y - 0.04 - row * (CARD_H * 1.25)
+            c.level = (row + pid * 3) % 6
         else:
+            # reserve row: CENTERED (was anchored at -0.9*aspect,
+            # pushing half the row off the left edge on wide windows)
             k = i - 78
-            c.home_x = -0.9 * self.aspect + k * (CARD_W * 2.1)
+            pitch_r = CARD_W * 1.4
+            c.home_x = (k - 8.5) * pitch_r
             c.home_y = FLOOR_Y + CARD_H * 0.9
             c.level = 0
         c.x = c.home_x
@@ -619,6 +656,7 @@ class SolitaireScene(Scene):
         c.flying = True
         c.seated = False
         c.bounces = 0
+        c.air_t = 0.0          # stuck-guard timer restarts on launch
         if custom is None:
             # full random angle so arcs leave in any direction;
             # vertical component tempered so sweeps stay Gif-ish
@@ -683,6 +721,24 @@ class SolitaireScene(Scene):
                 c.vy -= GRAVITY * dt
                 c.x += c.vx * dt
                 c.y += c.vy * dt
+                # STUCK GUARD (dan 2026-12-16): accumulate airtime;
+                # a card stuck bouncing vertically in place (collisions
+                # can cancel its vx) never reaches the exit margin and
+                # can never be relaunched (only seated cards pop).
+                # Send it home once airtime exceeds the cap; near-zero
+                # horizontal speed triggers the recall sooner.
+                c.air_t += dt
+                if (c.air_t > self.max_air_t
+                        or (c.air_t > 2.5
+                            and abs(c.vx) < 0.05)):
+                    c.x = c.home_x
+                    c.y = c.home_y
+                    c.vx = c.vy = 0.0
+                    c.flying = False
+                    c.seated = True
+                    c.trail = []
+                    c.tsample = 0
+                    continue
                 if c.y < FLOOR_Y:
                     c.y = FLOOR_Y
                     c.vy = abs(c.vy) * rest
@@ -942,9 +998,21 @@ class SolitaireScene(Scene):
                         self._launch(best, energy)
 
         self.sim_acc += dt
-        while self.sim_acc >= SIM_STEP:
+        # BOUNDED CATCH-UP (dan 2026-12-16): the old unbounded while
+        # loop turned any stalled frame into a death spiral — a 250ms
+        # frame queues 15 O(n^2) collision steps, making the next
+        # frame slower still (observed: 8.6s frames, watchdog
+        # force-exit while the render thread sat inside _step's pair
+        # loop). Cap catch-up per frame and discard the backlog: the
+        # sim briefly runs slow-motion after a stall instead of
+        # freezing the render loop.
+        n_steps = 0
+        while self.sim_acc >= SIM_STEP and n_steps < SIM_MAX_CATCHUP:
             self.sim_acc -= SIM_STEP
             self._step(now, SIM_STEP, mode, bass)
+            n_steps += 1
+        if self.sim_acc > SIM_STEP:
+            self.sim_acc = 0.0   # drop the backlog; don't carry it
 
         smax = len(self.splashes)
         i = 0

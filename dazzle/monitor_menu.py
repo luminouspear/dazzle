@@ -155,6 +155,11 @@ class MonitorMenu(object):
             if self.enabled[self.sel]:
                 if sum(self.enabled) > 1:      # never deselect all
                     self.enabled[self.sel] = False
+                else:
+                    # LAST-MONITOR GUARD: warn, refuse the change.
+                    self.app.preset_toast(
+                        "AT LEAST 1 MONITOR MUST BE SELECTED!",
+                        force=True)
             else:
                 self.enabled[self.sel] = True
         elif symbol in (K.ENTER, K.NUM_ENTER, K.M):
@@ -235,6 +240,10 @@ class MonitorMenu(object):
 
         self.panel.put_centered(L, 0, "connected monitors", COL_TEXT)
 
+        # legend (explains the asterisks)
+        self.panel.put_centered(L, 1, "* enabled   ** enabled + running",
+                                COL_DIM)
+
         # thumbnails
         cur_ord = current_monitor_ordinal(app)
         for i, ((o, name, mw, mh), (tx, ty, tw, th)) in enumerate(
@@ -257,8 +266,17 @@ class MonitorMenu(object):
             else:
                 col = BORDER_ON if on else BORDER_OFF
                 self._frame(tx, ty, tw, th, 1, col)
-            # number (+ asterisk for the running monitor)
-            label = "%d%s" % (o, "*" if o == cur_ord else "")
+            # label: asterisks mark semantics — '*' after the number for
+            # an ENABLED monitor (live in the grid config), and a
+            # second '*' when this ordinal is the monitor the master
+            # window currently runs on (e.g. "2*" enabled-and-running,
+            # "1**" enabled running monitor, "3" disabled).
+            stars = ""
+            if on:
+                stars += "*"
+            if o == cur_ord:
+                stars += "*"
+            label = "%d%s" % (o, stars)
             lab = self.panel.lab(label, L["fs"])
             lab.x = tx + tw * 0.5 - len(label) * L["cw"] * 0.5 \
                 + self.panel._pad
@@ -266,13 +284,14 @@ class MonitorMenu(object):
             lab.color = tuple(COL_YELLOW if on else COL_DIM)
             lab.draw()
 
-        # footer hints
+        # footer hints (row indices from top of padded content)
         foot = 1
         self.panel.put_centered(
-            L, foot + 1,
-            "arrows: select   space: on/off   enter: save",
+            L, foot + 2,
+            "arrows: select   space: on/off   enter: save   esc: cancel",
             COL_DIM)
 
     def _rows_needed(self):
-        # heading + thumbnail strip (fixed cell budget) + gap + footer
-        return 3 + int(GRID_AREA_FRAC * BOX_ROWS_MIN) + 2
+        # heading + legend + thumbnail strip (fixed cell budget) + gap
+        # + footer
+        return 4 + int(GRID_AREA_FRAC * BOX_ROWS_MIN) + 2

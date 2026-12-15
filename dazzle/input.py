@@ -171,6 +171,14 @@ def on_key(app, symbol, modifiers):
         if symbol == K.ESCAPE:
             print("[esc-diag] on_key ESC: welcome modal active")
         return wm.on_key(symbol, modifiers)
+    # MULTI-MONITOR GRID modal: swallow every key while active —
+    # crucially BEFORE the K.ESCAPE branch below, so closing the menu
+    # with ESC never reaches handle_escape (fullscreen exit / quit
+    # overlay arming).
+    mm = getattr(app, "monitor_menu", None)
+    if mm is not None:
+        mm.on_key(symbol, modifiers)
+        return EVENT_HANDLED
     if symbol == K.ESCAPE:
         print("[esc-diag] on_key ESC: confirm_quit=%r fs(pyglet)=%r "
               "fs(manual)=%r editor=%r list=%r saving=%r"
@@ -306,10 +314,6 @@ def on_key(app, symbol, modifiers):
         # modal; mirrors remain available programmatically.
         from .monitor_menu import MonitorMenu
         app.monitor_menu = MonitorMenu(app)
-        return EVENT_HANDLED
-    if getattr(app, "monitor_menu", None) is not None:
-        # Modal active: it swallows every key (arrows/space/enter/M/esc).
-        app.monitor_menu.on_key(symbol, modifiers)
         return EVENT_HANDLED
     elif symbol == K.SEMICOLON:
         # perf HUD toggle: undocumented debug key

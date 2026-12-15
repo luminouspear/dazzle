@@ -1,0 +1,59 @@
+# dazzle/monapply.py
+#
+# Master-side bridge that APPLIES a confirmed monitor-menu config.
+# The monitor menu (monitor_menu.py) confirms a layout; this module
+# makes it real. Two situations, auto-detected:
+#
+#   * master IS the supervisor (--display-grid mode): applies the
+#     layout live via Supervisor.apply_monitors (diff: spawn newly
+#     enabled ordinals, stop disabled ones). The supervisor keeps
+#     settings.json as the sole persistent record (it loaded its own
+#     copy; monitor_menu already saved via persist_state BEFORE the
+#     supervisor re-reads on apply).
+#   * supervisor lives elsewhere (multi-window dev setups): sends
+#     {"t":"apply_monitors", "monitors":[...], "sync":bool} over the
+#     IPC channel for the remote supervisor to apply.
+#   * normal single-process launch (no role): settings.json is the
+#     whole story — the config takes effect at the NEXT multiprocess
+#     launch. Announce that in the console line.
+
+from . import roles
+
+
+def apply_confirmed(app, monitors, sync_scenes):
+    """Called by MonitorMenu._apply after persist: bring the runtime
+    in line with the confirmed config. Best-effort; failures print,
+    never raise — the menu closes regardless."""
+    try:
+        # 1) the common case: this master process doubles as the
+        #    supervisor (display-grid mode keeps the interactive
+        #    window in the same process tree).
+        if roles.role() == roles.ROLE_SUPERVISOR:
+            sup = getattr(app, "supervisor", None)
+            if sup is not None:
+                sup.apply_monitors(monitors)
+                print("[monapply] applied live via supervisor")
+                return True
+        # 2) a display child or remote-supervisor topology: send the
+        #    config upstream over the channel for whoever owns
+        #    spawning to apply. (display children NEVER reach here —
+        #    input.py b/n-style events route to them, but a child's
+        #    monitor_menu is disabled in v1.)
+        port = roles.channel_port()
+        if port:
+            from .ipc import Client
+            c = Client(port=port)
+            c.connect(timeout=1.0)
+            if c.connected:
+                c.send({"t": "cmd", "op": "apply_monitors",
+                        "monitors": monitors,
+                        "sync": bool(sync_scenes)})
+                print("[monapply] sent config upstream for live apply")
+                return True
+        # 3) plain single-process launch: nothing to apply live.
+        print("[monapply] config saved; applies on next display-grid "
+              "launch")
+        return False
+    except Exception as e:
+        print("[monapply] live apply failed: %s" % e)
+        return False

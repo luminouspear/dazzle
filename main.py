@@ -173,7 +173,19 @@ sys.argv = sys.argv[:1] + _rest
 # spawn the display children itself (see dazzle/supervisor.py). The
 # env var is unset here so the subsequent `from dazzle.app import run`
 # module import stays a plain import (no side effects either way).
-if os.environ.get("DAZZLE_ROLE") == "supervisor":
+# NOTE (dan, 2026-12-15): the INTERACTIVE master now IS the supervisor
+# — run() builds a normal App and attaches Supervisor in-process (see
+# app.run's supervisor bootstrap). DAZZLE_ROLE is therefore consumed
+# BELOW, inside run(), rather than diverting here.
+_is_grid_launch = os.environ.get("DAZZLE_ROLE") == "supervisor"
+os.environ.pop("DAZZLE_ROLE", None)
+os.environ.pop("DAZZLE_DISPLAY", None)   # never inherit into master
+if _is_grid_launch and os.environ.get("DAZZLE_SUP_SMOKE") == "1":
+    # developer escape hatch: the old 30s headless protocol smoke
+    # harness still exists for channel debugging (python -m
+    # dazzle.supervisor), but a plain --display-grid launch now means
+    # "run the interactive app, supervising display children".
+    os.environ["DAZZLE_ROLE"] = "supervisor"
     _role_env = os.environ.pop("DAZZLE_ROLE")
     try:
         from dazzle.supervisor import run_supervisor_test
@@ -181,6 +193,8 @@ if os.environ.get("DAZZLE_ROLE") == "supervisor":
     finally:
         os.environ["DAZZLE_ROLE"] = _role_env
     sys.exit(0)
+if _is_grid_launch:
+    os.environ["DAZZLE_GRID_MASTER"] = "1"   # read by app.run()
 
 from dazzle.app import run
 

@@ -98,6 +98,13 @@ class Supervisor(object):
         self._band_thread = None
         self._spawn_procs = {}          # display_ordinal -> Popen
         self._last_bands_tx = 0.0
+        # saved settings snapshot (settings.json loaded fresh here —
+        # the supervisor is the sole writer and reads its own copy)
+        try:
+            from .windowing import load_settings
+            self._settings = load_settings()
+        except Exception:
+            self._settings = {}
         # Shadow state the broker owns for autorandom decisions. v1:
         # group levels averaged from the newest band frame.
         self._raw_groups = [0.0] * 5
@@ -141,11 +148,31 @@ class Supervisor(object):
 
     # ---------------- children ----------------
 
+    def _config_enabled(self, m):
+        """True if monitor ordinal m should have a display child per
+        settings['monitors'] (schema v2 dict form; legacy bool list and
+        missing both mean 'all on'). Main always hosts the master."""
+        mons = self._settings.get("monitors")
+        if isinstance(mons, dict) and "enabled" in mons:   # tolerate misuse
+            return bool(mons["enabled"])
+        if isinstance(mons, list) and 1 <= m <= len(mons):
+            e = mons[m - 1]
+            if isinstance(e, dict):
+                return bool(e.get("enabled", True))
+            return bool(e)
+        return True    # no saved config: every monitor participates
+
     def _spawn_children(self):
-        """Spawn one child per extra monitor (ordinals 2..N). Monitor 1
-        hosts the interactive master (v1 policy). DAZZLE_GRID_NO_SPAWN
-        (=1, set by --display-grid=only) skips spawning entirely for
-        protocol smoke tests."""
+        """(Initial) conform children to the saved config."""
+        self.apply_monitors(self._settings.get("monitors"))
+
+    def apply_monitors(self, mons):
+        """LIVE CONFIG APPLY (confirmed from the monitor menu, dan
+        2026-12-15). Diff the requested set against running children:
+        spawn newly-enabled ordinals, terminate (main exempted and
+        extra monitor 1 aside — monitor 1 hosts the interactive
+        master) disabled ordinals. DAZZLE_GRID_NO_SPAWN disables
+        spawning (smoke test). Idempotent; callable repeatedly."""
         if os.environ.get("DAZZLE_GRID_NO_SPAWN") == "1":
             print("[supervisor] --display-grid=only: not spawning "
                   "children")
@@ -154,25 +181,52 @@ class Supervisor(object):
         base_env.update(roles.child_env(0, self._port))
         base_env.pop(roles.DISPLAY_ENV, None)  # set per child below
         for m in self.monitors:
+            want = self._config_enabled_for(m, mons)
+            has = m.index in self._spawn_procs and \
+                self._spawn_procs[m.index].poll() is None
             if m.index == 1:
-                continue
-            env = dict(base_env)
-            env[roles.DISPLAY_ENV] = str(m.index)
-            argv = roles.child_argv(sys.executable,
-                                    os.path.dirname(os.path.dirname(
-                                        os.path.abspath(__file__))))
-            try:
-                p = subprocess.Popen(argv, env=env,
-                                     stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL,
-                                     stdin=subprocess.DEVNULL,
-                                     close_fds=False)
-                self._spawn_procs[m.index] = p
-                print("[supervisor] spawned display child %d pid=%d"
-                      % (m.index, p.pid))
-            except Exception as e:
-                print("[supervisor] spawn failed for display %d: %s"
-                      % (m.index, e))
+                continue    # monitor 1 hosts the interactive master
+            if want and not has:
+                env = dict(base_env)
+                env[roles.DISPLAY_ENV] = str(m.index)
+                argv = roles.child_argv(sys.executable,
+                                        os.path.dirname(os.path.dirname(
+                                            os.path.abspath(__file__))))
+                try:
+                    p = subprocess.Popen(argv, env=env,
+                                         stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL,
+                                         stdin=subprocess.DEVNULL,
+                                         close_fds=False)
+                    self._spawn_procs[m.index] = p
+                    print("[supervisor] spawned display child %d pid=%d"
+                          % (m.index, p.pid))
+                except Exception as e:
+                    print("[supervisor] spawn failed for display %d: %s"
+                          % (m.index, e))
+            elif not want and has:
+                p = self._spawn_procs.pop(m.index, None)
+                if p is not None:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                # client (if connected) will drop via its own 'bye' or
+                # heartbeat timeout; drop proactively for snappiness
+                self._drop_client(m.index)
+                print("[supervisor] stopped display child %d (disabled)"
+                      % m.index)
+
+    def _config_enabled_for(self, m, mons):
+        """Config test with the caller-provided monitors value."""
+        if mons is None:
+            return True
+        if isinstance(mons, list) and 1 <= m.index <= len(mons):
+            e = mons[m.index - 1]
+            if isinstance(e, dict):
+                return bool(e.get("enabled", True))
+            return bool(e)
+        return True
 
     def _feed_bands(self, groups):
         """Called by the master's tap integration (see app.py hook) —
@@ -340,6 +394,19 @@ class Supervisor(object):
         # Master side receives these via its own channel client; the
         # broker exposes them for the master to consume (see app hook).
         self._last_cmd = msg
+        # LIVE APPLY from a confirmed monitor menu (monapply.py): the
+        # payload carries the just-persisted monitors list; re-read
+        # settings.json (the master/sole-writer path saved it before
+        # sending) and conform children to it.
+        if msg.get("t") == "apply_monitors":
+            try:
+                from .windowing import load_settings
+                self._settings = load_settings()
+            except Exception:
+                pass
+            mons = msg.get("monitors", self._settings.get("monitors"))
+            self.apply_monitors(mons)
+            print("[supervisor] applied monitors from remote confirm")
 
     def drain_command(self):
         """Master polls this: the newest forwarded command or None."""

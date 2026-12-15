@@ -461,6 +461,54 @@ def _sanitize_settings(data):
             clean[key] = _coerce_float(val, _SETTINGS_FLOAT_DEFAULTS[key])
         elif key in _DISABLED_SET_KEYS:
             clean[key] = _coerce_disabled_set(val)
+        elif key == "monitors":
+            # monitor menu layout (schema v2): list of
+            # {"enabled": bool, "main": bool} per ordinal. Legacy
+            # list-of-bools tolerated (load_config migrates).
+            if isinstance(val, list):
+                out = []
+                for e in val:
+                    if isinstance(e, dict):
+                        out.append({"enabled": bool(e.get("enabled", True)),
+                                    "main": bool(e.get("main", False))})
+                    else:
+                        out.append(e)      # legacy bool entry; pass
+                clean[key] = out
+        elif key == "sync_scenes":
+            clean[key] = bool(val)
+        elif key == "per_monitor":
+            # per-monitor divergence namespace (see dazzle/permon.py):
+            # {"2": {"filter": 0, ...}} — each entry validated with the
+            # SAME coercers the flat keys use; unknown inner keys are
+            # dropped, bad ordinals skipped. Unknown ordinals are kept
+            # (a disconnected monitor's prefs must survive reconnect).
+            from .permon import PER_MON_KEYS
+            if isinstance(val, dict):
+                out = {}
+                for o, ent in val.items():
+                    if not isinstance(ent, dict):
+                        continue
+                    try:
+                        oi = int(str(o))
+                    except ValueError:
+                        continue
+                    rec = {}
+                    for k, v in ent.items():
+                        if k not in PER_MON_KEYS:
+                            continue
+                        if k in _DISABLED_SET_KEYS:
+                            rec[k] = _coerce_disabled_set(v)
+                        elif k == "show_hud":
+                            rec[k] = bool(v)
+                        elif k == "filter":
+                            rec[k] = _coerce_int(v, 0)
+                        elif k in ("last_visualization", "audio_source"):
+                            rec[k] = v if isinstance(v, str) else ""
+                        elif k == "audio_device":
+                            rec[k] = v if isinstance(v, str) else ""
+                        if oi >= 2:      # ordinal 1 lives in the flat keys
+                            out[str(oi)] = rec
+                clean[key] = out
         else:
             dropped.append(key)
     # seed known keys that are absent (fresh install / older file):

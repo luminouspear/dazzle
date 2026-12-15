@@ -322,6 +322,21 @@ class App:
             # (display_child.DisplayChild owns it).
             self._welcome_pending = False
             self.display_child = DisplayChild(self)
+            # PER-MONITOR OVERRIDE (schema v2): a child boots from its
+            # per_monitor divergence, not the flat (master's) values.
+            # Merge the child's scoped keys over the flat in-memory
+            # settings so every existing reader (filter_index init,
+            # show_hud init, last_visualization lookup below,
+            # SelectList loads) sees the child's own prefs with zero
+            # further changes. Children never persist settings
+            # (supervisor is sole writer), so this stays process-local.
+            from .permon import pm_dict, PER_MON_KEYS
+            _pm = pm_dict(self) or {}
+            _ent = _pm.get(str(self.display_child.display)) or {}
+            if isinstance(_ent, dict):
+                for _k in PER_MON_KEYS:
+                    if _k in _ent:
+                        self.settings[_k] = _ent[_k]
 
         set_overlay_bold(bool(self.settings.get("editor_bold", False)))
         self.toast_text = ""
@@ -904,6 +919,13 @@ class App:
                 self._tap_cache = self.tap.poll()
                 self._band_vals = self.band.update(
                     self.last_dt, self._tap_cache["groups"])
+                # GRID MASTER: same band frame feeds the supervisor's
+                # broadcast to display children (50 Hz downstream of
+                # the 50 Hz throttle here — supervisor._band_loop
+                # transmits whatever is newest).
+                sup = getattr(self, "supervisor", None)
+                if sup is not None:
+                    sup.feed_bands(self._tap_cache["groups"])
         return self._tap_cache, self._band_vals
     
     # ------------- toasts (shared by the split modules) -------------
@@ -1501,6 +1523,30 @@ def run():
     app.load_index(app.vis_index, reseed=True)
     # (reveal stays in reconcile_window — see note above)
 
+    # ---- MULTI-MONITOR MASTER BOOTSTRAP (--display-grid, dan
+    # 2026-12-15): in grid mode THE INTERACTIVE MASTER IS THE
+    # SUPERVISOR. One process owns the window, audio, settings and
+    # display children — Supervisor runs as an in-process broker
+    # (serve/band threads are daemons). apply_confirmed() reaches it
+    # through app.supervisor; its own AudioTap-driven band feed (below)
+    # replaces the old headless-broker smoke harness diverted in
+    # main.py. Children spawn per settings['monitors'] at start().
+    app.supervisor = None
+    if os.environ.get("DAZZLE_GRID_MASTER") == "1":
+        try:
+            from .supervisor import Supervisor
+            sup = Supervisor()
+            sup.start()
+            app.supervisor = sup
+            print("[grid] master-supervisor active on port %d, "
+                  "monitors=%s" % (sup._port,
+                                   [(m.index, m.name) for m in sup.monitors]),
+                  flush=True)
+        except Exception as e:
+            print("[grid] supervisor bootstrap failed (running "
+                  "single-window): %s" % e, flush=True)
+            app.supervisor = None
+
     # ---- benchmark sweep (--bench / DAZZLE_BENCH env): after the
     # initial load so the runner starts from a clean known state.
     from . import bench as bench_mod
@@ -1977,6 +2023,17 @@ def run():
             pass
         for name in list(getattr(app, "mirrors", {}).keys()):
             windowing_mod.mirror_close(app, name)
+        # GRID MASTER teardown: stop the in-process supervisor AFTER
+        # taps/mirrors but BEFORE the settings flush — sup.stop() quits
+        # every display child (terminate + 'quit' msgs) so no orphan
+        # windows survive the master exiting.
+        if getattr(app, "supervisor", None) is not None:
+            try:
+                app.supervisor.stop()
+                print("[grid] supervisor stopped; display children "
+                      "terminated.", flush=True)
+            except Exception as e:
+                print("[grid] supervisor stop failed: %s" % e, flush=True)
         persist_state(app, final=True)
         print("Settings saved.")
         # ---- HARD EXIT (macOS) ----

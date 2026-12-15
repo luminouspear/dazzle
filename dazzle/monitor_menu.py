@@ -5,20 +5,33 @@
 # stays available programmatically but is no longer M).
 #
 # Visual contract (dan, 2026-12):
-#   - dark rectangle per connected monitor, 1px yellow border, aspect
+#   - dark rectangle per connected monitor, 1px border, aspect
 #     ratio true, areas RELATIVE to each other (a 4K screen draws
 #     bigger than a 1080p next to it), laid out in a row
-#   - yellow monitor number inside each; current window's monitor gets
-#     an asterisk; selected-for-edit monitor gets a brighter border
+#   - markers inside each thumbnail: '*' = enabled, 'M' = designated
+#     MAIN, '!' = monitor the current window is on right now
+#   - MAIN monitor gets a distinct white resting border
 #   - enumeration: Win32 ordinals on Windows (the same numbering the
 #     multiprocess supervisor spawns against); pyglet screens elsewhere
 #
 # Keys: arrows move selection, SPACE toggles on/off (cannot turn the
-# last enabled monitor off), ENTER / M / ESC save + close. Saves an
-# ordered "monitors" list into settings.json: [True/False per ordinal].
-# Proof-of-concept milestone: list + toggle + persist only; spawning/
-# killing the display children per monitor comes with the supervisor
-# integration.
+# main or last enabled monitor off), SHIFT designates the selected
+# monitor as MAIN (forcing it on), S toggles scene sync, ENTER commits.
+#
+# Commit model (dan, 2026-12-15): a single ENTER closes immediately
+# when NOTHING changed. When something changed, the first ENTER opens
+# an in-panel CONFIRM prompt (second ENTER applies); ESC from the
+# prompt returns to the grid with edits intact; ESC from the grid
+# cancels without saving.
+#
+# Persistence: settings.json gains
+#   "monitors":     [{"enabled": bool, "main": bool} per ordinal]
+#   "sync_scenes":  bool — all enabled monitors play the same scene
+#                   in lockstep when True (legacy list-of-bools is
+#                   migrated on load).
+# Spawning/killing display children per monitor comes with the
+# supervisor integration (next milestone); this file is UI + persist
+# only and takes no window actions itself.
 
 import math
 import time
@@ -43,6 +56,7 @@ COL_DIM = (150, 144, 170)
 BORDER_ON = (255, 233, 116, 255)      # 1px border, enabled monitor
 BORDER_OFF = (110, 104, 130, 255)     # 1px border, disabled monitor
 BORDER_SEL = (255, 255, 255, 255)     # selection indicator ring
+BORDER_MAIN = (255, 255, 255, 200)    # resting border, MAIN monitor
 FILL = (20, 18, 30, 235)
 
 
@@ -110,20 +124,37 @@ def current_monitor_ordinal(app):
     return 1
 
 
-def load_enabled(settings, count):
-    """'monitors' setting -> list[bool] length `count`. Missing/short
-    entries default True (fresh installs: every monitor participates).
-    Defensive clamp on length changes between sessions."""
+def load_config(settings, count):
+    """settings -> (enabled[bool]*count, main_ordinal, sync_scenes).
+    Accepts the legacy list-of-bools form ('monitors': [true, ...]),
+    migrating it in memory. Missing/short entries default True; a
+    missing main defaults to the first enabled ordinal; main is always
+    forced enabled; all-off configs never survive (never boot into a
+    no-display state)."""
+    if count <= 0:
+        return [True], 1, True
     raw = settings.get("monitors")
-    if not isinstance(raw, list) or count <= 0:
-        return [True] * max(1, count)
-    out = []
-    for i in range(count):
-        v = raw[i] if i < len(raw) else True
-        out.append(bool(v))
-    if not any(out):
-        out = [True] * count   # never boot into a no-display config
-    return out
+    enabled = [True] * count
+    if isinstance(raw, list) and raw:
+        for i in range(min(count, len(raw))):
+            v = raw[i]
+            if isinstance(v, dict):
+                enabled[i] = bool(v.get("enabled", True))
+            else:
+                enabled[i] = bool(v)     # legacy bool entry
+    if not any(enabled):
+        enabled = [True] * count         # never a no-display config
+    main = 0
+    if isinstance(raw, list):
+        for i, v in enumerate(raw[:count]):
+            if isinstance(v, dict) and v.get("main") and enabled[i]:
+                main = i + 1
+                break
+    if not (1 <= main <= count) or not enabled[main - 1]:
+        main = next((i + 1 for i, e in enumerate(enabled) if e), 1)
+    enabled[main - 1] = True             # main is always on
+    sync = settings.get("sync_scenes", True)
+    return enabled, main, bool(sync)
 
 
 class MonitorMenu(object):
@@ -137,23 +168,43 @@ class MonitorMenu(object):
             app, box_cols=BOX_COLS, pad_x=PAD_X, pad_y=PAD_Y,
             font_size=FONT_SIZE, box_rows_min=BOX_ROWS_MIN)
         self.mons = enumerate_monitors_ui()
-        self.enabled = load_enabled(app.settings, len(self.mons))
-        self.sel = current_monitor_ordinal(app) - 1
+        self.enabled, self.main, self.sync = load_config(
+            app.settings, len(self.mons))
+        self.sel = self.main - 1
         self.sel = max(0, min(self.sel, len(self.mons) - 1))
         self._thumb_geo = []     # (x, y, w, h) per monitor, computed at draw
-        self._enabled_saved = list(self.enabled)   # ESC-cancel restore point
+        # commit snapshots (ESC-cancel restore point + change detection)
+        self._saved = (tuple(self.enabled), self.main, self.sync)
+        self.phase = "grid"      # "grid" | "confirm"
 
     # ---------- input ----------
 
+    def _changed(self):
+        return (tuple(self.enabled), self.main, self.sync) != self._saved
+
     def on_key(self, symbol, modifiers=0):
         n = len(self.mons)
+
+        # ---- confirm sub-state: ENTER/M applies, ESC returns to grid ----
+        if self.phase == "confirm":
+            if symbol in (K.ENTER, K.NUM_ENTER, K.M):
+                self._apply()
+            elif symbol == K.ESCAPE:
+                self.phase = "grid"
+            return True    # swallow everything while confirming
+
         if symbol in (K.LEFT, K.UP):
             self.sel = (self.sel - 1) % n
         elif symbol in (K.RIGHT, K.DOWN):
             self.sel = (self.sel + 1) % n
         elif symbol == K.SPACE:
             if self.enabled[self.sel]:
-                if sum(self.enabled) > 1:      # never deselect all
+                if self.sel + 1 == self.main:
+                    # MAIN GUARD: main is on by definition.
+                    self.app.preset_toast(
+                        "MAIN MONITOR STAYS ON (SHIFT TO REDESIGNATE)",
+                        force=True)
+                elif sum(self.enabled) > 1:      # never deselect all
                     self.enabled[self.sel] = False
                 else:
                     # LAST-MONITOR GUARD: warn, refuse the change.
@@ -162,22 +213,79 @@ class MonitorMenu(object):
                         force=True)
             else:
                 self.enabled[self.sel] = True
+        elif symbol in (K.LSHIFT, K.RSHIFT):
+            # DESIGNATE MAIN: the selected monitor becomes the main —
+            # it is forced on and will host the interactive window +
+            # primary render when settings are confirmed.
+            if self.sel + 1 != self.main:
+                self.main = self.sel + 1
+                self.enabled[self.sel] = True
+        elif symbol == K.S:
+            self.sync = not self.sync
         elif symbol in (K.ENTER, K.NUM_ENTER, K.M):
-            self.close()
+            if self._changed():
+                self.phase = "confirm"   # two-step commit
+            else:
+                self._close_quiet()      # nothing changed: just close
         elif symbol == K.ESCAPE:
             # ESC = cancel: close WITHOUT saving — matches the
-            # editor/scene-list convention (explicit save via ENTER/M
-            # only). Restore in-memory enabled state so a later reopen
-            # starts from the last saved configuration.
-            self.enabled = list(self._enabled_saved)
+            # editor/scene-list convention. Restore in-memory state so
+            # a later reopen starts from the last saved configuration.
+            self.enabled = list(self._saved[0])
+            self.main = self._saved[1]
+            self.sync = self._saved[2]
             self.app.monitor_menu = None
         return True    # swallow everything while the menu is up
 
-    def close(self):
-        self.app.settings["monitors"] = [bool(v) for v in self.enabled]
+    def _apply(self):
+        """Second ENTER (or M) on the confirm prompt: persist + close."""
+        self.app.settings["monitors"] = [
+            {"enabled": bool(e), "main": (i + 1 == self.main)}
+            for i, e in enumerate(self.enabled)]
+        self.app.settings["sync_scenes"] = bool(self.sync)
         self.app.persist_state()
+        self._saved = (tuple(self.enabled), self.main, self.sync)
+        self.phase = "grid"
         self.app.monitor_menu = None
+        self._announce()
+        # LIVE APPLY (dan, 2026-12-15): confirming the menu is when
+        # the config takes effect — spawn/stop display children now.
+        try:
+            from .monapply import apply_confirmed
+            apply_confirmed(app, self.app.settings["monitors"],
+                            bool(self.sync))
+        except Exception:
+            pass
         self.app.preset_toast("MONITORS SAVED")
+
+    def _announce(self):
+        """Short colored console confirmation of the committed monitor
+        layout (dan, 2026-12-15). Best-effort ANSI: swallowed entirely
+        on consoles without a tty (frozen app logs, redirected pipes)."""
+        import sys as _sys
+        if not _sys.stdout.isatty():
+            return
+        C, D, R = "\033[38;5;214m", "\033[2m", "\033[0m"   # amber, dim, reset
+        names = []
+        for i, (o, name, _w, _h) in enumerate(self.mons):
+            if not self.enabled[i]:
+                names.append("%d:off" % o)
+            elif o == self.main:
+                names.append("%d:MAIN" % o)
+            else:
+                names.append("%d:on" % o)
+        line = ("%s[monitors]%s %s%s  sync-scenes:%s"
+                % (C, R,
+                   C + ", ".join(names) + R,
+                   D,
+                   "on" if self.sync else "off"))
+        try:
+            print(line)
+        except Exception:
+            pass
+
+    def _close_quiet(self):
+        self.app.monitor_menu = None
 
     # ---------- draw ----------
 
@@ -240,9 +348,11 @@ class MonitorMenu(object):
 
         self.panel.put_centered(L, 0, "connected monitors", COL_TEXT)
 
-        # legend (explains the asterisks)
-        self.panel.put_centered(L, 1, "* enabled   ** enabled + running",
-                                COL_DIM)
+        # legend (explains the markers)
+        self.panel.put_centered(
+            L, 1, "* enabled   M main   ! this window   "
+                  "S sync-scenes: %s" % ("ON" if self.sync else "OFF"),
+            COL_DIM)
 
         # thumbnails
         cur_ord = current_monitor_ordinal(app)
@@ -264,18 +374,18 @@ class MonitorMenu(object):
                 self._frame(tx, ty, tw, th, 1, BORDER_ON if on
                             else BORDER_OFF)
             else:
-                col = BORDER_ON if on else BORDER_OFF
+                col = BORDER_MAIN if (on and o == self.main) else \
+                    (BORDER_ON if on else BORDER_OFF)
                 self._frame(tx, ty, tw, th, 1, col)
-            # label: asterisks mark semantics — '*' after the number for
-            # an ENABLED monitor (live in the grid config), and a
-            # second '*' when this ordinal is the monitor the master
-            # window currently runs on (e.g. "2*" enabled-and-running,
-            # "1**" enabled running monitor, "3" disabled).
+            # label markers: '*' enabled, '!' this window's monitor,
+            # 'M' designated main (e.g. "2M*!" = main, enabled, here).
             stars = ""
             if on:
                 stars += "*"
             if o == cur_ord:
-                stars += "*"
+                stars += "!"
+            if o == self.main:
+                stars += "M"
             label = "%d%s" % (o, stars)
             lab = self.panel.lab(label, L["fs"])
             lab.x = tx + tw * 0.5 - len(label) * L["cw"] * 0.5 \
@@ -286,12 +396,23 @@ class MonitorMenu(object):
 
         # footer hints (row indices from top of padded content)
         foot = 1
-        self.panel.put_centered(
-            L, foot + 2,
-            "arrows: select   space: on/off   enter: save   esc: cancel",
-            COL_DIM)
+        if self.phase == "confirm":
+            self.panel.put_centered(
+                L, foot + 2,
+                "APPLY NEW MONITOR LAYOUT? WINDOWS WILL RESPAWN.",
+                COL_YELLOW)
+            self.panel.put_centered(
+                L, foot + 3,
+                "enter: apply   esc: back to grid",
+                COL_DIM)
+        else:
+            self.panel.put_centered(
+                L, foot + 2,
+                "arrows: select   space: on/off   shift: set main   "
+                "s: sync   enter: save   esc: cancel",
+                COL_DIM)
 
     def _rows_needed(self):
         # heading + legend + thumbnail strip (fixed cell budget) + gap
-        # + footer
-        return 4 + int(GRID_AREA_FRAC * BOX_ROWS_MIN) + 2
+        # + footer (2 rows when confirming)
+        return 4 + int(GRID_AREA_FRAC * BOX_ROWS_MIN) + 3

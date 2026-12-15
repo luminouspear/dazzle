@@ -12,6 +12,7 @@
 # inert.
 
 from .windowing import save_settings
+from .permon import focus_ordinal, get_for_monitor, set_for_monitor
 
 
 class ToggleRejected(Exception):
@@ -31,8 +32,13 @@ class SelectList:
         # items: list of dicts {"id": ..., "name": ...} in display order
         self.items = list(items or [])
         self.cursor = 0
-        # lazy init from settings; unknown ids stay (inert)
-        self.disabled = set(app.settings.get(setting_key) or [])
+        # lazy init from settings; unknown ids stay (inert).
+        # PER-MONITOR (schema v2): reads resolve through permon (a
+        # display child with its own divergence wins; else the flat
+        # key inherits), writes land in the focused monitor's slot.
+        self._ord = lambda: focus_ordinal(app)
+        self.disabled = set(get_for_monitor(
+            app, self._ord(), setting_key) or [])
         if self.locked_ids:
             self.disabled -= self.locked_ids
 
@@ -104,5 +110,10 @@ class SelectList:
         return None
 
     def _persist(self):
-        self.app.settings[self.setting_key] = sorted(self.disabled)
+        # PER-MONITOR (schema v2): write into the focused monitor's
+        # slot — ordinal 1/master stays flat (as it always was); a
+        # display child materializes its per_monitor entry on first
+        # write and diverges from there.
+        set_for_monitor(self.app, self._ord(), self.setting_key,
+                        sorted(self.disabled))
         save_settings(self.app.settings)

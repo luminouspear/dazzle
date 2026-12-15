@@ -1531,21 +1531,35 @@ def run():
     # through app.supervisor; its own AudioTap-driven band feed (below)
     # replaces the old headless-broker smoke harness diverted in
     # main.py. Children spawn per settings['monitors'] at start().
-    app.supervisor = None
     if os.environ.get("DAZZLE_GRID_MASTER") == "1":
-        try:
-            from .supervisor import Supervisor
-            sup = Supervisor()
-            sup.start()
-            app.supervisor = sup
-            print("[grid] master-supervisor active on port %d, "
-                  "monitors=%s" % (sup._port,
-                                   [(m.index, m.name) for m in sup.monitors]),
-                  flush=True)
-        except Exception as e:
-            print("[grid] supervisor bootstrap failed (running "
-                  "single-window): %s" % e, flush=True)
-            app.supervisor = None
+        promote_grid_master(app)
+
+
+def promote_grid_master(app):
+    """Attach an in-process Supervisor to a running master (dan
+    2026-12-15). Called (a) at run() startup when launched with
+    --display-grid, and (b) LIVE from monapply.apply_confirmed when a
+    normal-launch user confirms a multi-monitor layout in the M menu —
+    the menu becomes the front door to multi-monitor, no flag needed.
+    Idempotent; failure leaves the app single-window, never fatal."""
+    if getattr(app, "supervisor", None) is not None:
+        return app.supervisor
+    try:
+        from .supervisor import Supervisor
+        sup = Supervisor()
+        sup.start()
+        app.supervisor = sup
+        os.environ["DAZZLE_GRID_MASTER"] = "1"   # tap feed + teardown arms
+        print("[grid] master-supervisor active on port %d, "
+              "monitors=%s" % (sup._port,
+                               [(m.index, m.name) for m in sup.monitors]),
+              flush=True)
+        return sup
+    except Exception as e:
+        print("[grid] supervisor bootstrap failed (running "
+              "single-window): %s" % e, flush=True)
+        app.supervisor = None
+        return None
 
     # ---- benchmark sweep (--bench / DAZZLE_BENCH env): after the
     # initial load so the runner starts from a clean known state.

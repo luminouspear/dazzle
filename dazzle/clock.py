@@ -15,6 +15,7 @@ import numpy as np
 import pyglet
 
 from .constants import USER_FONTS_DIR
+from .fonts import register_font_file, print_font_report
 
 FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "assets", "fonts", "clock")
@@ -119,10 +120,14 @@ def scan_fonts():
     filename minus extension when it can't be parsed. User fonts with
     a family name identical to a bundled one take precedence (last
     registration wins in freetype; the registry keeps the user path).
+    Behaviour and return value are identical to before. Every attempt
+    is diagnosed via fonts.register_font_file and summarised by
+    fonts.print_font_report at the end.
     """
     global _font_registry
     if _font_registry is not None:
         return _font_registry
+    BATCH = "clock fonts"
     reg = []
     paths = []                      # bundled first ...
     if os.path.isdir(FONT_DIR):
@@ -133,27 +138,32 @@ def scan_fonts():
         for fn in sorted(os.listdir(user_dir)):
             if fn.lower().endswith((".ttf", ".otf")):
                 user_paths.append(os.path.join(user_dir, fn))
-    def _add(path, fn):
+
+    attempted = [0]
+    ok = [0]
+
+    def _add(path, fn, source):
         fam = _family_from_ttf(path) or os.path.splitext(fn)[0]
-        try:
-            pyglet.font.add_file(path)
-        except Exception as e:
-            print("clock font not registered %s: %s" % (fn, e),
-                  flush=True)
+        attempted[0] += 1
+        got = register_font_file(BATCH, source, path,
+                                 expected_family=fam)
+        if got is None:
             return None
+        ok[0] += 1
         return fam
+
     seen = set()
     for fn in paths:
         if not fn.lower().endswith((".ttf", ".otf")):
             continue
         path = os.path.join(FONT_DIR, fn)
-        fam = _add(path, fn)
+        fam = _add(path, fn, "system")
         if fam is None or fam in seen:
             continue
         seen.add(fam)
         reg.append((fam, path))
     for path in user_paths:
-        fam = _add(path, os.path.basename(path))
+        fam = _add(path, os.path.basename(path), "user")
         if fam is None:
             continue
         if fam in seen:
@@ -163,6 +173,7 @@ def scan_fonts():
         reg.append((fam, path))
     reg.sort(key=lambda t: t[0].lower())
     _font_registry = reg
+    print_font_report(BATCH, attempted=attempted[0], ok=ok[0])
     return reg
 
 def font_names():

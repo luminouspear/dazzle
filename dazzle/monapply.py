@@ -25,15 +25,17 @@ def apply_confirmed(app, monitors, sync_scenes):
     in line with the confirmed config. Best-effort; failures print,
     never raise — the menu closes regardless."""
     try:
-        # 1) the common case: this master process doubles as the
-        #    supervisor (display-grid mode keeps the interactive
-        #    window in the same process tree).
-        if roles.role() == roles.ROLE_SUPERVISOR:
-            sup = getattr(app, "supervisor", None)
-            if sup is not None:
-                sup.apply_monitors(monitors)
-                print("[monapply] applied live via supervisor")
-                return True
+        # 1) the common case: promote this master to grid supervisor
+        #    on demand — --display-grid launch OR a live confirm from
+        #    the M menu on a normal launch (menu is the front door).
+        sup = getattr(app, "supervisor", None)
+        if sup is None:
+            from .app import promote_grid_master
+            sup = promote_grid_master(app)
+        if sup is not None:
+            sup.apply_monitors(monitors)
+            print("[monapply] applied live via supervisor")
+            return True
         # 2) a display child or remote-supervisor topology: send the
         #    config upstream over the channel for whoever owns
         #    spawning to apply. (display children NEVER reach here —

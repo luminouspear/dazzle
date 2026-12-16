@@ -46,6 +46,7 @@ class DisplayChild(object):
         self._pending_transition = None   # (scene, params, at)
         self._last_hb_tx = 0.0
         self._main_ordinal = 0   # designated main (0 = unknown yet)
+        self._disconn_since = None   # orphan-suicide timer (see hb_due)
 
     # ------------- channel -------------
 
@@ -188,6 +189,26 @@ class DisplayChild(object):
                   "me" % (self.display, now - self._last_band_rx,
                           self.client.connected, self.display,
                           os.getpid()), flush=True)
+        # ORPHAN SUICIDE (dan, 2026-12-16): a child deliberately keeps
+        # rendering through brief supervisor drops (a wallpaper must
+        # never go black) — but a supervisor that is DEAD FOREVER (its
+        # process force-exited, crashed, or was killed) must not leave
+        # an immortal child: they accumulated into a screen-full of
+        # zombie python processes (observed: 8+ orphans after watchdog
+        # force-exits). If disconnected this long, the supervisor is
+        # not coming back — exit and take the window down with us.
+        # Disconnected 60s = far beyond any reconnect backoff cycle.
+        if not self.client.connected:
+            if self._disconn_since is None:
+                self._disconn_since = now
+            elif now - self._disconn_since > 60.0:
+                print("[display %d] supervisor gone %.0fs — orphan "
+                      "exit (pid %d)" % (self.display,
+                                         now - self._disconn_since,
+                                         os.getpid()), flush=True)
+                raise SystemExit(0)
+        else:
+            self._disconn_since = None
         now = time.monotonic()
         if now - self._last_hb_tx >= HB_INTERVAL_S:
             self._last_hb_tx = now

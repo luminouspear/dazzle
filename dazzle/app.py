@@ -1832,6 +1832,16 @@ def run():
                         app.tap.shutdown()
                     except Exception:
                         pass
+                    # ORPHAN-PREVENTION (dan, 2026-12-16): the previous
+                    # force-exit jumped straight to os._exit and left
+                    # every display child running forever (children
+                    # deliberately outlive channel death, so they never
+                    # self-quit). Stop the supervisor/children BEFORE
+                    # the hard exit on ANY exit path.
+                    try:
+                        app.grid_shutdown_children()
+                    except Exception:
+                        pass
                     try:
                         from .audio import reap_orphan_workers
                         reap_orphan_workers(timeout=3.0)
@@ -2199,6 +2209,15 @@ def run():
             except Exception:
                 pass
 
+def _safe_stop(sup):
+    """Best-effort supervisor stop for the atexit reaper (dan,
+    2026-12-16): must never raise during interpreter shutdown."""
+    try:
+        sup.stop()
+    except Exception:
+        pass
+
+
 def promote_grid_master(app):
     """Attach an in-process Supervisor to a running master (dan
     2026-12-15). Called (a) at run() startup when launched with
@@ -2213,6 +2232,16 @@ def promote_grid_master(app):
         sup = Supervisor()
         sup.start()
         app.supervisor = sup
+        # LAST-RESORT REAPER (dan, 2026-12-16): interpreter shutdown
+        # hooks run even after an unhandled exception escapes run();
+        # without this, any crash path that skips the ordered teardown
+        # left every display child alive (they outlive channel death
+        # by design) — observed as a screen-full of zombie pythons.
+        # atexit does NOT run on os._exit (the watchdog path now does
+        # its own grid_shutdown_children before os._exit) nor on
+        # SIGKILL, but it covers the common unhandled-crash cases.
+        import atexit
+        atexit.register(lambda: _safe_stop(sup))
         os.environ["DAZZLE_GRID_MASTER"] = "1"   # tap feed + teardown arms
         print("[grid] master-supervisor active on port %d, "
               "monitors=%s" % (sup._port,

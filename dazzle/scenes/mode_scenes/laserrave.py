@@ -3,12 +3,21 @@
 # ~18s, ambient dust sparkles, beat ring. Strobe softened and gated.
 #
 # CONTROLS:
-#   Q SOURCE    — laser source behaviour: WANDER / CORNER / SEARCH
+#   Q SOURCE    — laser source behaviour: WANDER / CORNER WANDER /
+#                 SEARCH / TOP L / TOP R / BOT L / BOT R / TOP MID
 #                 WANDER: source drifts around the lower half (original)
-#                 CORNER: source snaps to one corner per 18s palette hop,
-#                         rotating through all four
+#                 CORNER WANDER: source snaps to one corner per 18s
+#                         palette hop, rotating through all four
 #                 SEARCH: source parks centre-top, fan narrows, sweeps
 #                         left-right like a club searchlight
+#                 TOP L / TOP R / BOT L / BOT R: source pinned STATIC
+#                         just off-screen at one specific corner — no
+#                         hopping, beams fan in steadily from that
+#                         corner until you change Q
+#                 TOP MID: source pinned STATIC just off-screen above
+#                         frame centre — a held "sunbeam from above"
+#                         position, no hopping, same overhang as the
+#                         corner pins
 #   W COLOR     — action: solid <-> gradient hue scheme, fresh roll
 #   E SKY       — backdrop treatment: PLAIN / HAZE / SPARKLE /
 #                 HAZE+SPARKLE
@@ -47,8 +56,10 @@ from ..base import (Scene, COMMON_GLSL, INTERACT_UNIFORMS,
 # NAMED CONSTANTS — tuning dials (no magic numbers in logic).
 # ------------------------------------------------------------------
 
-# --- Q SOURCE: source behaviour preset (0 wander / 1 corner / 2 search)
-SOURCE_PRESETS = [0.0, 1.0, 2.0]   # WANDER/CORNER/SEARCH
+# --- Q SOURCE: source behaviour preset (0 wander / 1 corner-hop /
+# 2 search / 3..6 static corner pins: TL, TR, BL, BR /
+# 7 static top-middle pin) ---
+SOURCE_PRESETS = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
 SOURCE_CYCLE_PERIOD = 18.0         # corner rotation = palette hop period
 
 # --- E SKY: horizon gain still rides the E slot index (was the BASE
@@ -195,7 +206,8 @@ GRADIENT_DA = 0.15            # gradient: hue sweep along beam angle
 
 OPTS = standard_opts(
     MODE("SOURCE",
-         ["WANDER", "CORNER", "SEARCH"],
+         ["WANDER", "CORNER WANDER", "SEARCH",
+          "TOP L", "TOP R", "BOT L", "BOT R", "TOP MID"],
          SOURCE_PRESETS),
     background=BACKGROUND("SKY",
                           SKY_LABELS,
@@ -316,7 +328,8 @@ _GLSL_DEFS = """
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
-uniform float u_source;    // Q: 0 wander / 1 corner / 2 search
+uniform float u_source;    // Q: 0 wander / 1 corner-hop / 2 search /
+                           //    3..6 pins TL,TR,BL,BR / 7 top-mid
 uniform float u_sky;       // E: 0 plain / 1 haze / 2 sparkle / 3 both
 uniform float u_resp;      // R: global audio gain multiplier
 uniform float u_ring;      // T: pulse ring preset
@@ -354,14 +367,32 @@ void main() {
     float cy = (corner < 2.0 ? 1.0 : -1.0)
              * (0.5 + CORNER_OFF_Y);
 
+    // STATIC PINS (Q 3..7): the SAME off-screen spots as the hop,
+    // but FIXED — selected by the Q preset value, no rotation
+    // (u_source 3=TL 4=TR 5=BL 6=BR 7=top-middle).
+    float pinSel = u_source - 3.0;           // 0..4 when pinning
+    float pxTL = -(ax + CORNER_OFF_X);
+    float pyTL = 0.5 + CORNER_OFF_Y;
+    bool isTopMid = u_source > 6.5;          // 7 = TOP MID pin
+    float pinX = pxTL
+               + (mod(pinSel, 2.0) > 0.5 ? 2.0 : 0.0)
+               * (ax + CORNER_OFF_X);        // L -> R
+    pinX = isTopMid ? 0.0 : pinX;            // top-mid: frame centre
+    float pinY = pyTL - (pinSel > 1.5 && !isTopMid ? 1.0 : 0.0)
+               * (1.0 + 2.0 * CORNER_OFF_Y); // T -> B (corners only)
+
     // SEARCH: parked BELOW the frame, aimed up into the sky — beams
     // rise from the "floor" like searchlights probing the night.
     float px = SEARCH_X;
     float py = SEARCH_Y;
 
     // pick per preset (no dynamic indexing — ternary chains)
-    float sx = u_source < 0.5 ? wx : (u_source < 1.5 ? cx : px);
-    float sy = u_source < 0.5 ? wy : (u_source < 1.5 ? cy : py);
+    float sx = u_source < 0.5 ? wx
+             : (u_source < 1.5 ? cx
+             : (u_source < 2.5 ? px : pinX));
+    float sy = u_source < 0.5 ? wy
+             : (u_source < 1.5 ? cy
+             : (u_source < 2.5 ? py : pinY));
 
     // ---- hue hop every ~18s (original machinery; recolor base added)
     float h0 = hash11(seg + u_seed * 0.001);
@@ -396,7 +427,7 @@ void main() {
     // R RESPONSE scales the audio-driven components
     float nl = BEAM_BASE + u_s[2] * BEAM_PARAM;
     // SEARCH narrows the fan so it reads as one broad beam head
-    nl *= (u_source > 1.5 ? FAN_NARROW : 1.0);
+    nl *= (u_source > 1.5 && u_source < 2.5 ? FAN_NARROW : 1.0);
     // SEARCH: panning head — bias the sweep toward the pan angle so
     // beams swing side to side around the UPWARD aim (+pi/2).
     // Pseudo-3D: the head also drifts sideways with height (parallax),
@@ -411,7 +442,10 @@ void main() {
     // drift scaled by the vertical distance from the source
     float parallaxX = SEARCH_PARALLAX
                     * sin(t * SEARCH_SWEEP_HZ * 6.2831 + 1.1);
-    float sweepBias = u_source > 1.5
+    // SEARCH-only behaviors: panning sweep bias + searchlight beam
+    // softening. Static corner pins keep the WANDER-style fan.
+    bool isSearch = u_source > 1.5 && u_source < 2.5;
+    float sweepBias = isSearch
                     ? (da - pan) + parallaxX * (uv.y - sy)
                     : da;
     float sweepRateA = (SWEEP_A + SWEEP_A_GAIN * u_ch[3] * u_resp);
@@ -431,7 +465,7 @@ void main() {
                                     + uv.x * 2.0));
         // soften beams in haze mode ( SEARCH gets the soft-shaft look,
         // other modes keep sharper beams but still fade with height)
-        float beamPow = u_source > 1.5 ? 7.0 : LASER_POW;
+        float beamPow = isSearch ? 7.0 : LASER_POW;
         laser = pow(max(sweep, 0.0), beamPow)
               + pow(max(sweep2, 0.0), beamPow);
         laserGain += exp(-abs(sweepBias) * 2.5)

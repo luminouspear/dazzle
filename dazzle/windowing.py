@@ -1071,6 +1071,30 @@ def create_window(app):
         wpos = (int(wpos[0]), int(wpos[1]))
     except (TypeError, ValueError, IndexError):
         wpos = DEFAULT_WINDOW_POS
+    # GRID WINDOW SIZING (dan, 2026-12-16): every grid window — master
+    # (ordinal 1) and each display child — is born the SIZE OF ITS
+    # ASSIGNED MONITOR. Opening with the saved window_size (which can
+    # be a 5120x2160 leftover from a fullscreen session on another
+    # display) and squeezing it onto a 2560x1440 monitor leaves
+    # pyglet's GL VIEW stale-sized — the observed 'view client
+    # 5120x2160 on DISPLAY1 (2560x1440)' fullscreen glitch.
+    try:
+        _ord = None
+        if os.environ.get("DAZZLE_GRID_MASTER") == "1":
+            _ord = 1
+        else:
+            from .roles import display_ordinal as _disp_ord0
+            _ord = _disp_ord0()
+        if IS_WIN and _ord:
+            _ents = _win32_monitors()
+            if 1 <= _ord <= len(_ents):
+                _r = _rect_of(_ents[_ord - 1])
+                wsize = (int(_r.right - _r.left),
+                         int(_r.bottom - _r.top))
+                print("[diag] grid window sized to ordinal %d "
+                      "monitor: %r" % (_ord, wsize), flush=True)
+    except Exception as _e:
+        print("[diag] grid window sizing failed: %s" % _e, flush=True)
 
     restored_fullscreen = bool(app.settings.get("fullscreen", False))
     target_monitor = app.settings.get("monitor", None)
@@ -1208,12 +1232,17 @@ def create_window(app):
                     print("[display %d] resolved via pyglet: %r"
                           % (_ord, rc), flush=True)
             if rc is not None:
+                # READY-GATE PLACEMENT (dan, 2026-12-16): the child
+                # window is positioned (NOT fullscreened) on its
+                # assigned rect here; fullscreen happens later via the
+                # shared ready-frame gate -> fullscreen_on_current, the
+                # same path as the master. No per-child fullscreen code.
                 app._child_fullscreen_rect = rc
                 try:
                     import pyglet as _pg
                     _pg.clock.schedule_once(
-                        lambda dt: _apply_child_fullscreen(app, rc), 0.8)
-                    print("[display %d] scheduled fullscreen on %r"
+                        lambda dt: _apply_child_placement(app, rc), 0.8)
+                    print("[display %d] scheduled placement on %r"
                           % (_ord, rc), flush=True)
                 except Exception as e:
                     print("[display %d] schedule failed: %s"
@@ -1476,14 +1505,14 @@ def _dpi_scaled_rect(rc):
     return tuple(rc)
 
 
-def _apply_child_fullscreen(app, rect):
-    """Cover the child's ASSIGNED monitor with a borderless window
-    (dan, 2026-12-15). Deferred from create_window (window must exist
-    and be mapped first). Windows: win32 style flip + MoveWindow —
-    the same proven primitives fullscreen_on_current uses, but pointed
-    at an EXPLICIT rect instead of MonitorFromWindow (the child must
-    go where the supervisor SENT it, not where the OS thinks it is).
-    Other platforms: pyglet set_location + resize over the screen."""
+def _apply_child_placement(app, rect):
+    """Position a display-child window ON its assigned monitor rect
+    (dan, 2026-12-16) — WINDOWED, never fullscreened. Deferred from
+    create_window (window must exist and be mapped first). The window
+    proves itself rendering in place; the ready-frame gate in render()
+    then fullscreens it through the ONE canonical path
+    (fullscreen_on_current) if that monitor was fullscreen at last
+    close. Spawn and rebuild use this identical path."""
     win = getattr(app, "win", None)
     if win is None:
         return
@@ -1492,38 +1521,19 @@ def _apply_child_fullscreen(app, rect):
         if IS_WIN:
             hwnd = getattr(win, "_hwnd", None)
             if hwnd is not None:
-                from pyglet.libs.win32.constants import \
-                    WS_POPUP, WS_VISIBLE
-                # SAVE PRE-MOVE STATE so a later fullscreen_on_current
-                # on this child can restore windowed mode without
-                # pyglet's set_fullscreen (which crashes children).
+                # SIZE the client to the monitor rect (child windows are
+                # born monitor-sized already; re-assert) and MOVE so the
+                # client lands on the rect origin. Windowed style kept.
                 try:
-                    app._child_fs_restore = {
-                        "style": _window_style(hwnd),
-                        "rect": (x, y, w, h),
-                    }
+                    user32 = _user32()
+                    user32.SetWindowPos(
+                        hwnd, 0, int(x), int(y), int(w), int(h),
+                        SWP_NOZORDER)
                 except Exception:
-                    app._child_fs_restore = None
-                _set_style(hwnd, WS_POPUP | WS_VISIBLE)
-                _force_cover(hwnd,
-                             type("R", (), {"left": x, "top": y,
-                                            "right": x + w,
-                                            "bottom": y + h})())
-                # GL-VIEW SIZE SYNC (dan, 2026-12-15): without this the
-                # OS window covers the monitor but pyglet keeps the OLD
-                # windowed client size and the scene renders small in
-                # the corner (screenshot evidence). This is the exact
-                # sequence the manual fullscreen path needed.
+                    pass
                 _sync_pyglet_size(win, max(320, w), max(240, h))
-                _force_cover(hwnd,
-                             type("R", (), {"left": x, "top": y,
-                                            "right": x + w,
-                                            "bottom": y + h})())
-                _sync_pyglet_size(win, max(320, w), max(240, h))
-                win._fullscreen = True
-                _menubar_hide(app, True)
-                print("[display] manual fullscreen applied on rect "
-                      "%r" % (rect,), flush=True)
+                print("[display] placement applied at %r (windowed)"
+                      % ((x, y, w, h),), flush=True)
                 return
         # non-win32 fallback: snap the rect to the SCREEN it lies on
         # (logical pixels) and move + resize over it. (Monitor-menu
@@ -1547,14 +1557,10 @@ def _apply_child_fullscreen(app, rect):
             print("[display] snap-to-screen failed, direct move: %s" % e)
             win.set_location(x, y)
             win.set_size(w, h)
-        try:
-            win._fullscreen = True
-        except Exception:
-            pass
-        _menubar_hide(app, True)
-        print("[display] moved onto rect %r" % (rect,), flush=True)
+        print("[display] moved onto rect %r (windowed)" % (rect,),
+              flush=True)
     except Exception as e:
-        print("[display] fullscreen apply failed: %s" % e, flush=True)
+        print("[display] placement failed: %s" % e, flush=True)
 
 
 
@@ -1567,8 +1573,8 @@ def fullscreen_on_current(app):
     mixed-DPI. Windowed geometry is saved on entry and restored
     (deferred, re-clamped) on exit.
 
-    DISPLAY CHILD SAFETY (dan, 2026-12-15): a child placed by
-    _apply_child_fullscreen has NO pyglet fullscreen state, so
+    DISPLAY CHILD SAFETY (dan, 2026-12-16): a child positioned by
+    _apply_child_placement starts with NO pyglet fullscreen state, so
     pyglet's set_fullscreen(False) crashed it ("cannot unpack
     non-iterable NoneType: _windowed_size", observed on both children
     when clicking a child window). For children we restore the exact
@@ -1592,7 +1598,7 @@ def fullscreen_on_current(app):
             _menubar_hide(app, False)
             print("[display] exited child fullscreen to %dx%d@%d,%d"
                   % (w, h, x, y), flush=True)
-            persist_state(app)
+            grid_record_fullscreen(app)
             return
     win = app.win
     hwnd = getattr(win, "_hwnd", None)
@@ -1707,7 +1713,10 @@ def fullscreen_on_current(app):
         _menubar_hide(app, False)
         app.win_geom["monitor"] = current_monitor_name(app)
 
-    persist_state(app)
+    # PER-MONITOR FS RECORD (dan, 2026-12-16): every transition records
+    # this monitor's state in the grid_fullscreen map (children report
+    # to the master over IPC instead of writing settings).
+    grid_record_fullscreen(app)
 
 def _restore_windowed(app, hwnd, st):
     """Deferred windowed-geometry restore after leaving manual
@@ -1858,10 +1867,21 @@ def persist_state(app, final=False):
     """Snapshot window geometry, monitor, mirrors, HUD flag, last
     visualization and channel amounts into settings.json.
 
+    DISPLAY CHILDREN NEVER WRITE (dan, 2026-12-16): the sole-writer
+    guard used to live only on App.persist_state, but load_index and
+    config-apply call THIS module function directly — so every child
+    wrote settings.json on every scene switch, racing the master and
+    poisoning it with the child's geometry (observed: a 5120x2160
+    window_size saved by a child fullscreened on a 5K monitor; the
+    master then restored that size and the GL view mismatched its
+    2560x1440 monitor — the fullscreen glitch).
+
     Exit-safe: on final=True the pyglet window may already be
     destroyed (live reads return [0,0]/''), so the reconciler-tracked
     win_geom state is used instead. Mid-session persists still read
     live values (authoritative at that moment)."""
+    if getattr(app, "display_child", None) is not None:
+        return
     try:
         g = app.win_geom
         if final:
@@ -2243,6 +2263,64 @@ def _load_png_rgba(path):
         out[y * stride:(y + 1) * stride] = row
         prev = row
     return bytes(out), w, h
+
+
+def grid_ready_fullscreen(app):
+    """READY-FRAME FULLSCREEN (dan, 2026-12-16): called once per window
+    after ~5 successfully presented frames. Fullscreens THIS window via
+    the ONE canonical path (fullscreen_on_current) — but only when the
+    monitor it sits on was fullscreen at last close. Windows never
+    launch into fullscreen anymore; they prove themselves windowed
+    first. The per-monitor fullscreen state lives in settings under
+    'grid_fullscreen': {ordinal: true/false}, maintained by the master
+    (children report via IPC; they can't persist)."""
+    try:
+        from .roles import display_ordinal
+        ord_ = display_ordinal() or 0
+        if not ord_ and os.environ.get("DAZZLE_GRID_MASTER") == "1":
+            ord_ = 1
+        if not ord_:
+            # non-grid window: legacy behavior — the saved flat flag
+            if app.settings.get("fullscreen", False):
+                fullscreen_on_current(app)
+            return
+        want = _grid_fullscreen_map(app).get(ord_, False)
+        print("[grid] ready-fullscreen ordinal %d -> %s"
+              % (ord_, "fullscreen" if want else "windowed"), flush=True)
+        if want:
+            fullscreen_on_current(app)
+    except Exception as e:
+        print("[grid] ready-fullscreen failed: %s" % e, flush=True)
+
+
+def _grid_fullscreen_map(app):
+    m = app.settings.get("grid_fullscreen")
+    return m if isinstance(m, dict) else {}
+
+
+def grid_record_fullscreen(app):
+    """Record THIS window's current fullscreen state into the
+    per-monitor map. Master: writes the map into settings.json (children
+    call this locally and report over IPC instead). Fires on every
+    fullscreen transition — see fullscreen_on_current / child 'fs'
+    report handler."""
+    try:
+        from .roles import display_ordinal, is_display
+        ord_ = display_ordinal() or 0
+        if not ord_ and os.environ.get("DAZZLE_GRID_MASTER") == "1":
+            ord_ = 1
+        if not ord_:
+            # non-grid: keep the legacy flat flag meaningful
+            app.settings["fullscreen"] = is_fullscreen(app)
+            return
+        m = _grid_fullscreen_map(app)
+        m[str(ord_) if not isinstance(ord_, int) else ord_] = \
+            bool(is_fullscreen(app))
+        app.settings["grid_fullscreen"] = m
+        if not is_display():
+            persist_state(app)
+    except Exception as e:
+        print("[grid] record fullscreen failed: %s" % e, flush=True)
 
 
 def force_kill_display_children():

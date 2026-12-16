@@ -50,6 +50,8 @@ class DisplayChild(object):
         # PER-MONITOR AUTORANDOM (dan, 2026-12-16): True = this display
         # opted OUT of coordinated auto-hops (M menu A / child local A).
         self._auto_out = False
+        # GRID SEED SYNC: master's seed stashed before a scene switch
+        self._pending_seed = None
 
     # ------------- channel -------------
 
@@ -94,13 +96,15 @@ class DisplayChild(object):
                 pass
         elif t == "state":
             scene = msg.get("scene")
-            if scene:
-                self._switch_scene(scene)
             # FULL-FIDELITY SYNC (dan, 2026-12-16): apply the master's
             # config snapshot (QWERTY indices/overrides/filter/clock)
             # so a synced child renders IDENTICALLY to the master —
             # the old scene-name-only packet left children on scene
             # defaults (the '2+3 twin, master different' symptom).
+            # Seed TOO: _switch_scene used load_index(reseed=True) so
+            # every child rolled a fresh random seed — screens rendered
+            # the same scene 'in different ways'. The master's seed is
+            # stashed BEFORE the switch; _switch_scene respects it.
             cfg = msg.get("config")
             if isinstance(cfg, dict):
                 try:
@@ -109,6 +113,13 @@ class DisplayChild(object):
                 except Exception as e:
                     print("[display %d] config apply failed: %s"
                           % (self.display, e), flush=True)
+            seed = cfg.get("seed") if isinstance(cfg, dict) else None
+            if isinstance(seed, int) and seed > 0:
+                self._pending_seed = seed
+            if scene:
+                self._switch_scene(scene)
+            if isinstance(seed, int) and seed > 0:
+                self.app.seed = seed
             self._have_state = True
         elif t == "auto":
             # PER-MONITOR AUTORANDOM (dan, 2026-12-16): supervisor
@@ -175,7 +186,17 @@ class DisplayChild(object):
         for i, (path, _) in enumerate(lib.files):
             if _os.path.basename(path) == base:
                 try:
-                    self.app.load_index(i, reseed=True)
+                    # GRID SEED SYNC (dan, 2026-12-16): a stashed master
+                    # seed (set just before the switch by the state
+                    # handler) overrides the random reseed so synced
+                    # screens render identically.
+                    pend = getattr(self, "_pending_seed", None)
+                    if isinstance(pend, int) and pend > 0:
+                        self.app.load_index(i, reseed=False)
+                        self.app.seed = pend
+                        self._pending_seed = None
+                    else:
+                        self.app.load_index(i, reseed=True)
                     return
                 except Exception:
                     return
@@ -195,6 +216,10 @@ class DisplayChild(object):
             return
         scene, params, at = pend
         if time.time() >= at - SCENE_SWITCH_EPS:
+            # seed sync: nothing stashed for diverge hops — the
+            # diversified display SHOULD look different anyway, so a
+            # fresh reseed is correct here. Clear and switch.
+            self._pending_seed = None
             self._switch_scene(scene)
             self._pending_transition = None
 
@@ -262,6 +287,19 @@ class DisplayChild(object):
         now = time.monotonic()
         if now - self._last_hb_tx >= HB_INTERVAL_S:
             self._last_hb_tx = now
+            # FS REPORT RIDES THE HEARTBEAT (dan, 2026-12-16): children
+            # never write settings.json; the heartbeat carries this
+            # display's fullscreen state so the MASTER can maintain
+            # the per-monitor 'grid_fullscreen' map that drives the
+            # ready-frame auto-fullscreen at next launch/rebuild.
+            try:
+                from .windowing import is_fullscreen
+                fs_now = bool(is_fullscreen(self.app))
+            except Exception:
+                fs_now = False
+            if fs_now != getattr(self, "_fs_reported", None):
+                self._fs_reported = fs_now
             self.client.send({"t": "hb", "fps":
                               round(getattr(self.app, "fps_smooth", 0.0),
-                                    1)})
+                                    1),
+                              "fs": fs_now})

@@ -98,6 +98,7 @@ class _DisplayClient(object):
         self.display = display_ordinal
         self.last_hb = time.monotonic()
         self.spawned_at = time.monotonic()
+        self.fs = False            # latest heartbeat fullscreen report
 
     def send(self, obj):
         try:
@@ -146,6 +147,10 @@ class Supervisor(object):
         self._auto_out = set()          # ordinals opted out of autorandom
         self._auto_pins = set()         # pins created by opt-out (vs C-key)
         self._master_config = None      # last master config snapshot
+        # FS REPORT QUEUE (dan, 2026-12-16): (ordinal, fs_bool) tuples
+        # drained by the master's render loop to maintain the
+        # per-monitor grid_fullscreen persistence map.
+        self._fs_updates = []
         self._main_ord = 1              # designated main (menu SHIFT)
 
     # ---------------- lifecycle ----------------
@@ -453,6 +458,13 @@ class Supervisor(object):
                 t = msg.get("t")
                 if t == "hb":
                     c.last_hb = time.monotonic()
+                    # FS REPORT (dan, 2026-12-16): child fullscreen
+                    # state rides the heartbeat; stored for the master
+                    # to fold into the per-monitor grid_fullscreen map
+                    # (children can't write settings themselves).
+                    if "fs" in msg:
+                        c.fs = bool(msg.get("fs"))
+                        self._fs_updates.append((d, c.fs))
                 elif t == "cmd":
                     self._handle_command(d, msg)
                 elif t == "bye":

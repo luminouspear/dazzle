@@ -38,6 +38,16 @@ def load_scene_settings():
 
 
 def save_scene_settings(data):
+    # SOLE-WRITER GUARD (dan, 2026-12-16): display children must never
+    # write scene_settings.json (same rationale as persist_state's
+    # guard — children were saving clock/per-monitor state on every
+    # config apply, racing the master).
+    try:
+        from .roles import is_display
+        if is_display():
+            return
+    except Exception:
+        pass
     try:
         with open(SCENE_SETTINGS_PATH, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, sort_keys=True)

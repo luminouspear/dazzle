@@ -517,14 +517,12 @@ class App:
             self.welcome_modal = None
         self.apply_fps_limit()
         self.perf = PerfManager(self)
-        
-        if self.restored_fullscreen:
-            # Enter fullscreen via the MANUAL WS_POPUP path, after the
-            # deferred startup move has landed on the remembered monitor.
-            # pyglet's set_fullscreen is broken here (frozen GL buffer,
-            # corner clip) and is never used by this codebase.
-            pyglet.clock.schedule_once(
-                lambda dt: fullscreen_on_current(self), 1.2)
+
+        # READY-FRAME FULLSCREEN (dan, 2026-12-16): no timed fullscreen
+        # here. The window launches WINDOWED on its monitor; render()'s
+        # ready gate fires after ~5 presented frames and fullscreens
+        # through the ONE canonical path (fullscreen_on_current) if
+        # that monitor was fullscreen at last close.
     # ------------- scene & program helpers -------------
     def current_scene_obj(self):
         sid = self.vis.get("scene")
@@ -1281,6 +1279,24 @@ class App:
         # clock and broadcasts scene changes (coordination, 2026-12-15)
         if not _is_child:
             self._auto_tick(data, now)
+        # FS REPORT DRAIN (dan, 2026-12-16): fold child fullscreen
+        # reports (ridden on heartbeats) into the per-monitor
+        # grid_fullscreen map in settings.json — the same map the
+        # ready-frame gate reads at next launch/rebuild.
+        if not _is_child:
+            sup = getattr(self, "supervisor", None)
+            if sup is not None and getattr(sup, "_fs_updates", None):
+                try:
+                    m = dict(self.settings.get("grid_fullscreen")
+                             or {})
+                    for d, fs in list(sup._fs_updates):
+                        m[str(d)] = bool(fs)
+                    sup._fs_updates = []
+                    self.settings["grid_fullscreen"] = m
+                    self.persist_state()
+                except Exception as e:
+                    print("[grid] fs map update failed: %s" % e,
+                          flush=True)
         # GRID STATE SYNC: when the master's current scene changes,
         # push it to every child so all screens flip together.
         if not _is_child:
@@ -1574,6 +1590,26 @@ class App:
                     bx, by, bw, bh, (255, 255, 255, 230)).draw()
         # ---- mirror windows: expose the presented frame ----
         self.last_present_tex = present_fbo.color_attachments[0]
+        # READY-FRAME FULLSCREEN GATE (dan, 2026-12-16): grid windows
+        # are born WINDOWED on their assigned monitor and only enter
+        # fullscreen after this window has PRESENTED several successful
+        # frames — proving it renders dazzle properly in place. The
+        # fullscreen itself goes through the ONE canonical path
+        # (fullscreen_on_current, same as F11), only when that monitor
+        # was fullscreen at last close. No window is ever born into
+        # fullscreen; the launch-into-fullscreen bug class (stale GL
+        # view sizes, wrong-monitor fullscreen) is structurally gone.
+        if not getattr(self, "_grid_fs_gate_done", False):
+            n = getattr(self, "_grid_fs_frames", 0) + 1
+            self._grid_fs_frames = n
+            if n >= 5:
+                self._grid_fs_gate_done = True
+                try:
+                    from .windowing import grid_ready_fullscreen
+                    grid_ready_fullscreen(self)
+                except Exception as e:
+                    print("[grid] ready-fullscreen failed: %s"
+                          % e, flush=True)
         # first frame drawn: schedule the splash dismissal — the logo
         # stays up for 3 seconds AFTER launch, then goes away.
         if not getattr(self, "_splash_done", False):

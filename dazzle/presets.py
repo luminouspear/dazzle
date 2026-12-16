@@ -69,6 +69,11 @@ def snapshot_config(app, with_scene=False):
         "overrides": [round(o, 4) if isinstance(o, (int, float))
                       else None for o in app.overrides],
         "filter": int(app.filter_index),
+        # GRID SYNC (dan, 2026-12-16): the random seed rides along so
+        # synced children render IDENTICALLY (reseed=True on the child
+        # gave each screen its own seed — 'two matching in different
+        # ways' symptom).
+        "seed": int(getattr(app, "seed", 0)),
     }
     if with_scene:
         sid = app.vis.get("scene")

@@ -1736,6 +1736,31 @@ def _restore_windowed(app, hwnd, st):
         if cur != entry[1]:
             pos = _clamp_into_rect((max(320, int(w)), max(240, int(h))),
                                    pos, rc)
+    # FRAME-RATCHET FIX (dan, 2026-12-16): st["size"] was captured
+    # while WS_POPUP, where client == outer == the monitor rect.
+    # Re-applying it to the restored OVERLAPPEDWINDOW adds the frame
+    # inset AGAIN — every fullscreen exit grew the client by one
+    # frame (+16x+39 observed: 2560x1440 -> 2576x1479 -> 2592x1518 ->
+    # ...) until the title bar/border sat off-screen ("Etch has no
+    # window border") and the repeated fs-toggle churn tripped
+    # frame-time stalls. Clamp the saved size to the monitor rect
+    # minus the measured frame, and write the clamped value BACK into
+    # st["size"] so the caller's _sync_pyglet_size(st["size"]) and
+    # any persist see the sane size too (mutating st breaks the
+    # ratchet permanently).
+    try:
+        off_l, off_t = _PENDING_OFFSET
+        if entry is not None:
+            _maxw = max(320, (rc.right - rc.left) - 2 * off_l)
+            _maxh = max(240, (rc.bottom - rc.top) - 2 * off_t)
+        else:
+            _maxw = max(320, int(w))
+            _maxh = max(240, int(h))
+        w = min(max(320, int(w)), _maxw)
+        h = min(max(240, int(h)), _maxh)
+        st["size"] = [w, h]
+    except Exception:
+        pass
     try:
         app.win.set_size(max(320, int(w)), max(240, int(h)))
     except Exception:

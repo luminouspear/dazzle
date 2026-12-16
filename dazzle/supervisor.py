@@ -810,7 +810,7 @@ class Supervisor(object):
         if d is None or d < 2:
             return False
         if on:
-            self._auto_out.pop(d, None)
+            self._auto_out.discard(d)
             # if the pin came from an opt-OUT, remove the temporary
             # scene override so the display rejoins sync cleanly (a
             # manual C-key override is kept — X clears it)

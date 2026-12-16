@@ -29,7 +29,6 @@ from ..base import Scene
 
 import math
 import random
-from collections import deque
 
 import moderngl
 import numpy as np
@@ -38,6 +37,44 @@ NPENS = 60                     # max pens (LINES option caps the count)
 HIST_MAX = 5400                # history samples per pen (30 Hz => 180 s)
 DRAW_STEP = 1.0 / 30.0
 HIST_TELEPORT = 0.15
+
+
+class _HistRing:
+    """Preallocated per-pen history ring buffer.
+
+    Replaces the old tuple deque: no per-sample Python objects, no
+    GC pressure over multi-hour soaks. Holds up to HIST_MAX samples
+    of (time, x, y) in three numpy columns; oldest are overwritten
+    ring-style, which is fine because consumers only read the newest
+    samples back to `drawn_t`.
+    """
+    __slots__ = ("t", "x", "y", "n", "cap")
+
+    def __init__(self, t0, x0, y0, cap=HIST_MAX):
+        self.cap = cap
+        self.t = np.empty(cap, dtype="f8")
+        self.x = np.empty(cap, dtype="f8")
+        self.y = np.empty(cap, dtype="f8")
+        self.n = 1
+        self.t[0], self.x[0], self.y[0] = t0, x0, y0
+
+    def reset(self, t0, x0, y0):
+        self.n = 1
+        self.t[0], self.x[0], self.y[0] = t0, x0, y0
+
+    def append(self, t, x, y):
+        i = self.n if self.n < self.cap else (self.n % self.cap)
+        # once full, index wraps: i = n % cap walks 0,1,2,... over the
+        # oldest entries. n always counts total samples written.
+        self.t[i], self.x[i], self.y[i] = t, x, y
+        self.n += 1
+
+    def last(self):
+        j = (self.n - 1) % self.cap
+        return self.t[j], self.x[j], self.y[j]
+
+    def __len__(self):
+        return self.n
 PERSIST_S = 180.0                # INFINITE trail persistence cap (was:
                                  # unbounded; paper now fades over 3 min)
 
@@ -341,7 +378,7 @@ class EtchScene(Scene):
         p.start_at = now + random.uniform(0.0, START_JITTER)
         p.expire_at = (p.start_at + LIFE_S + FREEZE_S
                        + random.uniform(0.0, DEATH_JITTER))
-        p.hist = deque([(now, p.x, p.y)], maxlen=HIST_MAX)
+        p.hist = _HistRing(now, p.x, p.y)
         p.lx = None              # nothing committed yet
         p.ly = None
         p.drawn_t = now
@@ -452,8 +489,7 @@ class EtchScene(Scene):
                     p.y = random.uniform(0.05, 0.95)
                     p.py = p.y
                     p.band = min(4, int(round((0.9 - p.y) / 0.175)))
-                    p.hist = deque([(now, p.x, p.y)],
-                                   maxlen=HIST_MAX)
+                    p.hist = _HistRing(now, p.x, p.y)
                     p.lx = None          # never draw across the wrap
                     p.ly = None
                 p.y += random.uniform(-jag, jag)
@@ -485,13 +521,13 @@ class EtchScene(Scene):
                 self._move_plotter(p, jag)
 
             h = p.hist
-            hx, hy = h[-1][1], h[-1][2]
+            ht, hx, hy = h.last()
             if abs(p.x - hx) + abs(p.y - hy) > HIST_TELEPORT:
-                p.hist = deque([(now, p.x, p.y)], maxlen=HIST_MAX)
+                p.hist = _HistRing(now, p.x, p.y)
                 p.lx = None          # never draw across teleports
                 p.ly = None
             else:
-                h.append((now, p.x, p.y))
+                h.append(now, p.x, p.y)
 
     def _move_rebound(self, p, jag):
         p.x += math.cos(p.course) * HEAD_SPEED * DRAW_STEP
@@ -681,7 +717,12 @@ class EtchScene(Scene):
             ctx.disable(moderngl.BLEND)
 
         # commit ONLY the new path stretch per pen
-        arr = np.zeros(VERT_FLOATS, dtype="f4")
+        # scratch vertex array is persistent (per scene instance) to
+        # avoid a ~200 KB allocation + tobytes() copy every frame.
+        if not hasattr(self, "_scratch"):
+            self._scratch = np.zeros(VERT_FLOATS, dtype="f4")
+            self._scratch.setflags(write=True)
+        arr = self._scratch
         total = 0
         base = 0
         for p in self.pens:
@@ -693,18 +734,29 @@ class EtchScene(Scene):
             # new stretch: from last committed sample to the current
             # interpolated head. Walk BACKWARD from the newest sample
             # and stop at drawn_t — O(new samples), not O(history).
-            since = []
-            for e in reversed(p.hist):
-                if e[0] <= p.drawn_t:
-                    break
-                since.append(e)
-            if not since:
+            h = p.hist
+            n = h.n
+            cap = h.cap
+            count = min(n, cap)              # newest..oldest available
+            if count <= 0:
                 continue
-            since.reverse()
-            pts_uv = [(e[1], e[2]) for e in since]
-            # connect from the previous committed point if there is one
+            # collect indices newest->oldest, stop at drawn_t
+            idx = []
+            for k in range(count):
+                j = (n - 1 - k) % cap
+                if h.t[j] <= p.drawn_t:
+                    break
+                idx.append(j)
+            if not idx:
+                continue
+            idx.reverse()
+            # forward polyline: prev committed point first, then the
+            # new samples (float() to detach from numpy for speed)
+            pts_uv = []
             if p.lx is not None:
-                pts_uv.insert(0, (p.lx, p.ly))
+                pts_uv.append((p.lx, p.ly))
+            for j in idx:
+                pts_uv.append((h.x[j], h.y[j]))
             # No splines: with 30 Hz samples + miter joins this is
             # already continuous; smoothness comes from R low jag.
             cx = [((x - 0.5) * ext, y - 0.5) for x, y in pts_uv]
@@ -726,10 +778,10 @@ class EtchScene(Scene):
             # record commit point (head = latest sample)
             lx, ly = pts_uv[-1]
             p.lx, p.ly = lx, ly
-            p.drawn_t = since[-1][0]
+            p.drawn_t = h.t[idx[-1]]
 
         if total:
-            gl["buf"].write(arr.tobytes())
+            gl["buf"].write(arr)   # numpy array accepted directly
             ctx.enable(moderngl.BLEND)
             ctx.blend_func = (moderngl.ONE, moderngl.ONE)
             max_eq = getattr(moderngl, "MAX", None)

@@ -33,8 +33,15 @@ def apply_confirmed(app, monitors, sync_scenes):
             from .app import promote_grid_master
             sup = promote_grid_master(app)
         if sup is not None:
-            sup.apply_monitors(monitors)
-            print("[monapply] applied live via supervisor")
+            # REBUILD, NOT DIFF (dan, 2026-12-16): confirm means a
+            # FRESH SESSION — stop every running display child, wipe
+            # session state, respawn per the confirmed config. The old
+            # call (sup.apply_monitors) was the launch-time DIFF path:
+            # it only spawns ordinals missing from its proc table and
+            # never stops existing windows, so a confirm on a running
+            # grid ADDED three more windows instead of restarting.
+            sup.rebuild_session(monitors)
+            print("[monapply] applied live via supervisor (rebuild)")
             return True
         # 2) a display child or remote-supervisor topology: send the
         #    config upstream over the channel for whoever owns

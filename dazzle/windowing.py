@@ -75,13 +75,10 @@ _SPLASH_MAX_SECS = 6.0    # HARD self-dismiss cap (dan, 2026-12-16):
                           # even if the render loop stalls/dismissal
                           # never fires (watchdog, display role, etc.)
 _SPLASH_H = 240            # splash logo height (px); width follows aspect
-_SPLASH_SWAP_RB = True    # pyglet handed us BGRA already on this setup;
-                           # flip to True if the logo renders red/blue-swapped
-
-_SPLASH_FLIP_Y = True   # image arrives flipped: True when the logo
-                         # renders upside-down, False when correct
-_SPLASH_SWAP_RB = True   # red/blue inverted: True swaps R and B,
-                         # False leaves channel order untouched
+# (dan, 2026-12-16) splash decoding is now stdlib-only (_load_png_rgba
+# below): exact RGBA, top-down rows, no per-machine guess flags needed.
+# The old pyglet decode could hand back wrong byte order / broken
+# alpha, which rendered as a BLACK background behind the logo.
 if IS_WIN:
     import ctypes
     from ctypes import wintypes
@@ -2173,6 +2170,65 @@ def toggle_mirror(app, device_name=None):
 
                           # too fast to see the splash at all)
 
+def _load_png_rgba(path):
+    """Decode a PNG to (bytes, w, h) of STRAIGHT RGBA, top-down rows,
+    using only the stdlib (zlib + manual unfilter). Immune to the
+    pyglet decoder's byte-order/alpha quirks that caused the Windows
+    splash to render with a black background."""
+    import struct
+    import zlib as _z
+    with open(path, "rb") as f:
+        raw = f.read()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, idat, w, h, depth, ctype = 8, [], 0, 0, 8, 6
+    while pos < len(raw):
+        ln = struct.unpack(">I", raw[pos:pos + 4])[0]
+        typ = raw[pos + 4:pos + 8]
+        body = raw[pos + 8:pos + 8 + ln]
+        if typ == b"IHDR":
+            w, h, depth, ctype = struct.unpack(">IIBB",
+                                               body[:10])
+        elif typ == b"IDAT":
+            idat.append(body)
+        elif typ == b"IEND":
+            break
+        pos += 12 + ln
+    assert depth == 8 and ctype == 6, \
+        "splash PNG must be 8-bit RGBA (is depth=%d ctype=%d)" \
+        % (depth, ctype)
+    stride = w * 4
+    data = _z.decompress(b"".join(idat))
+    # undo per-row PNG filters
+    out = bytearray(stride * h)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        ft = data[p]; p += 1
+        row = bytearray(data[p:p + stride]); p += stride
+        if ft == 1:      # Sub
+            for i in range(4, stride):
+                row[i] = (row[i] + row[i - 4]) & 0xFF
+        elif ft == 2:    # Up
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ft == 3:    # Average
+            for i in range(stride):
+                a = row[i - 4] if i >= 4 else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ft == 4:    # Paeth
+            for i in range(stride):
+                a = row[i - 4] if i >= 4 else 0
+                b = prev[i]
+                c = prev[i - 4] if i >= 4 else 0
+                pa = abs(b - c); pb = abs(a - c); pc = abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else \
+                     (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    return bytes(out), w, h
+
+
 def splash_show():
     """Show the white dazzle logo as a PER-PIXEL TRANSPARENT splash in
     the primary's bottom-left. Layered window + UpdateLayeredWindow:
@@ -2197,20 +2253,24 @@ def splash_show():
             return
         rc = _rect_of(entry)
 
-        img = pyglet.image.load(SPLASH_PATH)
-        iw, ih = img.width, img.height
-        data = img.get_image_data().get_data("RGBA", iw * 4)
-        arr = bytearray(data)
-        if _SPLASH_SWAP_RB:
-            n = iw * ih
-            for i in range(n):
-                j = i * 4
-                arr[j], arr[j + 2] = arr[j + 2], arr[j]
-        if _SPLASH_FLIP_Y:
-            row = iw * 4
-            rows = [bytes(arr[r * row:(r + 1) * row]) for r in range(ih)]
-            rows.reverse()
-            arr = bytearray(b"".join(rows))
+        # SINGLE-INSTANCE GUARD (dan, 2026-12-16): worker processes
+        # re-execute main.py and each raised their OWN splash at the
+        # same coords (two "[diag] splash shown" lines in the log) —
+        # the survivor then belonged to a worker with no render loop,
+        # so only the 6s self-timer ever dismissed it. A named mutex
+        # makes every later process skip silently.
+        _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        _k32.CreateMutexW(None, False, "dazzle_splash_mutex")
+        if ctypes.get_last_error() == 183:   # ERROR_ALREADY_EXISTS
+            print("[diag] splash skipped (another process owns it)")
+            return
+        logo_rgba, iw, ih = _load_png_rgba(SPLASH_PATH)
+        arr = bytearray(logo_rgba)
+        # NOTE (dan, 2026-12-16): the old pyglet-based decode needed
+        # per-machine _SPLASH_SWAP_RB / _SPLASH_FLIP_Y guess flags and
+        # produced an OPAQUE (black) background when the backend
+        # returned wrong byte order / alpha. The stdlib decoder above
+        # returns exact RGBA, top-down rows, so neither flag applies.
         # UpdateLayeredWindow wants PREMULTIPLIED alpha
         premul = bytearray(len(arr))
         for i in range(iw * ih):

@@ -307,14 +307,6 @@ def on_key(app, symbol, modifiers):
         slot = _SHIFTED_DIGIT_SLOTS.get(symbol) or \
             (10 if symbol == K._0 else symbol - K._1 + 1)
         _handle_digit(app, symbol, modifiers, slot)
-    elif symbol == K.M and not (modifiers & K.MOD_CTRL):
-        # MULTI-MONITOR GRID (2026-12-15): replaces the old mirror
-        # toggle binding (dan: mirror was 'a crude implementation of
-        # what I am trying to do here'). Opens the monitor enumeration
-        # modal; mirrors remain available programmatically.
-        from .monitor_menu import MonitorMenu
-        app.monitor_menu = MonitorMenu(app)
-        return EVENT_HANDLED
     elif symbol == K.SEMICOLON:
         # perf HUD toggle: undocumented debug key
         if modifiers & K.MOD_SHIFT:
@@ -407,6 +399,12 @@ def on_key(app, symbol, modifiers):
         elif action == "auto_scenes":
             if getattr(app, "display_child", None) is None:
                 app.auto_set("scenes")
+        elif action == "monitor_grid":
+            # MULTI-MONITOR GRID: opens the monitor enumeration modal
+            # (registry-driven since 2026-12-16; mirrors remain
+            # available programmatically).
+            from .monitor_menu import MonitorMenu
+            app.monitor_menu = MonitorMenu(app)
         elif action == "decay_down":
             app.decay = max(app.decay - 0.02, 0.5)
         elif action == "decay_up":
@@ -436,8 +434,11 @@ def on_key(app, symbol, modifiers):
                         app.band.sel_band = idx
             elif symbol == K.UP:
                 if scene_obj is not None and getattr(scene_obj, "OPTS", None):
-                    if app.mode_adjust(+1):
-                        app.persist_state()
+                    # UP on selected option: fine-tune if tunable,
+                    # otherwise cycle the discrete values forward.
+                    if not app.mode_adjust(+1):
+                        app.cycle_mode(app.sel_mode, +1)
+                    app.persist_state()
                 elif scene_obj is not None:
                     a = app.channel_amounts[app.sel_channel]
                     app.channel_amounts[app.sel_channel] = \
@@ -447,8 +448,11 @@ def on_key(app, symbol, modifiers):
                     app.band.adjust(+1)
             elif symbol == K.DOWN:
                 if scene_obj is not None and getattr(scene_obj, "OPTS", None):
-                    if app.mode_adjust(-1):
-                        app.persist_state()
+                    # DOWN on selected option: fine-tune if tunable,
+                    # otherwise cycle the discrete values backward.
+                    if not app.mode_adjust(-1):
+                        app.cycle_mode(app.sel_mode, -1)
+                    app.persist_state()
                 elif scene_obj is not None:
                     a = app.channel_amounts[app.sel_channel]
                     app.channel_amounts[app.sel_channel] = \

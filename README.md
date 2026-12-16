@@ -14,6 +14,7 @@ dazzle listens to whatever is currently playing on your machine via audio loopba
 - **Real-time audio reactivity**
 - **Auto-randomizer modes**
 - **Desktop clock support** 
+- **Multi-monitor support** 
 - **Config presets & favorites**
 - **Export/import scene settings**
 - **Per-visualization customization**
@@ -245,6 +246,26 @@ Slot selections persist per scene across launches (`mode_config` in `settings.js
 | --------- | ----------------------------------------------------------- |
 | `TAB`     | Toggle the parameter editor (changes write to the vis JSON) |
 | `ESC`     | Close overlay → leave fullscreen → quit (with confirmation) |
+
+### Multi-monitor
+
+Press `M` to open the monitor menu. One window runs on each enabled monitor; the monitor hosting the interactive window is the **main**.
+
+| Key (in grid) | Action                                                        |
+| ------------- | ------------------------------------------------------------- |
+| Arrow keys    | Select monitor                                                |
+| `Space`       | Enable/disable the selected monitor (main stays on; at least one must stay on) |
+| `Shift`       | Designate the selected monitor as main                        |
+| `S`           | Toggle scene sync — all monitors play the same scene          |
+| `C`           | Send the main window's current scene to the selected monitor (overrides sync) |
+| `X`           | Clear the override; the selected monitor rejoins scene sync   |
+| `A`           | Opt the selected monitor out of / back into coordinated auto-hops |
+| `O`           | Toggle autorandom across the whole grid                        |
+| `W`           | Move the main window onto the selected monitor              |
+| `Enter`       | Confirm changes (press `Enter`/`M` again, or `Esc` to go back) |
+| `Esc`         | Cancel without saving                                         |
+
+Changes apply on confirm: monitors newly enabled get windows, disabled ones close theirs. The scene-sync feed (and per-monitor overrides) persist in `settings.json`.
 
 ## AI Disclosure
 

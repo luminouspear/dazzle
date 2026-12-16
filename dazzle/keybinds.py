@@ -34,6 +34,7 @@ _DEFAULTS = [
     ("fav_next",      "next global favorite",   "EQUAL", "ALT"),
     ("auto_vars",     "auto-random variations", "A",    ""),
     ("auto_scenes",   "auto-random scenes",     "A",    "SHIFT"),
+    ("monitor_grid",  "monitor grid (multi-monitor)", "M", ""),
     ("decay_down",    "trail decay down",       "BRACKETLEFT", ""),
     ("decay_up",      "trail decay up",         "BRACKETRIGHT", ""),
     ("sync_down",     "lyric sync offset -0.5s", "COMMA", ""),
@@ -47,7 +48,7 @@ import json
 _SYM_BY_NAME = {
     "A": 65, "B": 66, "C": 67, "D": 68, "F": 70, "G": 71, "H": 72,
     "K": 75, "L": 76, "V": 86,
-    "N": 78, "S": 83, "F11": 290,
+    "N": 78, "S": 83, "F11": 290, "M": 77,
     "SPACE": 32, "MINUS": 45, "EQUAL": 61, "GRAVE": 96,
     "BRACKETLEFT": 91, "BRACKETRIGHT": 93, "COMMA": 44, "PERIOD": 46,
     "BACKSLASH": 92,

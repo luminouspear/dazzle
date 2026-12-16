@@ -70,6 +70,10 @@ _SPLASH_STATE = None
 _SPLASH_SHOWN_AT = 0.0
 _SPLASH_MIN_SECS = 2.5    # minimum time on screen, even if the app
                           # is ready sooner (launch otherwise happens
+_SPLASH_MAX_SECS = 6.0    # HARD self-dismiss cap (dan, 2026-12-16):
+                          # the splash must never outlive its purpose
+                          # even if the render loop stalls/dismissal
+                          # never fires (watchdog, display role, etc.)
 _SPLASH_H = 240            # splash logo height (px); width follows aspect
 _SPLASH_SWAP_RB = True    # pyglet handed us BGRA already on this setup;
                            # flip to True if the logo renders red/blue-swapped
@@ -2242,8 +2246,29 @@ def splash_show():
         _SPLASH_SHOWN_AT = time.monotonic()
         user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
         _splash_paint()
-        pyglet.clock.schedule_once(lambda dt: _splash_paint(), 0.05)
-        pyglet.clock.schedule_once(lambda dt: _splash_paint(), 0.25)
+        # EARLY-FRAME REPAINTS (dan, 2026-12-16): main.py now calls
+        # splash_show() BEFORE dazzle.app is imported, so pyglet's
+        # clock may not even exist yet and the ULW surface can be
+        # clobbered by window-class erasure until the first paints
+        # below land. Schedule several early repaints (previously 3
+        # spread over 0.25s only) plus a timed self-dismiss fallback
+        # so a render-loop stall can NEVER wedge the logo on screen:
+        # the splash dismisses itself _SPLASH_MAX_SECS after show,
+        # regardless of app state.
+        import pyglet as _pg
+        for _d in (0.0, 0.05, 0.25, 0.6, 1.2):
+            _pg.clock.schedule_once(lambda dt: _splash_paint(), _d)
+        def _self_dismiss(dt):
+            global _SPLASH_HWND, _SPLASH_STATE
+            if _SPLASH_HWND is not None:
+                try:
+                    _user32().DestroyWindow(_SPLASH_HWND)
+                except Exception:
+                    pass
+                _SPLASH_HWND = None
+                _SPLASH_STATE = None
+                print("[diag] splash dismissed (self-timer)")
+        _pg.clock.schedule_once(_self_dismiss, _SPLASH_MAX_SECS)
         print("[diag] splash shown at (%d, %d) %dx%d (logo %dx%d)"
               % (x, y, disp_w, disp_h, iw, ih))
     except Exception as e:
@@ -2357,18 +2382,3 @@ def _splash_paint():
                   % ctypes.windll.kernel32.GetLastError())
     except Exception as e:
         print("[diag] splash paint failed: %s" % e)
-
-
-
-def splash_dismiss():
-    """Close the splash. Called once the master window has drawn its
-    first frame on the remembered monitor. Safe to call anytime."""
-    global _SPLASH_HWND, _SPLASH_STATE
-    if _SPLASH_HWND is not None and IS_WIN:
-        try:
-            _user32().DestroyWindow(_SPLASH_HWND)
-        except Exception:
-            pass
-        print("[diag] splash dismissed")
-    _SPLASH_HWND = None
-    _SPLASH_STATE = None

@@ -25,6 +25,10 @@ PER_MON_KEYS = (
     "last_visualization", "disabled_scenes", "disabled_filters",
     "disabled_fonts", "filter", "show_hud",
     "audio_source", "audio_device",
+    # GRID AUTORANDOM OPT-OUT (dan, 2026-12-16): per-monitor switch.
+    # None inherits the master's auto_random_mode; True/False pin
+    # participaton ON/OFF regardless of the master's mode.
+    "auto_random_mode",
 )
 
 

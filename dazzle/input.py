@@ -395,9 +395,18 @@ def on_key(app, symbol, modifiers):
         elif action == "fav_next":
             app.favorite_step(+1)
         elif action == "auto_vars":
-            app.auto_set("variations")
+            dc = getattr(app, "display_child", None)
+            if dc is not None:
+                # PER-MONITOR AUTORANDOM (dan, 2026-12-16): on a
+                # display child, plain A opts THIS screen out of / back
+                # into the master's coordinated auto-hops (Shift+A on a
+                # child is ignored — the master owns the global mode).
+                dc.toggle_auto_opt()
+            else:
+                app.auto_set("variations")
         elif action == "auto_scenes":
-            app.auto_set("scenes")
+            if getattr(app, "display_child", None) is None:
+                app.auto_set("scenes")
         elif action == "decay_down":
             app.decay = max(app.decay - 0.02, 0.5)
         elif action == "decay_up":

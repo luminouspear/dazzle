@@ -209,6 +209,40 @@ def auto_fire(app, reason, hop_pref=False):
                 app.randomize_config()
     finally:
         app._auto_toasting = False
+        # GRID DIVERGENCE HOOK (dan, 2026-12-16): sync ON -> children
+        # receive the master's scene + config (state broadcast below
+        # already carries both). sync OFF -> each opted-in display
+        # gets its OWN random scene so all screens differ on every
+        # auto change (user answer 1a: 'all different').
+        sup = getattr(app, "supervisor", None)
+        if sup is not None and not getattr(sup, "_sync_scenes", True):
+            try:
+                sup.diverge_hop(
+                    lambda taken: _pick_diverge_scene(app, taken))
+            except Exception as e:
+                print("[grid] diverge hop failed: %s" % e, flush=True)
+
+
+def _pick_diverge_scene(app, taken):
+    """Random scene basename for a diverging display, avoiding scenes
+    already handed to other displays this hop (and the master's)."""
+    from .scenes import SCENE_REGISTRY
+    import json as _json
+    import os as _os
+    enabled = set()
+    for path, _ in app.lib.files:
+        try:
+            with open(path, encoding="utf-8") as f:
+                sid = _json.load(f).get("scene")
+        except (OSError, ValueError):
+            continue
+        if isinstance(sid, str):
+            enabled.add(sid)
+    cur = app.vis.get("scene") if isinstance(
+        app.vis.get("scene"), str) else None
+    pool = [s for s in SCENE_REGISTRY
+            if s in enabled and s not in taken and s != cur]
+    return random.choice(pool) if pool else None
 
 
 def auto_set(app, mode):

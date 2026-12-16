@@ -192,6 +192,11 @@ class MonitorMenu(object):
         _h = random.random()
         self._grad_base = _h                     # shared hue base
         self._phase0 = time.monotonic()          # animation epoch
+        # per-monitor autorandom opt-out state (menu A key). Seeded
+        # from the supervisor's live set when one exists.
+        sup = getattr(app, "supervisor", None)
+        self._auto_out = set(sup.display_auto_out()) \
+            if sup is not None else set()
 
     def _refresh_status(self):
         """Poll the supervisor's per-display liveness/scene snapshot at
@@ -267,6 +272,11 @@ class MonitorMenu(object):
                         pass
         elif symbol == K.S:
             self.sync = not self.sync
+        elif symbol == K.O:
+            # MASTER AUTORANDOM MASTER-SWITCH (dan, 2026-12-16):
+            # toggle the whole grid's autorandom from the menu — same
+            # funnel as the A keybind.
+            self.app.auto_set("scenes")
         elif symbol == K.W:
             # MOVE MASTER WINDOW (monitor-menu wiring, 2026-12-16):
             # reposition the interactive window onto the selected
@@ -287,6 +297,12 @@ class MonitorMenu(object):
         elif symbol == K.X:
             # CLEAR OVERRIDE: the selected monitor rejoins scene sync.
             self._send_scene(self.sel + 1, None)
+        elif symbol == K.A:
+            # PER-MONITOR AUTORANDOM (dan, 2026-12-16): opt the
+            # selected monitor out of / back into coordinated
+            # auto-hops. Opting out pins it to its current scene.
+            self._send_auto(self.sel + 1,
+                            (self.sel + 1) not in self._auto_out)
         elif symbol in (K.ENTER, K.NUM_ENTER, K.M):
             if self._changed():
                 self.phase = "confirm"   # two-step commit
@@ -408,10 +424,39 @@ class MonitorMenu(object):
                             "scene": scene_basename})
                     return
         except Exception as e:
-            print("[monmenu] upstream scene send failed: %s" % e,
+            print("[monmenu] set_display_scene send failed: %s" % e,
                   flush=True)
         self.app.preset_toast(
             "NO SUPERVISOR RUNNING (CONFIRM LAYOUT FIRST)", force=True)
+
+    def _send_auto(self, ordinal, on):
+        """Opt one monitor into / out of coordinated autorandom hops
+        (in-process supervisor or IPC relay). Mirrors _send_scene."""
+        if on:
+            self._auto_out.discard(ordinal)
+        else:
+            self._auto_out.add(ordinal)
+        sup = self._sup()
+        if sup is not None:
+            try:
+                sup.set_display_auto(ordinal, on)
+            except Exception as e:
+                print("[monmenu] set_display_auto failed: %s" % e,
+                      flush=True)
+            return
+        try:
+            from .roles import channel_port
+            port = channel_port()
+            if port:
+                from .ipc import Client
+                c = Client(port=port)
+                c.connect(timeout=1.0)
+                if c.connected:
+                    c.send({"t": "cmd", "op": "set_display_auto",
+                            "display": ordinal, "on": bool(on)})
+        except Exception as e:
+            print("[monmenu] set_display_auto send failed: %s" % e,
+                  flush=True)
 
     # ---------- draw ----------
 
@@ -448,6 +493,12 @@ class MonitorMenu(object):
                 ncols) + self._wrap(
                 "w: move master here   c: send current scene   "
                 "x: clear scene override", ncols) + self._wrap(
+                "a: auto-random for this screen: %s   "
+                "o: autorandom master: %s"
+                % ("ON" if (self.sel + 1) not in self._auto_out
+                   else "OFF",
+                   getattr(self.app, "auto_mode", "off").upper()),
+                ncols) + self._wrap(
                 "s: sync-scenes: %s   enter: save   esc: cancel"
                 % ("ON" if self.sync else "OFF"), ncols)
         # row indices (0 = top of content): footer occupies the LAST

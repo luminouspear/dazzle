@@ -143,6 +143,9 @@ class Supervisor(object):
         self._sync_scenes = bool(self._settings.get("sync_scenes", True))
         self._display_scene = {}        # display_ordinal -> basename or None
         self._alive_seen = set()        # ordinals seen connected this run
+        self._auto_out = set()          # ordinals opted out of autorandom
+        self._auto_pins = set()         # pins created by opt-out (vs C-key)
+        self._master_config = None      # last master config snapshot
         self._main_ord = 1              # designated main (menu SHIFT)
 
     # ---------------- lifecycle ----------------
@@ -260,6 +263,8 @@ class Supervisor(object):
         #    back if its monitor is enabled in the confirmed config.
         self._retired.clear()
         self._display_scene.clear()
+        self._auto_out.clear()
+        self._auto_pins.clear()
         self._alive_seen.clear()
         # 3) fresh children for everything enabled
         self.apply_monitors(mons)
@@ -583,20 +588,30 @@ class Supervisor(object):
 
     def _state_msg(self):
         return {"t": "state", "scene": self._current_scene(),
-                "params": self._current_params()}
+                "params": self._current_params(),
+                "config": self._current_config()}
 
     def _state_msg_for(self, display):
         """State packet for ONE display: its override scene if it has
-        one, else the synced scene (monitor-menu wiring, 2026-12-16)."""
+        one, else the synced scene (monitor-menu wiring, 2026-12-16).
+        Carries the master's FULL config snapshot so a synced child can
+        render identically (the old scene-name-only packet left every
+        child on scene defaults — the '2+3 twin, 1 different' bug)."""
         ov = self._display_scene.get(display)
         return {"t": "state", "scene": ov or self._current_scene(),
-                "params": self._current_params()}
+                "params": self._current_params(),
+                "config": self._current_config()}
 
     def _current_scene(self):
         return getattr(self, "_scene_override", None)
 
     def _current_params(self):
         return {}
+
+    def _current_config(self):
+        """Latest master config snapshot (None until the master feeds
+        one — children fall back to scene defaults as before)."""
+        return getattr(self, "_master_config", None)
 
     def set_sync_scenes(self, sync):
         """Menu 'S' toggle relayed from monapply (live apply)."""
@@ -693,6 +708,16 @@ class Supervisor(object):
                     msg.get("scene"))
             elif op == "set_main":
                 self.set_main_ordinal(msg.get("ordinal"))
+            elif op == "set_display_auto":
+                # PER-MONITOR AUTORANDOM (dan, 2026-12-16): opt a
+                # display out of / back into coordinated auto-hops
+                self.set_display_auto(
+                    msg.get("display"),
+                    bool(msg.get("on", True)))
+            elif op == "master_config":
+                # full-fidelity sync: master posts its snapshot after
+                # every config change; state packets carry it onward
+                self.feed_config(msg.get("config"))
 
     def drain_command(self):
         """Master polls this: the newest forwarded command or None."""
@@ -705,6 +730,36 @@ class Supervisor(object):
             c.send({"t": "transition", "scene": scene, "params": params,
                     "at": at, "reason": reason})
 
+    def diverge_hop(self, pick_scene):
+        """SYNC-OFF DIVERGENCE (dan, 2026-12-16): called by the master
+        when the autorandomizer fires while sync_scenes is OFF. Every
+        participating display (no override, not opted out) gets its
+        OWN random scene, staggered a hair in time so the flips don't
+        look like a machine-gun volley. pick_scene(exclude) -> scene
+        basename, supplied by the master from the scene registry."""
+        at = time.time() + TRANSITION_LEAD_S
+        picked = set()
+        for d, c in list(self.clients.items()):
+            if d in self._auto_out or d in self._display_scene:
+                continue          # opted out or manually pinned: skip
+            sc = None
+            try:
+                sc = pick_scene(picked)
+            except Exception:
+                sc = None
+            if not sc:
+                continue
+            picked.add(sc)
+            # the assignment rides the same override machinery as the
+            # M menu C key, but marked ours so the NEXT opt-back-in
+            # clears it (set_display_auto manages _auto_pins).
+            self._display_scene[d] = sc
+            self._auto_pins.add(d)
+            c.send({"t": "transition", "scene": sc, "params": None,
+                    "at": at, "reason": "AUTO-DIVERGE"})
+        print("[supervisor] diverge hop -> %s" % sorted(picked),
+              flush=True)
+
     def broadcast_state(self, scene, params):
         self._scene_override = scene
         self._params_override = params
@@ -714,10 +769,60 @@ class Supervisor(object):
             # with sync OFF every display keeps whatever it has unless
             # it has no override (then it follows anyway — sync off
             # means 'diverge allowed', not 'freeze everyone').
-            if self._sync_scenes and \
-                    c.display in self._display_scene:
+            # AUTO-PIN EXCLUSION (dan, 2026-12-16): displays diverged
+            # by the auto-hook are pinned regardless of sync state —
+            # the master's next config broadcast must not undo their
+            # assigned scene.
+            if c.display in self._display_scene and \
+                    (self._sync_scenes or c.display in self._auto_pins):
                 continue
-            c.send({"t": "state", "scene": scene, "params": params})
+            c.send({"t": "state", "scene": scene, "params": params,
+                    "config": self._current_config()})
+
+    def feed_config(self, snapshot):
+        """Master's latest config snapshot (scene + indices + overrides
+        + filter + clock) for full-fidelity sync broadcasting. Stored
+        and merged into every subsequent state packet."""
+        try:
+            self._master_config = snapshot if isinstance(snapshot,
+                                                        dict) else None
+        except Exception:
+            pass
+
+    def set_display_auto(self, display, on):
+        """Per-display autorandom participation (M menu X / child
+        opt-outs). False pins that display to its CURRENT scene and
+        skips it in coordinated auto-hops; True rejoins the grid
+        (state re-sent on next broadcast)."""
+        d = display if isinstance(display, int) else None
+        if d is None or d < 2:
+            return False
+        if on:
+            self._auto_out.pop(d, None)
+            # if the pin came from an opt-OUT, remove the temporary
+            # scene override so the display rejoins sync cleanly (a
+            # manual C-key override is kept — X clears it)
+            if d in self._auto_pins:
+                self._auto_pins.discard(d)
+                self._display_scene.pop(d, None)
+        else:
+            # pin: freeze the display at its override (or current
+            # synced) scene — an explicit per-display override achieves
+            # this with the existing state machinery
+            cur = self._display_scene.get(d) or self._current_scene()
+            if cur:
+                self._display_scene[d] = cur
+            self._auto_out.add(d)
+            self._auto_pins.add(d)
+        c = self.clients.get(d)
+        if c is not None:
+            c.send({"t": "auto", "on": bool(on)})
+        print("[supervisor] display %d autorandom %s"
+              % (d, "ON" if on else "OFF (pinned)"), flush=True)
+        return True
+
+    def display_auto_out(self):
+        return set(self._auto_out)
 
 
 def run_supervisor_test():

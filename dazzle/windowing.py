@@ -35,6 +35,7 @@
 import json
 import os
 import sys
+import subprocess
 import time
 
 import argparse
@@ -1136,7 +1137,22 @@ def create_window(app):
             # observed y=31 -> 71). Clamp only stale/off-screen saves.
             cx = wpos[0] + wsize[0] // 2
             cy = wpos[1] + wsize[1] // 2
-            if _entry_contains(entry, cx, cy):
+            # GRID ORDINAL TARGETING TRUMPS SAVED GEOMETRY (dan,
+            # 2026-12-16): in display-grid mode the master MUST sit on
+            # ordinal 1's monitor (its child-assignment contract). The
+            # saved pos could belong to any monitor — trusting it let
+            # a stale save at (2558, 185) land the master on DISPLAY3
+            # (observed: master fullscreened on the WRONG monitor,
+            # one display left without a window). When the target is
+            # grid-ordinal-1, always resolve coordinates INTO that
+            # monitor's rect: center a windowed master there.
+            _grid_master = os.environ.get("DAZZLE_GRID_MASTER") == "1"
+            if _grid_master:
+                fx = rc.left + max(0, ((rc.right - rc.left)
+                                       - wsize[0]) // 2)
+                fy = rc.top + max(0, ((rc.bottom - rc.top)
+                                      - wsize[1]) // 2)
+            elif _entry_contains(entry, cx, cy):
                 fx, fy = int(wpos[0]), int(wpos[1])
             else:
                 fx, fy = _clamp_into_rect(wsize, wpos, rc)
@@ -2227,6 +2243,40 @@ def _load_png_rgba(path):
         out[y * stride:(y + 1) * stride] = row
         prev = row
     return bytes(out), w, h
+
+
+def force_kill_display_children():
+    """LAST-RESORT display-child sweep (dan, 2026-12-16): kill any
+    leftover dazzle display-child PROCESSES by command line, for
+    exit paths that never reach the ordered supervisor stop (forced
+    exit after a wedged render loop, unhandled crash). Windows: CIM
+    query for python processes running main.py as a display child.
+    Never raises; best-effort by design."""
+    if not IS_WIN:
+        return
+    try:
+        ps_cmd = (
+            "Get-CimInstance Win32_Process "
+            "-Filter \"Name='python.exe'\" |"
+            " Where-Object { $_.CommandLine -like '*main.py*' "
+            "-and $_.CommandLine -notlike "
+            "'*--multiprocessing-fork*' } |"
+            " ForEach-Object {"
+            "  $p=$_;"
+            "  $par=Get-CimInstance Win32_Process "
+            "-Filter \"ProcessId=$($p.ParentProcessId)\";"
+            "  if (-not $par) { Stop-Process -Id $p.ProcessId -Force "
+            "-ErrorAction SilentlyContinue; "
+            "Write-Output $p.ProcessId }"
+            " }"
+        )
+        subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive",
+             "-Command", ps_cmd],
+            capture_output=True, text=True, timeout=5.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
 
 
 def splash_show():

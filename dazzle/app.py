@@ -174,7 +174,16 @@ def _interrupt_watchdog(fd):
             print("[exit] force exit requested.", flush=True)
         # last-chance worker cleanup: os._exit skips daemon teardown,
         # so explicitly kill the capture worker and reap orphans here,
-        # exactly as the normal shutdown path does.
+        # exactly as the normal shutdown path does. DISPLAY CHILDREN
+        # TOO (dan, 2026-12-16): the forced-exit path previously only
+        # reaped audio workers — every display child survived (they
+        # outlive channel death by design), stacking python.exe
+        # zombies across launches. Sweep them now, before os._exit.
+        try:
+            from .windowing import force_kill_display_children
+            force_kill_display_children()
+        except Exception:
+            pass
         try:
             from .audio import reap_orphan_workers
             reap_orphan_workers(timeout=3.0)
@@ -1278,8 +1287,16 @@ class App:
             sup = getattr(self, "supervisor", None)
             if sup is not None and self.current_path:
                 _p = os.path.basename(self.current_path)
-                if _p != getattr(self, "_grid_last_scene", None):
-                    self._grid_last_scene = _p
+                # config drift: push the snapshot whenever indices/
+                # overrides/filter change too (not just on scene hops),
+                # so variations-mode rerolls propagate identically
+                try:
+                    _snap = self._snapshot_config(with_scene=True)
+                except Exception:
+                    _snap = None
+                if _snap != getattr(self, "_grid_last_cfg", None):
+                    self._grid_last_cfg = _snap
+                    sup.feed_config(_snap)
                     sup.broadcast_state(_p, None)
         detect_tick(self)
         if getattr(self, "display_child", None) is None:

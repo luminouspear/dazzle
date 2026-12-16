@@ -47,6 +47,9 @@ class DisplayChild(object):
         self._last_hb_tx = 0.0
         self._main_ordinal = 0   # designated main (0 = unknown yet)
         self._disconn_since = None   # orphan-suicide timer (see hb_due)
+        # PER-MONITOR AUTORANDOM (dan, 2026-12-16): True = this display
+        # opted OUT of coordinated auto-hops (M menu A / child local A).
+        self._auto_out = False
 
     # ------------- channel -------------
 
@@ -93,7 +96,27 @@ class DisplayChild(object):
             scene = msg.get("scene")
             if scene:
                 self._switch_scene(scene)
+            # FULL-FIDELITY SYNC (dan, 2026-12-16): apply the master's
+            # config snapshot (QWERTY indices/overrides/filter/clock)
+            # so a synced child renders IDENTICALLY to the master —
+            # the old scene-name-only packet left children on scene
+            # defaults (the '2+3 twin, master different' symptom).
+            cfg = msg.get("config")
+            if isinstance(cfg, dict):
+                try:
+                    from .presets import apply_config
+                    apply_config(self.app, cfg, respect_locks=False)
+                except Exception as e:
+                    print("[display %d] config apply failed: %s"
+                          % (self.display, e), flush=True)
             self._have_state = True
+        elif t == "auto":
+            # PER-MONITOR AUTORANDOM (dan, 2026-12-16): supervisor
+            # confirms this display's participation state.
+            on = bool(msg.get("on", True))
+            self._auto_out = not on
+            print("[display %d] autorandom %s"
+                  % (self.display, "ON" if on else "OFF"), flush=True)
         elif t == "transition":
             sc = msg.get("scene")
             at = msg.get("at")
@@ -113,10 +136,32 @@ class DisplayChild(object):
                 pass
         elif t == "quit":
             raise SystemExit(0)
+        elif t == "opt_auto":
+            # child-local A: the child asks the supervisor to toggle
+            # ITS OWN participation (M-menu parity without the menu)
+            self.toggle_auto_opt()
 
     def is_main_window(self):
         """True if THIS child sits on the designated main monitor."""
         return self._main_ordinal == self.display and self.display > 0
+
+    def toggle_auto_opt(self):
+        """Flip THIS display's autorandom participation and tell the
+        supervisor. Opting OUT pins the display to its current scene
+        locally (the supervisor also records it so coordinated hops
+        skip this ordinal)."""
+        self._auto_out = not self._auto_out
+        try:
+            self.client.send({"t": "cmd", "op": "set_display_auto",
+                              "display": self.display,
+                              "on": not self._auto_out})
+        except Exception:
+            pass
+        if self._auto_out:
+            self._pending_transition = None   # never fire a queued hop
+        print("[display %d] autorandom %s (local toggle)"
+              % (self.display, "OFF" if self._auto_out else "ON"),
+              flush=True)
 
     def _switch_scene(self, scene_path):
         """Switch to a scene by library path. v1 mapping: basename
@@ -139,7 +184,12 @@ class DisplayChild(object):
 
     def tick_transition(self):
         """Fire a pending coordinated transition when its wall-clock
-        instant arrives. Call once per frame."""
+        instant arrives. Call once per frame. A display opted out of
+        autorandom never fires queued hops (its pin message also
+        clears the queue, but belt-and-braces here)."""
+        if self._auto_out:
+            self._pending_transition = None
+            return
         pend = self._pending_transition
         if pend is None:
             return

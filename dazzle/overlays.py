@@ -7,6 +7,7 @@ import os
 import time
 
 import pyglet
+import pyglet.text.layout  # noqa: F401  (TextLayout home; pyglet lazy-loads)
 
 from .constants import (APP_NAME, TEXT_COL, TEXT_DIM, VAL_COL,
                         FRAME_COL)
@@ -14,6 +15,11 @@ from .keybinds import bindings, _DEFAULTS
 from . import clock as clock_mod
 
 MONO = "Sometype Mono"
+# The true bold face of MONO. Quartz ignores weight= for the bundled
+# family (falls back to regular — ink pixels identical), so the bold
+# span in the QWERTY line is addressed by the postscript name of
+# SometypeMono-Bold.ttf (registered by dazzle.fonts at startup).
+MONO_BOLD = "SometypeMono-Bold"
 
 # editor palette mapped to overlay roles
 C_TITLE   = TEXT_COL          # bright text
@@ -93,6 +99,129 @@ def make_label(text="", font_size=11, x=0, y=0, color=C_TITLE,
     return pyglet.text.Label(text, **kwargs)
 
 
+class RichHudLabel:
+    """HUD text label with per-range bold support.
+
+    Backed by a FormattedDocument + TextLayout (pyglet's rich text
+    path) instead of a plain Label, so the QWERTY line can bold only
+    the selected slot pair (scenes.md §12). Exposes exactly the
+    subset of the Label API the HUD code uses: .text, .width,
+    .font_size, .line_height, .content_height, .x, .y, .draw(),
+    .delete(), plus set_text(text, bold_span).
+    """
+
+    def __init__(self, text="", font_size=11, x=0, y=0, color=C_TITLE,
+                 anchor_x="left", anchor_y="center", width=None,
+                 dpi=96):
+        self.font_size = font_size
+        self._x, self._y = x, y
+        self._width = width
+        self._text = text
+        # Colors here are RGB tuples (pyglet Labels accept RGB or RGBA
+        # via their own normalization); pad to RGBA for the document.
+        c = tuple(color) + (255,) * (4 - len(color))
+        self._base_style = {
+            "font_name": MONO, "font_size": font_size, "dpi": dpi,
+            "bold": False, "color": c}
+        self._layout = pyglet.text.layout.TextLayout(
+            self._make_doc(), x=x, y=y, width=width,
+            anchor_x=anchor_x, anchor_y=anchor_y, multiline=True)
+
+    def _make_doc(self):
+        doc = pyglet.text.document.FormattedDocument()
+        doc.text = self._text
+        doc.set_style(0, len(self._text), self._base_style)
+        return doc
+
+    def set_text(self, text, bold_span=None):
+        """Replace the plain text; bold_span is an optional
+        (start, end) character range rendered bold (scenes.md §12)."""
+        if bold_span is None:
+            self.text = text
+            return
+        self._layout.begin_update()
+        try:
+            self._doc = self._make_doc_for(text)
+            if bold_span:
+                # scenes.md §12: bold the selected pair via the true
+                # bold face (postscript name — Quartz ignores the
+                # weight flag for this bundled family).
+                bs = dict(self._base_style)
+                bs["font_name"] = MONO_BOLD
+                bs["bold"] = True
+                self._doc.set_style(bold_span[0], bold_span[1], bs)
+            self._layout.document = self._doc
+            self._text = text
+        finally:
+            self._layout.end_update()
+
+    def _make_doc_for(self, text):
+        doc = pyglet.text.document.FormattedDocument()
+        doc.text = text
+        doc.set_style(0, len(text), self._base_style)
+        return doc
+
+    @property
+    def document(self):
+        return self._layout.document
+
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, value):
+        self._layout.begin_update()
+        try:
+            self._layout.document = self._make_doc_for(value)
+            self._text = value
+        finally:
+            self._layout.end_update()
+
+    @property
+    def width(self):
+        return self._width
+
+    @width.setter
+    def width(self, value):
+        self._width = value
+        self._layout.width = value
+
+    @property
+    def x(self):
+        return self._layout.x
+
+    @x.setter
+    def x(self, value):
+        self._layout.x = value
+
+    @property
+    def y(self):
+        return self._layout.y
+
+    @y.setter
+    def y(self, value):
+        self._layout.y = value
+
+    @property
+    def line_height(self):
+        return getattr(self._layout, "line_height", None)
+
+    @property
+    def content_height(self):
+        return getattr(self._layout, "content_height", None)
+
+    def draw(self):
+        self._layout.draw()
+
+    def delete(self):
+        try:
+            self._layout.delete()
+        except Exception:
+            pass
+        self._layout = None
+
+
 _HUD_BLIT_FRAG = """#version 330 core
 in vec2 v_uv;
 out vec4 frag;
@@ -145,7 +274,10 @@ class Overlays:
         """All persistent labels are created here so set_bold() and
         set_hud_scale() can rebuild them all."""
         sc = get_hud_scale(getattr(self, "_hud_scale_settings", None))
-        self.hud_label = make_label(
+        # Rich label: supports per-range bold for the QWERTY line
+        # (scenes.md §12). Same ctor surface as make_label minus the
+        # unused bold kwarg.
+        self.hud_label = RichHudLabel(
             "", font_size=_hs(11, sc), x=10, y=10, width=1400,
             color=C_TITLE, anchor_y="bottom")
         self.list_rows = []
@@ -254,16 +386,19 @@ class Overlays:
             hook = getattr(scene_obj, "action_slot_label", None)
             if callable(hook):
                 label = hook(slot)
-        cursor = "> " if app.sel_mode == slot else "  "
         locks = getattr(app, "mode_locks", []) or []
         locked = slot < len(locks) and locks[slot]
         letter = letters[slot] if slot < len(letters) else "?"
         if locked:
             letter = "*" + letter
-        return "%s(%s) %s %-11s [ %s ]" % (
-            counter.ljust(7) if counter else " " * 7,
-            letter,
-            cursor.strip(), name, label)
+        # scenes.md §12: "(X/Y) (Q) NAME [ PROPERTY ]" — single spaces;
+        # the counter is padded to 7 chars so the letter column stays
+        # aligned with unselected pairs.
+        parts = []
+        if counter:
+            parts.append(counter.ljust(7))
+        parts.append("(%s) %s [ %s ]" % (letter, name, label))
+        return " ".join(parts)
 
     def draw_clock(self, app):
         """Clock overlay: rebuilds at 1 Hz into its own offscreen
@@ -501,7 +636,7 @@ class Overlays:
                     # the label from scratch so we self-heal next tick
                     try:
                         self.hud_label.delete()
-                        self.hud_label = make_label(
+                        self.hud_label = RichHudLabel(
                             "", font_size=11, x=10, y=10, width=w - 20,
                             color=C_TITLE, anchor_y="bottom")
                     except Exception:
@@ -748,22 +883,26 @@ class Overlays:
         mode_opts = getattr(scene_obj, "OPTS", None) \
             if scene_obj is not None else None
         if not mode_opts:
-            return []
+            return [], None
         import textwrap
         lines = []
         pairs = []
+        sel_pair = None
         for slot in range(len(mode_opts)):
             if slot == app.sel_mode:
-                pairs.append(self._mode_pair_text(app, scene_obj, slot))
+                sel_pair = self._mode_pair_text(app, scene_obj, slot)
+                pairs.append(sel_pair)
             else:
                 pairs.append(self._mode_pair_plain(app, scene_obj, slot))
+        # Tab gaps: 4 spaces between pairs (pyglet has no tab stops;
+        # scenes.md §12).
         # Console-style wrapping: fill each line to the FULL width,
         # break only BETWEEN option pairs (never inside "[ LABEL ]"),
         # and give continuation lines the same usable width as line 1
         # (no continuation indent).
         cur = ""
         for pair in pairs:
-            cand = (cur + "  " + pair) if cur else pair
+            cand = (cur + "    " + pair) if cur else pair
             if len(cand) <= wrap_chars or not cur:
                 cur = cand
             else:
@@ -777,9 +916,18 @@ class Overlays:
                  for w in textwrap.wrap(ln, width=wrap_chars,
                                         break_long_words=False,
                                         break_on_hyphens=False)]
+        # Locate the selected pair in the FINAL wrapped text so the
+        # bold span is correct even after soft-wrapping shifts offsets
+        # (scenes.md §12: only the selected pair is bold).
+        bold_span = None
+        if sel_pair:
+            full = "\n".join(lines)
+            i = full.find(sel_pair)
+            if i >= 0:
+                bold_span = (i, i + len(sel_pair))
         if auto_status is not None:
             lines.append(LEGEND_MODE % auto_status)
-        return lines
+        return lines, bold_span
 
     # ---- channel level rows (legacy EQ block) -----------------------
     def _hud_eq_lines(self, app, vals):
@@ -879,8 +1027,9 @@ class Overlays:
         auto_status = "%s/%.1fs/%s" % (auto_txt, interval, reactive)
 
         # QWERTY/auto-random line: first line after the EQ block.
-        mode_lines = self._hud_mode_lines(app, scene_obj, wrap_chars,
-                                          auto_status)
+        mode_result = self._hud_mode_lines(app, scene_obj, wrap_chars,
+                                           auto_status)
+        mode_lines, bold_span = mode_result
         if mode_lines:
             lines.extend(mode_lines)
         elif show_eq:
@@ -926,18 +1075,15 @@ class Overlays:
         # label, not the label's current .text (reading that back is
         # itself not free, and equality with it is implied by this
         # cache in every code path that reaches here).
+        # Cache key includes the bold span so a selection change (same
+        # visible text is impossible, but a span change with equal
+        # text IS possible when two pairs render identically) still
+        # re-applies the styles.
         _joined = "\n".join(lines)
-        if getattr(self, "_hud_label_text", None) != _joined:
-            self._hud_label_text = _joined
-            self.hud_label.text = _joined
-            # INSTRUMENTATION (leave in, release-safe): a slow HUD
-            # build is the #1 render-stall source on macOS; every
-            # slow build logs once with enough context to diagnose.
-            _dt_build = _t.monotonic() - _t0
-            if _dt_build > 0.05:
-                print("[hud] build %.0fms lines=%d chars=%d w=%d"
-                      % (_dt_build * 1000.0, len(lines), len(_joined),
-                         w), flush=True)
+        _cache_key = (_joined, bold_span)
+        if getattr(self, "_hud_label_text", None) != _cache_key:
+            self._hud_label_text = _cache_key
+            self.hud_label.set_text(_joined, bold_span)
 
     @staticmethod
     def _mode_pair_plain(app, scene_obj, slot):
@@ -965,7 +1111,9 @@ class Overlays:
         letter = letters.get(slot, "?")
         if locked:
             letter = "*" + letter
-        return "(%s) %s [ %s ]" % (letter, name, label)
+        # scenes.md §12: unselected pair — "(W) [ PROPERTY ]", no name,
+        # no counter.
+        return "(%s) [ %s ]" % (letter, label)
 
     # ------------- visualization list -------------
     # ------------- selectable-list popup (scenes/filters/fonts) --------

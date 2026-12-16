@@ -12,7 +12,8 @@
 # CONTROLS (QWERTY):
 #   Q SEGMENTS  — 3 / 5 / 8 / 12 mirror wedges (+ ROTARY variants with
 #                 counter-rotating inner rings)
-#   W RECOLOR   — action: full hue reshuffle + white flash pop
+#   W COLOR     — color family anchor; W key = RECOLOR action (random
+#                 hue reshuffle INSIDE the family + white flash pop)
 #   E MOTION    — GENTLE / FLOW / SWIRL / MAELSTROM: spin + morph speed
 #   R INK       — which ink field drives the pattern (soft blobs /
 #                 strings / rays / lattice) — audibly different shapes
@@ -24,7 +25,8 @@ import random
 
 import pyglet.window.key as K
 
-from .base import Scene
+from .base import (Scene, standard_opts, MODE, COLOR, BACKGROUND,
+                   contextual)
 
 # --- E MOTION: (spin rad/s, morph speed mult) ---
 MOTION_PRESETS = [
@@ -55,24 +57,43 @@ FEEL_PRESETS = [
     (1.3, 1.0, 0.10),  # PSYCH
 ]
 
-OPTS = [
-    {"name": "SEGMENTS",                       # Q
-     "labels": ["3", "5", "8", "12", "8 ROTARY", "12 ROTARY"],
-     "values": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]},
-    {"name": "-", "labels": ["-"], "values": [0.0]},   # W action
-    {"name": "MOTION",                         # E
-     "labels": ["GENTLE", "FLOW", "SWIRL", "MAELSTROM"],
-     "values": [0.0, 1.0, 2.0, 3.0]},
-    {"name": "INK",                            # R
-     "labels": INK_MODES,
-     "values": [0.0, 1.0, 2.0, 3.0]},
-    {"name": "RESPONSE",                       # T
-     "labels": ["CALM", "ALIVE", "HOT", "PSYCH"],
-     "values": [0.0, 1.0, 2.0, 3.0]},
-    {"name": "FEEL",                           # Y
-     "labels": ["SOFT", "CLEAN", "DEEP", "PSYCH"],
-     "values": [0.0, 1.0, 2.0, 3.0]},
-]
+# --- W COLOR: base-hue anchors the W-recolor wheel lands in; the
+# random reshuffle draws near the family so W feels intentional yet
+# varied (scenes.md §12: no slot may render "[ - ]") ---
+COLOR_FAMILIES = ["EMBER", "OCEAN", "NEON", "VIOLET", "GOLD"]
+COLOR_HUES = [0.02, 0.55, 0.80, 0.72, 0.11]
+HUE_SPREAD = 0.12                     # +/- recolor window per family
+
+# --- Q SEGMENTS: mirror count per Q index; index >= ROTARY_FIRST is
+# the counter-rotating inner-ring variant of the same count ---
+SEGMENT_COUNTS = (3.0, 5.0, 8.0, 12.0, 8.0, 12.0)
+ROTARY_FIRST = 4                       # first Q index using ROTARY
+
+# --- CPU-side dynamics (no magic numbers, scenes.md §8) ---
+FLASH_DECAY = 0.88                    # per-frame W-flash multiplier
+SPIN_RMS_GAIN = 1.4                   # audio adds up to +140% spin
+MORPH_RMS_GAIN = 1.8                 # audio adds up to +180% morph
+
+OPTS = standard_opts(
+    MODE("SEGMENTS",
+         ["3", "5", "8", "12", "8 ROTARY", "12 ROTARY"],
+         [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+    # W: color-family selector. K.W REMAINS the recolor ACTION; the
+    # chosen family steers where the random reshuffle lands.
+    color=COLOR("COLOR", COLOR_FAMILIES, COLOR_HUES),
+    background=BACKGROUND("MOTION",
+                          ["GENTLE", "FLOW", "SWIRL", "MAELSTROM"],
+                          [0.0, 1.0, 2.0, 3.0]),
+    # R carries the scene's INK selector under the fixed slot role.
+    responsiveness={"name": "INK", "labels": INK_MODES,
+                   "values": [0.0, 1.0, 2.0, 3.0]},
+    extra4=contextual("RESPONSE",
+                      ["CALM", "ALIVE", "HOT", "PSYCH"],
+                      [0.0, 1.0, 2.0, 3.0]),
+    extra5=contextual("FEEL",
+                      ["SOFT", "CLEAN", "DEEP", "PSYCH"],
+                      [0.0, 1.0, 2.0, 3.0]),
+)
 
 ACTIONS = {K.W: "action_recolor"}
 
@@ -89,7 +110,6 @@ uniform float u_morph;        // accumulated morph phase
 uniform float u_segs;         // mirror segment count (3..12)
 uniform float u_rotary;       // 1.0 = counter-rotating inner ring
 uniform float u_ink;          // ink field selector
-uniform float u_sens;         // response sensitivity
 uniform float u_beat;         // 0..1 beat envelope
 uniform float u_pulse;        // W-press flash pop 0..1
 uniform float u_hue;          // base hue (W recolor target)
@@ -255,7 +275,11 @@ class KaleidoscopeScene(Scene):
         self.scheme = random.random()
 
     def action_recolor(self, app):
-        self.scheme = random.random()
+        # Reshuffle within the W-selected color FAMILY (± spread), so
+        # pressing W feels intentional but still varies press-to-press.
+        family = float(app.mode_value(1))
+        self.scheme = (family + (random.random() * 2.0 - 1.0)
+                       * HUE_SPREAD) % 1.0
         self.white_flash = 1.0
         app.preset_toast("RECOLOR")
 
@@ -275,9 +299,9 @@ class KaleidoscopeScene(Scene):
         rms = float(data.get("rms", 0.0) or 0.0)
         beat = float(data.get("beat", 0.0) or 0.0)
         # audio accelerates the spin and the morph
-        self.angle += dt * spin * (1.0 + 1.4 * rms)
-        self.morph += dt * morph_speed * (1.0 + 1.8 * rms)
-        self.white_flash *= 0.88
+        self.angle += dt * spin * (1.0 + SPIN_RMS_GAIN * rms)
+        self.morph += dt * morph_speed * (1.0 + MORPH_RMS_GAIN * rms)
+        self.white_flash *= FLASH_DECAY
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
@@ -290,9 +314,9 @@ class KaleidoscopeScene(Scene):
         rms = float(data.get("rms", 0.0) or 0.0)
         beat = float(data.get("beat", 0.0) or 0.0)
 
-        qm = int(round(app.mode_value(0))) % 6
-        segs = (3.0, 5.0, 8.0, 12.0, 8.0, 12.0)[qm]
-        rotary = 1.0 if qm >= 4 else 0.0
+        qm = int(round(app.mode_value(0))) % len(SEGMENT_COUNTS)
+        segs = SEGMENT_COUNTS[qm]
+        rotary = 1.0 if qm >= ROTARY_FIRST else 0.0
 
         tm = int(round(app.mode_value(4))) % len(RESPONSE_PRESETS)
         sens, _punch = RESPONSE_PRESETS[tm]
@@ -307,7 +331,6 @@ class KaleidoscopeScene(Scene):
         self._set(prog, "u_segs", segs)
         self._set(prog, "u_rotary", rotary)
         self._set(prog, "u_ink", float(rm))
-        self._set(prog, "u_sens", sens)
         self._set(prog, "u_beat", beat)
         self._set(prog, "u_pulse", self.white_flash)
         self._set(prog, "u_hue", self.scheme)

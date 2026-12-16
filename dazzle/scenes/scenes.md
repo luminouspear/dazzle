@@ -256,3 +256,88 @@ warnings, cycles all slots, persists slot changes across restart, and
   one as a starting skeleton.
 - `dazzle/scenes/base.py` — the contract source of truth: `Scene`,
   `validate()`, the builders, `COMMON_GLSL`, `INTERACT_UNIFORMS`.
+
+---
+
+## 12. HUD QWERTY line — layout spec (NORMATIVE)
+
+This is the exact rendering contract for the QWERTY row of the HUD
+(built by `Overlays._hud_mode_lines` / `_mode_pair_*` in
+`dazzle/overlays.py`). Any code change that affects this line must
+conform to this spec.
+
+### Line format
+
+Selected slot (bolded, shows value counter):
+
+    (X/Y) (Q) NAME [ PROPERTY ]
+
+Unselected slots:
+
+    (W) [ PROPERTY ]
+
+Slots are separated by exactly ONE TAB, emulated as 4 SPACES (pyglet
+layouts have no tab-stop machinery, so a literal tab character must
+NOT be used). Single spaces only inside a pair:
+
+- one space between the counter and the letter parenthetical,
+- one space between the parenthetical and NAME (selected) / bracket
+  (unselected),
+- single spaces inside `[ PROPERTY ]` brackets: `[ ` and ` ]`.
+
+Full example — slot Q selected of 4 values, slot W unselected:
+
+    (2/4) (Q) TWIST [ COIL ]    (W) [ NEON ]
+
+### Style & semantics
+
+- The SELECTED slot's pair text is BOLD; unselected pairs are regular
+  weight. Bold is applied per character range (FormattedDocument /
+  `set_style` path), never as a whole-line or whole-HUD style change.
+- Only the selected pair shows the `(X/Y)` value counter, the NAME,
+  and bolding. Unselected pairs never show a counter or NAME.
+- Locked slots keep the `*` prefix on their letter (e.g. `*Q`) in
+  both selected and unselected pairs.
+- When a full row exceeds the HUD wrap width, wrapping breaks ONLY
+  between pairs (never inside `[ PROPERTY ]` or a counter), exactly
+  as the existing console-style wrapping does; the tab gap is
+  dropped at a break, and continuation lines start with a pair.
+
+### Key semantics (do not change)
+
+- UP / DOWN adjust the VALUE of the selected slot (fine-tune when
+  tunable, else cycle).
+- LEFT / RIGHT move the slot selection.
+- Letter keys Q W E R T Y jump-select/cycle their slot (existing
+  behaviour).
+
+### Revision-pass rule (MANDATORY)
+
+During any revision or cleanup pass over scenes or HUD code:
+
+- If a slot's selection/adjustment keys are not wired per the
+  semantics above, FIX the wiring to match this spec.
+- If the rendered layout of the QWERTY line deviates from the format
+  in this section (wrong separators, counters on unselected pairs,
+  missing bold, literal tabs, spacing drift), FIX the layout to
+  match this spec.
+
+### Empty-slot repair rule (MANDATORY)
+
+When a scene check or evaluation finds a QWERTY slot whose property
+brackets render EMPTY — the placeholder `[ - ]` (an action-only
+placeholder dict, or a label of "-" with no hook) — that is a DEFECT,
+not a feature: every mapped key must show a readable PROPERTY name
+and value. Repair it by giving the slot a real single- or
+multi-value option (name + labels + values, e.g. W COLOR with the
+scene's palette list) or, for genuine action keys, an
+`action_slot_label` hook that returns a descriptive live label (e.g.
+"PRESS=W" for a one-shot action). This applies to ANY slot
+(Q/W/E/R/T/Y), not just W. Do not finish a scene review while any
+slot still renders `[ - ]`.
+
+Note: rendering is implemented with a 4-space tab emulation; if a
+future pyglet version gains real tab-stop support, the emulator may
+be replaced, but the on-screen appearance must remain one tab-stop
+gap per pair separation.
+

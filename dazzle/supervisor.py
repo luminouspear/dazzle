@@ -146,6 +146,11 @@ class Supervisor(object):
         self._alive_seen = set()        # ordinals seen connected this run
         self._auto_out = set()          # ordinals opted out of autorandom
         self._auto_pins = set()         # pins created by opt-out (vs C-key)
+        # RESPAWN FS HINT (dan, 2026-12-16): ordinal -> last-reported
+        # fullscreen flag, stashed at the stall site before the client
+        # record is dropped; consumed by _respawn to build the
+        # DAZZLE_RESPAWN_FS_<ordinal> env override.
+        self._respawn_fs_hint = {}
         self._master_config = None      # last master config snapshot
         # FS REPORT QUEUE (dan, 2026-12-16): (ordinal, fs_bool) tuples
         # drained by the master's render loop to maintain the
@@ -495,6 +500,12 @@ class Supervisor(object):
                         continue
                     print("[supervisor] display %d stalled; dropping"
                           % d)
+                    # STASH FS HINT (dan, 2026-12-16): snapshot the
+                    # last-reported fullscreen state BEFORE
+                    # _drop_client erases the client record — _respawn
+                    # consumes this via _respawn_fs_hint (the live
+                    # client is gone by then).
+                    self._respawn_fs_hint[d] = bool(getattr(c, "fs", False))
                     self._drop_client(d)
                     self._respawn(d)
 
@@ -557,6 +568,29 @@ class Supervisor(object):
         # leak master-mode flags into a display child.
         env.pop("DAZZLE_GRID_MASTER", None)
         env.pop("DAZZLE_GRID_ALL", None)
+        # RESPAWN FS OVERRIDE (dan, 2026-12-16): snapshot the child's
+        # last REPORTED fullscreen state (heartbeats keep c.fs fresh)
+        # and pass it to the replacement via env. Without this the
+        # respawned child consults the persisted grid_fullscreen map,
+        # which can be stale (observed: a WINDOWED child stalled during
+        # a hot-reload storm, the watchdog respawned it, and the gate
+        # fullscreened it from a stale map — "secondary window suddenly
+        # went fullscreen").
+        _prior = self.clients.get(d)
+        if _prior is not None:
+            env["DAZZLE_RESPAWN_FS_%d" % d] = "1" if _prior.fs else "0"
+            print("[supervisor] respawn %d carries fs=%s"
+                  % (d, bool(_prior.fs)), flush=True)
+        else:
+            # WATCHDOG PATH (dan, 2026-12-16): _drop_client already ran
+            # before _respawn on the stall path, so clients.get(d) is
+            # None there — the stall site stashes the pre-death fs
+            # flag in _respawn_fs_hint for us to consume.
+            hint = self._respawn_fs_hint.pop(d, None)
+            if hint is not None:
+                env["DAZZLE_RESPAWN_FS_%d" % d] = "1" if hint else "0"
+                print("[supervisor] respawn %d carries fs=%s (hint)"
+                      % (d, bool(hint)), flush=True)
         argv = roles.child_argv(sys.executable,
                                 os.path.dirname(os.path.dirname(
                                     os.path.abspath(__file__))))

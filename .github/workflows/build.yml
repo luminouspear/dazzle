@@ -258,96 +258,24 @@ jobs:
           name: dazzle-macos
           path: dazzle-*-macos.dmg
 
-  macos-intel:
-    # Same pipeline as the arm64 job, on the last x86_64 macOS runner
-    # image. The venv's pip wheels (numpy/moderngl/etc.) are arch-
-    # specific, so a universal launcher on an Intel user's machine
-    # dies at the first native import ("mach-o file, but is an
-    # incompatible architecture (have 'arm64', need 'x86_64')").
-    # Shipping two DMGs (arm64 + intel) is the fix. NOTE: macos-13 is
-    # a legacy image and will retire eventually; when it does, Intel
-    # support ends unless GitHub provides a successor.
-    if: ${{ github.event_name == 'push' ||
-            inputs.platforms == '' ||
-            contains(inputs.platforms, 'macos') }}
-    runs-on: macos-13
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v5
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.13"
-
-      - name: Stamp version from tag
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF_NAME" == v* ]]; then
-            TAG="${GITHUB_REF_NAME#v}"
-          else
-            TAG="1.0.0.dev"
-          fi
-          echo "APP_VERSION = \"$TAG\"" > dazzle/_version.py
-          cat dazzle/_version.py
-
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-build.txt
-
-      - name: Create project venv (bundle input)
-        run: |
-          python -m venv .venv
-          .venv/bin/pip install -q -r requirements.txt
-
-      - name: Import codesigning certificate
-        if: ${{ github.event_name == 'push' }}
-        env:
-          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
-          KEYCHAIN_PWD: ${{ secrets.KEYCHAIN_PWD }}
-        run: |
-          if [[ -z "$MACOS_CERTIFICATE" ]]; then
-            echo "::warning::MACOS_CERTIFICATE secret not set — build will be ad-hoc signed and NOT notarizable"
-            exit 0
-          fi
-          CERT_PATH=$RUNNER_TEMP/cert.p12
-          KK_PATH=$RUNNER_TEMP/build.keychain-db
-          echo "$MACOS_CERTIFICATE" | base64 --decode > "$CERT_PATH"
-          KK_PWD="${KEYCHAIN_PWD:-$(openssl rand -hex 16)}"
-          security create-keychain -p "$KK_PWD" "$KK_PATH"
-          security set-keychain-settings -lut 21600 "$KK_PATH"
-          security unlock-keychain -p "$KK_PWD" "$KK_PATH"
-          security import "$CERT_PATH" -k "$KK_PATH" \
-            -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: \
-            -k "$KK_PWD" "$KK_PATH"
-          security list-keychain -d user -s "$KK_PATH" \
-            $(security list-keychain -d user | tr -d '"' | tr '\n' ' ')
-
-      - name: Build dazzle.app
-        run: python3 dev/build_mac_bundle.py --clean --skip-smoke
+      - name: Build Intel DMG (cross-assembled on arm64)
+        # GitHub retired the macos-13 (x86_64) runner image, so the
+        # Intel DMG is assembled here: x86_64 Python from python-build-
+        # standalone, x86_64 wheels via pip --platform, per-arch swift
+        # targets. Nothing Intel is executed. Best-effort: a failure
+        # here warns but must not block the arm64 release.
+        run: python3 dev/build_mac_bundle.py --intel || echo "::warning::Intel DMG build failed — release ships arm64 only"
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
-      - name: Rename DMG with release tag
-        run: mv dist/dazzle-macos.dmg "dazzle-${{ github.ref_name }}-macos-intel.dmg"
-
-      - name: Verify notarization
-        run: |
-          if [[ -n "${{ secrets.APPLE_ID }}" ]]; then
-            xcrun stapler validate "dazzle-${{ github.ref_name }}-macos-intel.dmg" \
-              || { echo "::warning::DMG not stapled — check notarization logs above"; exit 0; }
-          fi
-
-      - name: Upload workflow artifact
+      - name: Upload Intel workflow artifact
         uses: actions/upload-artifact@v4
+        if: hashFiles('dist/dazzle-macos-intel.dmg') != ''
         with:
           name: dazzle-macos-intel
-          path: dazzle-*-macos-intel.dmg
+          path: dist/dazzle-macos-intel.dmg
 
   linux:
     if: ${{ github.event_name == 'push' ||
@@ -492,14 +420,13 @@ jobs:
     # 'builds' tag). Platform failures do NOT block the release: a
     # failed platform simply contributes no artifacts, so e.g. a
     # windows-only success yields a windows-only release.
-    needs: [windows, macos, macos-intel, linux]
+    needs: [windows, macos, linux]
     if: >-
       always() &&
       (startsWith(github.ref, 'refs/tags/') ||
        inputs.make_release == true) &&
       !(needs.windows.result == 'failure' &&
         needs.macos.result == 'failure' &&
-        needs.macos-intel.result == 'failure' &&
         needs.linux.result == 'failure')
     runs-on: ubuntu-latest
     steps:

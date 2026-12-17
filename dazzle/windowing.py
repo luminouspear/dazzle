@@ -2309,9 +2309,27 @@ def grid_ready_fullscreen(app):
             if app.settings.get("fullscreen", False):
                 fullscreen_on_current(app)
             return
-        want = _grid_fullscreen_map(app).get(ord_, False)
-        print("[grid] ready-fullscreen ordinal %d -> %s"
-              % (ord_, "fullscreen" if want else "windowed"), flush=True)
+        # RESPAWN FS OVERRIDE (dan, 2026-12-16): a WATCHDOG-respawned
+        # child carries its true pre-death fullscreen state via env
+        # (DAZZLE_RESPAWN_FS_<ordinal>, set by Supervisor._respawn from
+        # the last heartbeat report). It takes priority over the
+        # persisted grid_fullscreen map, which can go stale between a
+        # window state change and the next persist (observed: a
+        # windowed display stall-respawned into fullscreen from a
+        # stale map). Fresh launches / deliberate rebuilds never set
+        # the var, so they keep the map-driven behavior.
+        env_fs = os.environ.get("DAZZLE_RESPAWN_FS_%d" % ord_)
+        if env_fs is not None:
+            want = env_fs == "1"
+            print("[grid] ready-fullscreen ordinal %d -> %s "
+                  "(respawn override)" % (ord_, "fullscreen"
+                                         if want else "windowed"),
+                  flush=True)
+        else:
+            want = _grid_fullscreen_map(app).get(ord_, False)
+            print("[grid] ready-fullscreen ordinal %d -> %s"
+                  % (ord_, "fullscreen" if want else "windowed"),
+                  flush=True)
         if want:
             fullscreen_on_current(app)
     except Exception as e:

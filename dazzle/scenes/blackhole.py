@@ -19,8 +19,9 @@
 #                 close-up) / PHANTOM (teal frame-drag spiral) /
 #                 PRECESS (disk tumbles about its Z axis) /
 #                 QUASAR (face-on spin + colossal energy jets)
-#   W           — action: cycle SOLID <-> GRADIENT color mode,
-#                 choosing randomly within the target mode
+#   W PALETTE   — PLAIN / SINGULARITY / IRIDESCENT; the W key is also
+#                 the RECOLOR action: hue shuffle inside the palette
+#                 (scenes.md §12: no slot may render "[ - ]")
 #   E PULSE     — DIM / NORMAL / BRIGHT / SEARING (brightness; higher
 #                 intensity = tighter, twitchier hole in all looks)
 #   R ROTATE    — LAZY / STEADY / FRENZIED / RELENTLESS
@@ -28,7 +29,8 @@
 #   Y LENS      — WEAK / NORMAL / STRONG / EXTREME
 #
 # NOTE: OPTS is index-aligned to the MODE_KEYS letters (Q=0 W=1 E=2
-# R=3 T=4 Y=5). W is claimed by ACTIONS, so slot 1 is a placeholder.
+# R=3 T=4 Y=5). W selects the PALETTE; the W key is also the RECOLOR
+# action (hue shuffle inside the palette, scenes.md §12).
 import math
 import random
 
@@ -37,12 +39,21 @@ from pyglet.window import key as K
 
 from .base import Scene, COMMON_GLSL
 
+# --- W PALETTE: value = u_scheme (shader thresholds: <0.5 PLAIN,
+# <1.5 SINGULARITY, else IRIDESCENT) ---
+PALETTE_LABELS = ["PLAIN", "SINGULARITY", "IRIDESCENT"]
+PALETTE_VALUES = [0.0, 1.0, 2.0]
+# recolor shuffles the base hue within +/- this window (scenes.md §12)
+HUE_SHUFFLE_SPREAD = 0.25
+
 OPTS = [
     {"name": "LOOK",
      "labels": ["INFERNAL", "DEVOURER", "PHANTOM",
                 "PRECESS", "QUASAR"],
      "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                 # slot 0 (Q)
-    {"name": "-", "labels": ["-"], "values": [0.0]},       # slot 1 (W action)
+    {"name": "PALETTE",
+     "labels": PALETTE_LABELS,
+     "values": PALETTE_VALUES},                            # slot 1 (W)
     {"name": "PULSE",
      "labels": ["DIM", "NORMAL", "BRIGHT", "SEARING"],
      "values": [0.35, 0.6, 0.9, 1.2]},                     # slot 2 (E)
@@ -550,6 +561,8 @@ class BlackHoleScene(Scene):
     def __init__(self):
         super().__init__()
         self.hue = 0.0
+        # palette follows the W slot (set on sync/update below);
+        # init to SINGULARITY to match the old default look
         self.scheme = 1.0
         self.energy = 0.0
         self.spin = 0.0
@@ -562,16 +575,18 @@ class BlackHoleScene(Scene):
         self._prev_beat = 0.0
 
     def action_recolor(self, app):
-        if self.scheme < 0.5:
-            self.scheme = float(random.randint(1, 2))
-        else:
-            self.scheme = 0.0
-        self.hue = random.choice([0.0, random.random()])
+        # RECOLOR (W press): keep the W-selected PALETTE, shuffle the
+        # base hue within +/- HUE_SHUFFLE_SPREAD of the current hue.
+        self.hue = (self.hue
+                    + (random.random() * 2.0 - 1.0)
+                    * HUE_SHUFFLE_SPREAD) % 1.0
 
     def update_cpu(self, app, vals, dt, now):
         react = app.mode_value(3)
         cam = app.mode_value(4)
         look = app.mode_value(0)
+        # W PALETTE slot drives the shader scheme every frame
+        self.scheme = app.mode_value(1)
 
         # ---- energy: fast attack, musical release ----
         raw = sum(min(v, 1.5) for v in vals) / 5.0

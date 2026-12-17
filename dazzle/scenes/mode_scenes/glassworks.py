@@ -12,6 +12,7 @@
 #   Q CUT     - MOSAIC / CATHEDRAL / FILIGREE / SHARDS: triangle scale,
 #               irregularity, and band-coloring character.
 #   W RECAST  - action: re-roll the mosaic's random seed with a pop.
+#               (slot shows PRESS=W; recolorable hue rides the seed)
 #   E FOLDS   - symmetry wedges: 4 / 6 / 8 / 12 / AUTO.
 #   R LIGHT   - audio response strength: STILL / BREATH / SWAY / SURGE.
 #   T MORPH   - seed re-roll cadence: NEVER / SLOW / RESTLESS / ON BEAT.
@@ -99,7 +100,9 @@ OPTS = [
     {"name": "CUT",
      "labels": [p[0] for p in CUT_PRESETS],
      "values": [float(i) for i in range(len(CUT_PRESETS))]},   # Q
-    {"name": "-", "labels": ["-"], "values": [0.0]},           # W action
+    # W action (RECAST): named slot + live hook label — scenes.md §12
+    # forbids an empty "[ - ]" render on any mapped key.
+    {"name": "RECAST", "labels": ["PRESS"], "values": [0.0]},  # W action
     {"name": "FOLDS",
      "labels": ["4", "6", "8", "12", "AUTO"],
      "values": [0.0, 1.0, 2.0, 3.0, 4.0]},                     # E
@@ -323,6 +326,14 @@ class GlassworksScene(Scene):
         self.seed = random.random()
         self.white_flash = WHITEFLASH
         self._trace("W recast (re-seed)")
+
+    def action_slot_label(self, slot):
+        # scenes.md §12 empty-slot rule: the W action slot must show a
+        # live label, not "[ - ]". RECAST is one-shot, so the label
+        # names the action; the flash fading after a press is feedback.
+        if slot == 1:
+            return "PRESS=W"
+        return "-"
 
     def _trace(self, msg):
         if TRACE_MODES:

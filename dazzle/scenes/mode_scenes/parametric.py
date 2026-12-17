@@ -506,7 +506,7 @@ class ParametricScene(Scene):
     def action_recolor(self, app):
         # recolor IN PLACE: rotate the palette hue and re-ink every
         # committed exhibit with the new color — no resets, no
-        # repositioning, no new shapes
+        # repositioning, no new shapes.
         self.hue_shift = random.random()
         ctx = getattr(self, "_ctx_hint", None)
         if self._gl and ctx is not None:
@@ -522,6 +522,15 @@ class ParametricScene(Scene):
                     self._paper_for(ctx, c["master_tag"], comps=4),
                     pts, weight, int(round(
                         self._app_hint.mode_value(5))) % 6)
+                # _commit_curve CLEARS the reveal paper; rewind the
+                # draw-in bookkeeping so the normal per-frame
+                # accumulate path re-inks it with the new palette up
+                # to the exhibit's CURRENT pen progress (fully-drawn
+                # exhibits re-stamp whole in one frame). Without
+                # this, committed exhibits go BLANK on recolor —
+                # the cleared reveal paper was never refilled.
+                c["drawn_seg"] = 0
+                c["stamped"] = False
 
     def action_slot_label(self, slot):
         return "-" if slot == 1 else None

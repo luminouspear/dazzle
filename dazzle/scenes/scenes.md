@@ -336,6 +336,26 @@ scene's palette list) or, for genuine action keys, an
 (Q/W/E/R/T/Y), not just W. Do not finish a scene review while any
 slot still renders `[ - ]`.
 
+### COLOR-slot richness rule (MANDATORY)
+
+The W COLOR slot must NEVER be a single-option slot. Contract
+minimum for every scene:
+
+- W COLOR offers **at least 4 palette options**, 4-5 preferred.
+- Exactly one of them is **RANDOM** (or equivalent, e.g. "CYCLE"):
+  a live/rolling palette that reshuffles or continuously rotates
+  hue, so the user can set-and-forget color variety without
+  pressing W again.
+- The other options are named, intentional palette anchors
+  (e.g. EMBER / OCEAN / NEON / VIOLET / GOLD).
+- If W is also an ACTION key, the action operates WITHIN the
+  selected palette (shuffle inside the family), never by jumping
+  outside it to an unlabeled mode.
+- Any scene found with a single-value COLOR slot during a
+  revision pass must be repaired to meet this contract — convert
+  single-value action placeholders into a full palette list plus
+  (if W is an action) a family-scoped shuffle.
+
 Note: rendering is implemented with a 4-space tab emulation; if a
 future pyglet version gains real tab-stop support, the emulator may
 be replaced, but the on-screen appearance must remain one tab-stop

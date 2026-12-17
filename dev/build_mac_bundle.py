@@ -49,6 +49,9 @@
 #   python3 build_mac_bundle.py --skip-smoke
 
 import argparse
+import glob
+import json
+import urllib.request
 import os
 import platform
 import re
@@ -1039,6 +1042,13 @@ def vendor_dylibs():
                        capture_output=True)
 
     # 3. sanity check: no absolute non-system deps left in the bundle
+    check_no_absolute_deps()
+
+
+def check_no_absolute_deps():
+    """Abort if any Mach-O under BUNDLE_CONTENTS references a dylib by
+    an absolute path outside the system prefixes. Shared by the normal
+    vendoring pass and the Intel cross-assembly path."""
     bad = []
     for dirpath, _d, filenames in os.walk(BUNDLE_CONTENTS):
         for fn in filenames:
@@ -1055,8 +1065,7 @@ def vendor_dylibs():
         raise SystemExit(
             "vendoring incomplete — absolute deps remain:\n  "
             + "\n  ".join(sorted(bad)))
-    print("dylib vendoring complete: %d binaries patched, %d dylibs "
-          "bundled" % (len(changed), len(vendored)))
+    print("dylib vendoring complete")
 
 
 # --------------------------------------------------------------------
@@ -1342,6 +1351,259 @@ def reset_tcc_entries(bundle_ids=("net.dazzle.visualizer",
                 print("tccutil: could not reset %s (%s)" % (bid, msg))
 
 
+# --------------------------------------------------------------------
+# Intel (x86_64) DMG, built on an arm64 machine. Rationale: GitHub
+# retired the macos-13 (x86_64) runner image, so an Intel DMG can no
+# longer be produced on a native Intel runner. This mode instead
+# ASSEMBLES an x86_64 app on the arm64 runner:
+#   - Python: python-build-standalone x86_64 tarball (downloaded,
+#     never executed) provides dazzle-bin + mini-framework lib
+#   - site-packages: pip --platform macosx_14_0_x86_64 --only-binary
+#     cross-downloads genuine x86_64 wheels, unpacked directly
+#   - launcher + helper: already universal (per-arch swiftc + lipo)
+# Nothing x86_64 is EXECUTED on the build machine — compilation,
+# packaging and signing are all arch-neutral operations.
+# --------------------------------------------------------------------
+
+PBS_TAG_URL = ("https://api.github.com/repos/astral-sh/"
+               "python-build-standalone/releases/latest")
+
+
+def _pbs_latest_asset():
+    """Find the newest cpython-3.13 x86_64 install_only asset."""
+    req = urllib.request.Request(PBS_TAG_URL, headers={
+        "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+    for a in data.get("assets", []):
+        n = a["name"]
+        if ("cpython-3.13" in n and "x86_64-apple-darwin" in n
+                and "install_only.tar.gz" in n and "stripped" not in n
+                and "pgo+lto" not in n and "freethreaded" not in n):
+            return a["browser_download_url"], n
+    raise SystemExit("no python-build-standalone 3.13 x86_64 asset found")
+
+
+def fetch_intel_python(workdir):
+    """Download + unpack PBS x86_64 cpython; return its install root."""
+    url, name = _pbs_latest_asset()
+    tgz = os.path.join(workdir, name)
+    print("downloading Intel Python: %s" % name)
+    urllib.request.urlretrieve(url, tgz)
+    extract_to = os.path.join(workdir, "x")
+    os.makedirs(extract_to, exist_ok=True)
+    subprocess.run(["tar", "xzf", tgz, "-C", extract_to], check=True)
+    root = os.path.join(extract_to, "python")
+    bin_py = os.path.join(root, "bin", "python3.13")
+    if not os.path.isfile(bin_py):
+        raise SystemExit("PBS unpack incomplete: %s missing" % bin_py)
+    return root
+
+
+def build_intel_dmg():
+    """Assemble an x86_64 dazzle.app + DMG (arm64 build machine OK)."""
+    global APP, CONTENTS, MACOS_DIR, RES_DIR, BUNDLE_CONTENTS
+    global ORIG_FW_ROOT, BUNDLED_FW_ROOT
+    if platform.machine() == "x86_64":
+        # native intel runner: plain path already produces x86_64; a
+        # DMG from make_dmg() is correct without any cross machinery.
+        return make_dmg()
+    workdir = os.path.join(DIST, "_intel_build")
+    shutil.rmtree(workdir, ignore_errors=True)
+    os.makedirs(workdir, exist_ok=True)
+    py_root = fetch_intel_python(workdir)
+
+    # 1. cross-download x86_64 wheels into a pip cache dir
+    wheel_dir = os.path.join(workdir, "wheels")
+    os.makedirs(wheel_dir, exist_ok=True)
+    req = os.path.join(ROOT, "requirements.txt")
+    rc = subprocess.run(
+        [sys.executable, "-m", "pip", "download",
+         "--platform", "macosx_14_0_x86_64", "--only-binary=:all:",
+         "--implementation", "cp", "--python-version", "3.13",
+         "-d", wheel_dir, "-r", req],
+        text=True)
+    if rc.returncode != 0:
+        raise SystemExit("pip --platform download failed (rc=%d) — a "
+                         "dependency may have no x86_64 wheel" % rc.returncode)
+
+    # 2. unpack wheels into a pristine x86_64 site-packages
+    intel_site = os.path.join(workdir, "site-packages")
+    os.makedirs(intel_site, exist_ok=True)
+    import zipfile
+    for whl in sorted(glob.glob(os.path.join(wheel_dir, "*.whl"))):
+        with zipfile.ZipFile(whl) as z:
+            z.extractall(intel_site)
+    for junk in glob.glob(os.path.join(intel_site, "**", "*.dist-info"),
+                          recursive=True):
+        shutil.rmtree(junk, ignore_errors=True)
+
+    # 3. assemble the app: temporarily repoint DIST so all the standard
+    #    build_app() machinery writes into an intel staging dir. The
+    #    stock build_app() uses .venv (arm64) for the interpreter, so we
+    #    do a compact dedicated assembly here instead of perturbing it.
+    intel_dist = os.path.join(workdir, "dist")
+    app = os.path.join(intel_dist, BUNDLE_NAME)
+    contents = os.path.join(app, "Contents")
+    macos_dir = os.path.join(contents, "MacOS")
+    res_dir = os.path.join(contents, "Resources")
+    fw_dst = os.path.join(res_dir, "Python.framework")
+    ver_src = os.path.join(py_root)
+    maj_min = "3.13"
+    ver_dst = os.path.join(fw_dst, "Versions", maj_min)
+    os.makedirs(macos_dir, exist_ok=True)
+    os.makedirs(ver_dst, exist_ok=True)
+
+    # dazzle-bin: the PBS binary links only /System libs, so no
+    # framework rewrite is needed (verified via otool). Rewrite its
+    # own id-style @loader_path deps: lib-dynload extensions reference
+    # libpython via ../lib — relative paths that already match the
+    # layout we reproduce (lib/ + lib-dynload/).
+    shutil.copy2(os.path.join(ver_src, "bin", "python3.13"),
+                 os.path.join(macos_dir, "dazzle-bin"))
+    os.chmod(os.path.join(macos_dir, "dazzle-bin"), 0o755)
+    # mini-framework lib: libpython + tcl/tk dylibs + stdlib
+    shutil.copytree(os.path.join(ver_src, "lib"),
+                    os.path.join(ver_dst, "lib"),
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(
+                        "__pycache__", "*.pyc", "*.o", "*.dist-info",
+                        "pkgconfig", "tcl*", "itcl*", "thread*"))
+    os.symlink(maj_min, os.path.join(fw_dst, "Versions", "Current"))
+    # stdlib .dylibs live in lib/ already (libpython3.13.dylib etc.)
+    # — exactly where @rpath/@loader_path refs expect them.
+
+    # site-packages into Resources
+    shutil.copytree(intel_site, os.path.join(res_dir, "site-packages"))
+
+    # payload (dazzle pkg + main.py + prebuilt universal helper)
+    stage_intel = os.path.join(intel_dist, "_payload")
+    os.makedirs(stage_intel)
+    shutil.copytree(PKG, os.path.join(stage_intel, "dazzle"),
+                    ignore=shutil.ignore_patterns("__pycache__",
+                                                  "*.pyc"))
+    shutil.copy2(os.path.join(ROOT, "main.py"), stage_intel)
+    shutil.copytree(stage_intel, os.path.join(res_dir, "payload"),
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.rmtree(stage_intel, ignore_errors=True)
+
+    # launcher: reuse the universal binary already built for the
+    # arm64 pass if present; else compile fresh
+    exe = os.path.join(macos_dir, "dazzle")
+    launch_src = os.path.join(DIST, "launcher.swift")
+    if os.path.isfile(launch_src) and shutil.which("swiftc"):
+        rc_a = run(["swiftc", "-O",
+                    "-target", "arm64-apple-macos13.0",
+                    "-o", exe + ".arm64", launch_src]).returncode
+        rc_x = run(["swiftc", "-O",
+                    "-target", "x86_64-apple-macos13.0",
+                    "-o", exe + ".x86_64", launch_src]).returncode
+        if rc_a == 0 and rc_x == 0:
+            run(["lipo", "-create", exe + ".arm64", exe + ".x86_64",
+                 "-output", exe])
+            os.remove(exe + ".arm64")
+            os.remove(exe + ".x86_64")
+        else:
+            raise SystemExit("intel launcher compile failed")
+    else:
+        raise SystemExit("launcher source missing — build the arm64 "
+                         "app first (writes dist/launcher.swift)")
+
+    # Info.plist + PkgInfo + icns
+    with open(os.path.join(contents, "Info.plist"), "w",
+              newline="\n") as f:
+        f.write(INFO_PLIST % (BUNDLE_ID, VERSION, VERSION))
+    with open(os.path.join(contents, "PkgInfo"), "w") as f:
+        f.write("APPL????")
+    arm_app = os.path.join(DIST, BUNDLE_NAME)
+    icon_src = os.path.join(arm_app, "Contents", "Resources",
+                            "dazzle.icns")
+    if os.path.isfile(icon_src):
+        shutil.copy2(icon_src, res_dir)
+
+    # 4. vendor the stdlib dylibs that use absolute paths? PBS dylibs
+    #    use @rpath/@loader_path exclusively (verified via otool) —
+    #    no vendoring pass needed. BUT run the sanity sweep anyway to
+    #    catch surprises, then sign everything. Globals are swapped
+    #    BEFORE any check so the absolute-dep scanner sees the intel
+    #    bundle, not the arm64 one.
+    APP_SAVE = APP
+    APP = app
+    CONTENTS = contents
+    MACOS_DIR = macos_dir
+    RES_DIR = res_dir
+    BUNDLE_CONTENTS_ORIG = BUNDLE_CONTENTS
+    BUNDLE_CONTENTS = contents
+    ORIG_FW_ROOT_SAVE = ORIG_FW_ROOT
+    BUNDLED_FW_ROOT_SAVE = BUNDLED_FW_ROOT
+    ORIG_FW_ROOT = None
+    BUNDLED_FW_ROOT = os.path.join(
+        "@executable_path", "..", "Resources", "Python.framework")
+
+    try:
+        # sanity check: any absolute dep that isn't /usr/lib or /System?
+        check_no_absolute_deps()
+        # sweep-sign every Mach-O, deepest first, entitled
+        sign_identity = _find_signing_identity()
+        machos = []
+        for dirpath, _d, filenames in os.walk(contents):
+            for fn in filenames:
+                p = os.path.join(dirpath, fn)
+                if _is_mach_o(p):
+                    machos.append(p)
+        machos.sort(key=lambda p: p.count(os.sep), reverse=True)
+        for p in machos:
+            run(["codesign", "--force", "--options", "runtime",
+                 "--entitlements", ENTITLEMENTS,
+                 "--timestamp",
+                 "--sign", sign_identity or "-", p])
+        if sign_identity:
+            rc = run(["codesign", "--force", "--options", "runtime",
+                      "--entitlements", ENTITLEMENTS,
+                      "--timestamp",
+                      "-s", sign_identity, app]).returncode
+        else:
+            rc = run(["codesign", "--force", "--options", "runtime",
+                      "--entitlements", ENTITLEMENTS, "-s", "-",
+                      app]).returncode
+        if rc != 0:
+            raise SystemExit("intel outer seal failed (rc=%d)" % rc)
+
+        # DMG
+        dpath = os.path.join(DIST, "dazzle-macos-intel.dmg")
+        if os.path.exists(dpath):
+            os.remove(dpath)
+        stage = os.path.join(DIST, "_dmg_stage_intel")
+        if os.path.isdir(stage):
+            shutil.rmtree(stage)
+        os.makedirs(stage)
+        shutil.copytree(app, os.path.join(stage, BUNDLE_NAME),
+                        symlinks=True)
+        os.symlink("/Applications", os.path.join(stage, "Applications"))
+        rc = subprocess.run(
+            ["hdiutil", "create", "-volname", "Dazzle", "-srcfolder",
+             stage, "-ov", "-format", "UDZO", dpath],
+            capture_output=True, text=True)
+        if rc.returncode != 0:
+            raise RuntimeError("hdiutil create failed: %s%s"
+                               % (rc.stdout, rc.stderr))
+        shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(workdir, ignore_errors=True)
+        print("OK: %s (x86_64, built on %s)" % (dpath,
+                                                platform.machine()))
+        return dpath
+    finally:
+        # restore globals so a subsequent arm64 build in the same
+        # process sees pristine state
+        APP = APP_SAVE
+        CONTENTS = os.path.join(APP, "Contents")
+        MACOS_DIR = os.path.join(CONTENTS, "MacOS")
+        RES_DIR = os.path.join(CONTENTS, "Resources")
+        BUNDLE_CONTENTS = BUNDLE_CONTENTS_ORIG
+        ORIG_FW_ROOT = ORIG_FW_ROOT_SAVE
+        BUNDLED_FW_ROOT = BUNDLED_FW_ROOT_SAVE
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--app-only", action="store_true")
@@ -1353,7 +1615,17 @@ def main():
                          "(use when switching signing identity or "
                          "clearing stale Settings entries; wipes your "
                          "current approval too)")
+    ap.add_argument("--intel", action="store_true",
+                    help="assemble an x86_64 dazzle.app + DMG (arm64 "
+                         "machine OK: wheels cross-downloaded via pip "
+                         "--platform, Python from python-build-"
+                         "standalone; nothing Intel is executed)")
     ns = ap.parse_args()
+    if ns.intel:
+        dpath = build_intel_dmg()
+        notarize_dmg(dpath)
+        print("done.")
+        return
     if ns.reset_tcc:
         reset_tcc_entries()
     if ns.clean:

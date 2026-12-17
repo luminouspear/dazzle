@@ -416,6 +416,19 @@ def on_key(app, symbol, modifiers):
             # ---- fixed per-scene and navigation keys ----
             if scene_obj is not None and getattr(scene_obj, "ACTIONS", None) \
                     and symbol in scene_obj.ACTIONS:
+                # Activate the slot like an arrow-key selection: an
+                # ACTION-letter press must ALSO show the selected/
+                # bolded state (title + counter) in the HUD, not just
+                # fire its effect. scenes.md §12. Additionally, if the
+                # slot has multiple values, ADVANCE its index so the
+                # [ PROPERTY ] tag updates on every QWERTY press — a
+                # single-value action slot cycles to itself (no-op).
+                slot = MODE_KEYS.get(symbol)
+                if slot is not None and slot < len(getattr(
+                        scene_obj, "OPTS", []) or []):
+                    app.sel_mode = slot
+                    direction = -1 if (modifiers & K.MOD_SHIFT) else 1
+                    app.cycle_mode(slot, direction)
                 getattr(scene_obj, scene_obj.ACTIONS[symbol])(app)
             elif symbol in MODE_KEYS and scene_obj is not None \
                     and getattr(scene_obj, "OPTS", None):

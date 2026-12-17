@@ -5,16 +5,23 @@
 # Mode contract (scenes.md).
 #
 # CONTROLS:
-#   Q EDDIES    — vortex ecology: SOLO / DUET / SWARM / CHAOS
+#   Q SPIN     — swirl direction: CW / CW COIL / CCW / CCW COIL /
+#                ALT (flips on the beat) / ALT COIL. COIL flavors
+#                fold in the old Y WARP off-angle spiral skew.
+#   W COLOR     — action: toggle SOLID <-> GRADIENT color mode +
+#                 fresh base-hue roll (live label shows the mode)
 #   E TINT      — field tint: CLASSIC (original complement) /
 #                 AMBER / CYAN / MAGENTA / LIME / CYCLE (slow full
 #                 hue rotation)
-#   R RESP      — overall musical responsiveness: STILL / GENTLE /
-#                 LIVELY / ELECTRIC (drives eddy energy, gate chop
-#                 and colour sway together)
-#   T EDGE      — edge-line glow: DIM / LINE / HOT / NEON
-#   Y WARP      — off-angle coil: TRUE (flat) / SKEW / COIL /
-#                 VORTEX (strongest spiral skew)
+#   R ENERGY    — overall musical responsiveness: STILL / GENTLE /
+#                 LIVELY / ELECTRIC (drives eddy energy, gate chop,
+#                 colour sway AND the folded-in edge glow / treble
+#                 shimmer, formerly T EDGE)
+#   T POSITION  — master vortex centerpoint: CENTERED (pinned) /
+#                 WANDER (slow drift, ensemble follows)
+#   Y LAYOUT    — vortex population: ONE (single master) / DUO (two
+#                 vortices, own random centres + directions) / GRID
+#                 (3x3 = 9 vortices)
 import math
 import random
 
@@ -109,19 +116,47 @@ RESP_PRESETS = [0.0, 0.55, 1.1, 1.9]   # STILL/GENTLE/LIVELY/ELECTRIC
 TINT_SWAY = 0.05             # subtle hue sway inside a fixed tint
 TINT_CYCLE_HZ = 0.02         # CYCLE: full hue lap every 50 s
 
-# --- Q EDDIES: vortex ecology modes (viscous multi-swirl) ---
-# Each mode governs how many eddies exist and how they behave.
-EDDY_SOLO = 0.0     # one dominant whirl, direction slowly reverses
-EDDY_DUET = 1.0     # two counter-/co-rotating partners
-EDDY_SWARM = 2.0    # several small interacting eddies
-EDDY_CHAOS = 3.0    # eddies born/die with the beat
-EDDY_NAMES = ["SOLO", "DUET", "SWARM", "CHAOS"]
-EDDY_COUNTS = [1, 2, 5, 8]      # active eddies per mode
+# --- Q SPIN: vortex direction (viscous multi-vortex field) ---
+# Direction of the whole field; COIL flavors add the classic
+# off-angle skew (folded-in Y WARP, scenes.md §12).
+SPIN_CW        = 0.0     # clockwise master + CW eddies
+SPIN_CW_COIL   = 1.0     # clockwise + off-angle coil skew
+SPIN_CCW       = 2.0     # counter-clockwise master + CCW eddies
+SPIN_CCW_COIL  = 3.0     # counter-clockwise + coil skew
+SPIN_ALT       = 4.0     # direction flips ON THE BEAT
+SPIN_ALT_COIL  = 5.0     # beat-flip + coil skew
+SPIN_NAMES = ["CW", "CW COIL", "CCW", "CCW COIL", "ALT", "ALT COIL"]
+# skew magnitude per COIL flavor (rad per unit radius, old Y WARP)
+SPIN_COIL_TWIST = [0.0, 1.4, 0.0, 1.4, 0.0, 1.4]
+
+# --- T POSITION: master vortex centerpoint ---
+POS_CENTERED = 0.0       # pinned center
+POS_WANDER = 1.0         # center wanders slowly around the frame
+POS_NAMES = ["CENTERED", "WANDER"]
+POS_WANDER_SPEED = 0.03  # uv/s drift of the master centerpoint
+
+# --- Y LAYOUT: vortex population/arrangement ---
+LAY_ONE = 0.0            # master vortex only
+LAY_DUO = 1.0            # 2 vortices, each with its own random centre
+LAY_GRID = 2.0           # 3x3 grid of vortices
+LAY_NAMES = ["ONE", "DUO", "GRID"]
+LAYOUT_EDDY_COUNTS = [1, 2, 9]
+# per-vortex spin-direction jitter for DUO/GRID (0 = aligned, 1 =
+# each vortex rolls its own direction)
+LAYOUT_DIRECTION_JITTER = [0.0, 1.0, 0.35]
+MAX_VORTEX = 12          # shader eddy loop bound (must cover 9)
+
+# --- vortex churn shaping (per-vortex domain warp) ---
+VORTEX_SPIN = 2.6        # max churn angle (rad) at the vortex core
+VORTEX_REACH = 0.55      # stir radius tail (field units): how far
+                         # the churning extends from each center
+VORTEX_CORE = 0.06       # eye smoothstep: tightness of the calm eye
+VORTEX_PULL = 0.25       # inward spiral pull: material sinks toward
+                         # the eye (0 = pure orbit, 1 = strong suck)
 # viscosity: global spin is a heavily-damped random walk
 SPIN_DAMP = 0.85          # per-frame damping toward target rate
 SPIN_WANDER_HZ = 0.07     # how often the target rate re-rolls feel
 SPIN_MAX_RATE = 0.55      # rad/s ceiling — viscous, never frenetic
-SPIN_REVERSE_P = 0.35     # chance per re-roll the direction flips
 SPIN_SMOOTH_TAU = 2.8     # s, heavy inertia on the rate
 # eddy shapes (uv units)
 EDDY_R_MIN = 0.28
@@ -130,8 +165,6 @@ EDDY_DRIFT_MAX = 0.05     # uv/s, slow wander
 EDDY_TURN_TAU = 4.0       # s, gentle course changes
 EDDY_BASS_BOOST = 1.3     # bass strengthens eddies in all modes
 EDDY_TAU = 1.2            # s, eddy strength smoothing
-# chaos: beat events perturb the weakest eddy
-CHAOS_RESPAWN_PROB = 0.8  # per strong beat, weakest eddy is reborn
 
 # --- canvas texture + granulation (always on) ---
 CANVAS_GRAIN_SCALE = 240.0   # woven-canvas grain frequency
@@ -144,28 +177,43 @@ VISC_THICKEN = 0.45          # rms slows apparent flow (up to this)
 VISC_THIN = 0.30             # treble speeds fine filaments
 FLOW_BASE = 1.0              # base flow-rate multiplier
 
-# --- W recolor --- (superseded: W is now the palette FRESH ROLL)
+# --- W COLOR: palette anchors (value = base hue added on top of the
+# E TINT family + hue_roll) plus RANDOM, which re-rolls hue_roll
+# continuously on a timer (scenes.md §12 COLOR richness rule: >=4
+# options, exactly one RANDOM) ---
+W_COLOR_NAMES = ["EMBER", "OCEAN", "NEON", "VIOLET", "GOLD", "RANDOM"]
+W_COLOR_HUES = [0.02, 0.55, 0.80, 0.72, 0.11, 0.0]
+W_COLOR_RANDOM = 5                     # index of RANDOM
+RANDOM_REROLL_EVERY = 4.0              # seconds between re-rolls
+
+# --- W scheme: solid vs gradient sweep (sub-flavor, per-press) ---
 SCHEME_SOLID = 0.0
 SCHEME_GRADIENT = 1.0
 GRADIENT_SWEEP = 0.20        # gradient hue sweep across the field
 
 OPTS = [
-    {"name": "EDDIES",
-     "labels": EDDY_NAMES,
-     "values": [float(i) for i in range(len(EDDY_NAMES))]}, # slot 0 (Q)
-    {"name": "-", "labels": ["-"], "values": [0.0]},        # W action
+    {"name": "SPIN",
+     "labels": SPIN_NAMES,
+     "values": [float(i) for i in range(len(SPIN_NAMES))]}, # slot 0 (Q)
+    # W action slot: 6 palettes incl. RANDOM (scenes.md §12 richness
+    # rule); selected palette rides u_wcolor into the shader
+    {"name": "COLOR", "labels": W_COLOR_NAMES,
+     "values": [float(i) for i in range(len(W_COLOR_NAMES))]},
     {"name": "TINT",
      "labels": TINT_NAMES,
      "values": [float(i) for i in range(len(TINT_NAMES))]}, # slot 2 (E)
-    {"name": "RESP",
+    # R ENERGY: responsiveness + edge glow folded in (was T EDGE)
+    {"name": "ENERGY",
      "labels": ["STILL", "GENTLE", "LIVELY", "ELECTRIC"],
      "values": [0.0, 0.55, 1.1, 1.9]},                      # slot 3 (R)
-    {"name": "EDGE",
-     "labels": ["DIM", "LINE", "HOT", "NEON"],
-     "values": [0.0, 1.0, 2.0, 3.0]},                       # slot 4 (T)
-    {"name": "WARP",
-     "labels": ["TRUE", "SKEW", "COIL", "VORTEX"],
-     "values": TWIST_PRESETS},                              # slot 5 (Y)
+    # T POSITION: master vortex centerpoint behaviour
+    {"name": "POSITION",
+     "labels": POS_NAMES,
+     "values": [POS_CENTERED, POS_WANDER]},                 # slot 4 (T)
+    # Y LAYOUT: vortex population/arrangement (3x3 grid = 9)
+    {"name": "LAYOUT",
+     "labels": LAY_NAMES,
+     "values": [LAY_ONE, LAY_DUO, LAY_GRID]},               # slot 5 (Y)
 ]
 
 # GLSL constants injected from the Python constants above — single
@@ -224,7 +272,10 @@ _GLSL_DEFS = """
 #define MORPH_SAT_SWAY  %.3f
 #define MORPH_VAL_SWAY  %.3f
 #define MORPH_SMOOTH_TAU %.3f
-#define TWIST_PRESET    %.3f
+#define VORTEX_SPIN     %.3f
+#define VORTEX_REACH    %.3f
+#define VORTEX_CORE     %.3f
+#define VORTEX_PULL     %.3f
 #define MASTER_LO      %.3f
 #define MASTER_GAIN    %.3f
 #define GRADIENT_SWEEP %.3f
@@ -273,24 +324,25 @@ _GLSL_DEFS = """
        SPIN_FIXED, TINT_CLASSIC_HUE, TINT_SWAY, TINT_CYCLE_HZ,
        RESP_GENTLE, MORPH_PRESETS[0], MORPH_RATE, MORPH_BAND_HUE,
        MORPH_SAT_SWAY, MORPH_VAL_SWAY, MORPH_SMOOTH_TAU,
-       TWIST_PRESETS[0], MASTER_LO,
+       VORTEX_SPIN, VORTEX_REACH, VORTEX_CORE, VORTEX_PULL,
+       MASTER_LO,
        MASTER_GAIN,
        GRADIENT_SWEEP)
 FRAG_SRC = """
 #version 330
 """ + INTERACT_UNIFORMS + """
-uniform float u_rot;       // E: rotation speed preset
-uniform float u_gate;      // R: audio gate depth
-uniform float u_edge;      // T: edge-line glow gain
-uniform float u_treble;    // Y: shimmer lift
-uniform float u_twist;     // Y: off-angle warp preset
-uniform float u_eddy;      // Q: vortex ecology preset
+uniform float u_edge;      // R-folded: edge-line glow gain (rides resp)
+uniform float u_treble;    // R-folded: shimmer lift (rides resp)
+uniform float u_twist;     // Q COIL flavors: off-angle warp preset
+uniform float u_spinDir;   // Q: field direction, CPU-eased +/-1
+uniform float u_pos;       // T: master centerpoint mode (0 pinned/1 wander)
+uniform vec2  u_centerPos; // T wander: current master centerpoint (uv)
+uniform float u_layout;    // Y: vortex layout (0 one/1 duo/2 grid)
 uniform float u_hueRoll;   // hue roll base
-uniform vec4  u_eddies[8]; // xyz=centre,+angle  w=strength 0..1
-uniform float u_spin;      // CPU: damped global spin rate (rad/s)
+uniform float u_wcolor;    // W: palette base-hue addition (0 = off)
+uniform vec4  u_eddies[12]; // xy=centre z=direction w=strength
 uniform float u_tint;      // E: tint preset
 uniform float u_resp;      // R: responsiveness level
-uniform float u_morph;     // legacy morph level (unused paths kept)
 uniform float u_morphSm;   // CPU: smoothed morph band energy (0..1)
 uniform float u_scheme;    // legacy W gradient sweep (0/1)
 in  vec2 v_uv;
@@ -302,57 +354,86 @@ void main() {
     vec2 uv = v_uv - 0.5;
     uv.x *= u_res.x / u_res.y;
 
-    // GLOBAL SPIN: constant by design — the fluid character lives
-    // in the eddies, the master rotation never changes rate
-    float ang0 = t * SPIN_FIXED;
+    // GLOBAL SPIN: rate constant by design — Q controls DIRECTION:
+    // u_spinDir is CPU-eased between -1/+1 (ALT flips it on beats)
+    float ang0 = t * SPIN_FIXED * u_spinDir;
+    // T POSITION: master centerpoint — pinned at origin or wandered
+    // off-center (CPU steers the wander; both modes recenter the
+    // WHOLE field so the master vortex sits at the chosen point)
+    vec2 center = (u_pos > 0.5) ? u_centerPos : vec2(0.0);
 
-    // EDDY FIELD: superimpose each eddy as a local angular offset.
-    // Strength w scales its reach; the plughole formula keeps a
-    // flat core with a fast falloff, like a real vortex.
-    vec2 p = uv * FIELD_SCALE;
-    float eddyAng = 0.0;
-    for (int e = 0; e < 8; e++) {
+    // VORTEX FIELD: layout builds 1/2/9 vortices with per-vortex
+    // centers + directions (CPU-computed, uploaded in u_eddies).
+    // REAL domain warp: each vortex rotates the fragment's actual
+    // displacement vector around ITS center (log-spiral/plughole
+    // style, strength decaying with distance but with real bite at
+    // the core), and the noise is sampled at the warped coordinate —
+    // plasma physically churns around each center instead of the
+    // whole field bending by one summed angle.
+    vec2 p = (uv - center) * FIELD_SCALE;
+    vec2 pw = p;                      // warped sample coord
+    for (int e = 0; e < 12; e++) {
         vec4 ed = u_eddies[e];
         if (ed.w < 0.02) continue;
-        vec2 toE = p - ed.xy * FIELD_SCALE;
+        // ed.xy is in uv units (aspect-corrected), relative to the
+        // master center — compare directly against p.
+        vec2 toE = p - ed.xy;
         float r = length(toE);
-        float local = ed.w * 3.0
-                    * exp(-(r * r) / (0.30 * 0.30));
-        // sign packed in ed.z: +/-1 spin direction per eddy
-        eddyAng += ed.z * local;
+        // churn angle: strong at the core, long tail; VORTEX_REACH
+        // sets how far the stirring extends, VORTEX_CORE the
+        // tightness of the eye. Log-spiral factor pulls slightly
+        // inward so material spirals INTO the vortex, not just
+        // circles it.
+        float churn = ed.w * ed.z * VORTEX_SPIN
+                    * exp(-r / VORTEX_REACH)
+                    * smoothstep(0.0, VORTEX_CORE, r);
+        float inward = ed.w * exp(-r / VORTEX_REACH)
+                     * VORTEX_PULL;
+        float cs = cos(churn), sn = sin(churn);
+        // REAL warp: displace the sample coordinate by rotating the
+        // offset around the vortex and pulling it toward the eye —
+        // done as one combined rotation+scaled vector.
+        vec2 warped = vec2(toE.x * cs - toE.y * sn,
+                           toE.x * sn + toE.y * cs);
+        pw = pw - toE + warped * (1.0 - inward) + toE * inward;
     }
 
-    // total rotation: global viscous spin + local eddy swirl
-    // + Y WARP: the classic off-angle coil (skew grows with radius)
-    float ang = ang0 + eddyAng
+    // total rotation: global viscous spin + Q COIL flavors: the
+    // classic off-angle coil (skew grows with radius; magnitude
+    // rides in via u_twist). The per-vortex churn is baked into pw
+    // above, so only the global spin + coil skew remain here.
+    float ang = ang0
               + (TWIST_BASE + u_twist * 1.6)
                 * (length(p) - TWIST_RING);
-    p = rot(ang) * p;
+    p = rot(ang) * pw;
     float w = fbm(vec3(p * WARP_SCALE_A
                        + vec2(t * WARP_DRIFT_X, 0.0), t * WARP_TIME_A));
     float v = fbm(vec3(p * WARP_SCALE_B + w * WARP_FEED,
                        t * WARP_TIME_B));
 
     // gate: two-tone threshold rides live RMS — silence flattens,
-    // transients chop; preset sets the chop depth
+    // transients chop; R ENERGY scales the chop depth
     float gate = v + (GATE_BASE + GATE_GAIN * u_resp) * u_rms
                * sin(t * GATE_HZ);
     float tone = step(TONE_SPLIT, gate);
 
     // colour: E TINT sets the base family; CLASSIC keeps the
-    // original complementary scheme
+    // original complementary scheme; W COLOR adds its palette hue
+    // on top of whatever the tint chose (W palette anchors are
+    // additive so they compose with E instead of fighting it)
+    float wHue = u_wcolor;              // 0.0 = off (RANDOM ramps it)
     float tintHue;
     if (u_tint < 0.5)                    // CLASSIC
-        tintHue = u_hueRoll + u_s[1]
+        tintHue = u_hueRoll + u_s[1] + wHue
                 + ROT_DRIFT * sin(t * ROT_HUE_WOB_HZ)
                 + ROT_HUE_WOB * sin(t * ROT_HUE_WOB_HZ * 3.0);
     else if (u_tint > 4.5)               // CYCLE
-        tintHue = u_hueRoll + t * TINT_CYCLE_HZ * 6.2831853;
+        tintHue = u_hueRoll + t * TINT_CYCLE_HZ * 6.2831853 + wHue;
     else {
         int ti = int(u_tint + 0.5);
         float base = ti == 1 ? 0.08 : ti == 2 ? 0.52
                    : ti == 3 ? 0.85 : 0.28;
-        tintHue = u_hueRoll + base
+        tintHue = u_hueRoll + base + wHue
                 + TINT_SWAY * sin(t * 0.4 + u_rms * 2.0);
     }
     float hueA = fract(tintHue);
@@ -399,11 +480,21 @@ class SwirlScene(Scene):
         super().__init__()
         self.scheme = SCHEME_SOLID
         self.hue_roll = random.random()
+        self._next_rand_roll = 0.0     # wall time of next RANDOM re-roll
+        self._app_hint = None          # set by bind_uniforms
         # ---- viscous global spin: damped random walk with reversals
         self._spin = 0.20                # current rate (rad/s)
         self._spin_target = 0.20
         self._next_wander = 0.0          # wall time of next re-roll
-        # ---- eddy population
+        # ---- Q SPIN direction: eased +/-1; ALT flips on the beat
+        self._dir = 1.0                  # signed direction (+1 CW)
+        self._dir_cur = 1.0              # eased value fed to shader
+        # ---- T POSITION: master centerpoint wander
+        self._pos_xy = [0.0, 0.0]        # current center (uv units)
+        self._pos_vel = [0.0, 0.0]
+        self._pos_target = [0.0, 0.0]
+        self._next_pos_roll = 0.0        # wall time of next wander target
+        # ---- Y LAYOUT vortex population
         self._eddies = []                # dicts: x y sign r str drift dx dy
         self._last_beat = 0.0
         self._morph_sm = 0.0             # smoothed morph band energy
@@ -426,31 +517,53 @@ class SwirlScene(Scene):
     def _reseed_eddies(self, count):
         self._eddies = [self._spawn_eddy() for _ in range(count)]
 
-    # ---- W action: solid <-> gradient hue sweep, fresh roll ----
+    # ---- W action: toggles SOLID <-> GRADIENT sweep flavor and
+    # re-rolls the base hue (scenes.md §12: action operates WITHIN
+    # the selected W palette family) ----
     def action_recolor(self, app):
         self.scheme = (SCHEME_GRADIENT if self.scheme == SCHEME_SOLID
                        else SCHEME_SOLID)
         self.hue_roll = random.random()
 
     def action_slot_label(self, slot):
-        """Live label for the W action slot."""
+        """Live label for the W action slot (scenes.md §12). Shows
+        the selected palette + the per-press scheme flavor."""
         if slot == 1:
-            return "%s" % ("GRADIENT"
-                                    if self.scheme == SCHEME_GRADIENT
-                                    else "SOLID")
-        return "-"
+            try:
+                app = getattr(self, "_app_hint", None)
+                ci = int(round(app.mode_value(1))) \
+                    % len(W_COLOR_NAMES) if app else 0
+            except Exception:
+                ci = 0
+            flavor = "GRADIENT" if self.scheme == SCHEME_GRADIENT \
+                else "SOLID"
+            if ci == W_COLOR_RANDOM:
+                return "RANDOM %s" % flavor
+            return "%s %s" % (W_COLOR_NAMES[ci], flavor)
+        return None
 
     def update_cpu(self, app, vals, dt, now):
         # ---- Q preset
         try:
-            qi = int(round(app.mode_value(0))) % len(EDDY_NAMES)
+            qi = int(round(app.mode_value(0))) % len(SPIN_NAMES)
         except Exception:
             qi = 0
-        want = EDDY_COUNTS[qi]
+        # ---- Y LAYOUT drives the vortex population
+        try:
+            li = int(round(app.mode_value(5))) % len(LAY_NAMES)
+        except Exception:
+            li = 0
+        want = LAYOUT_EDDY_COUNTS[li]
+        jitter = LAYOUT_DIRECTION_JITTER[li]
 
         # maintain population (grow smoothly; shrink culls weakest)
         while len(self._eddies) < want:
-            self._eddies.append(self._spawn_eddy(small=(want > 2)))
+            e = self._spawn_eddy(small=(want > 2))
+            # DUO: each vortex rolls its own direction; GRID: mostly
+            # aligned with occasional opposite spiners
+            if jitter > 0.0 and random.random() < jitter:
+                e["sign"] = -e["sign"]
+            self._eddies.append(e)
         if len(self._eddies) > want:
             self._eddies.sort(key=lambda e: e["str"])
             for e in self._eddies[:len(self._eddies) - want]:
@@ -459,16 +572,53 @@ class SwirlScene(Scene):
                             if e["str"] > 0.02 or len(self._eddies)
                             <= want]
 
-        # ---- viscous spin: heavy wander + occasional reversal
+        # ---- viscous spin rate (heavy wander + occasional reversal)
         if now >= self._next_wander:
             self._next_wander = now + (1.0 / SPIN_WANDER_HZ) \
                 * (0.5 + random.random())
-            mag = SPIN_MAX_RATE * (0.25 + 0.75 * random.random())
-            if random.random() < SPIN_REVERSE_P:
-                mag = -mag
-            self._spin_target = mag
+            self._spin_target = SPIN_MAX_RATE \
+                * (0.25 + 0.75 * random.random())
         k = min(dt / SPIN_SMOOTH_TAU, 1.0)
         self._spin += (self._spin_target - self._spin) * k
+
+        # ---- Q SPIN direction: eased +/-1. CW/CCW pin the sign;
+        # ALT flips ON THE BEAT (strong transient, edge-triggered).
+        if qi in (int(SPIN_CW), int(SPIN_CW_COIL)):
+            self._dir = 1.0
+        elif qi in (int(SPIN_CCW), int(SPIN_CCW_COIL)):
+            self._dir = -1.0
+        else:  # ALT / ALT COIL
+            try:
+                beat = max(0.0, float(getattr(app, "last_beat", 0.0)))
+            except Exception:
+                beat = 0.0
+            if beat >= 0.25 and self._last_beat < 0.25:
+                self._dir = -self._dir
+            self._last_beat = beat
+        k = min(dt / 0.9, 1.0)     # ease direction flips ~0.9 s
+        self._dir_cur += (self._dir - self._dir_cur) * k
+
+        # ---- T POSITION: master centerpoint
+        pi = int(round(app.mode_value(4))) % len(POS_NAMES)
+        if pi == int(POS_WANDER):
+            # re-roll a wander target occasionally, drift toward it
+            if now >= self._next_pos_roll:
+                self._next_pos_roll = now + 3.0 + 3.0 * random.random()
+                ang = random.random() * 6.2831853
+                rad = 0.25 + 0.45 * random.random()
+                self._pos_target = [math.cos(ang) * rad * 1.78,
+                                    math.sin(ang) * rad]
+            for i in (0, 1):
+                k = min(dt / 4.0, 1.0)
+                self._pos_vel[i] += \
+                    (self._pos_target[i] - self._pos_xy[i]) * k * 0.4
+                self._pos_vel[i] *= 0.985        # damping
+                self._pos_xy[i] += self._pos_vel[i] * dt
+        else:
+            # CENTERED: relax back to the middle
+            for i in (0, 1):
+                self._pos_xy[i] *= (1.0 - min(dt / 2.5, 1.0))
+
         # ---- eddy dynamics: bass strengthens, gentle wander
         try:
             bass = max(0.0, float(app.channel_levels[0]))
@@ -511,40 +661,51 @@ class SwirlScene(Scene):
         k = min(dt / MORPH_SMOOTH_TAU, 1.0)
         self._morph_sm += (energy - self._morph_sm) * k
 
-        # ---- CHAOS: strong beats respawn the weakest eddy
-        if qi == int(EDDY_CHAOS):
-            try:
-                beat = max(0.0, float(getattr(app, "last_beat", 0.0)))
-            except Exception:
-                beat = 0.0
-            if (beat >= 0.25 and beat > self._last_beat
-                    and self._eddies
-                    and random.random()
-                    < CHAOS_RESPAWN_PROB * (0.5 + 0.5 * resp)):
-                weak = min(self._eddies, key=lambda e: e["str"])
-                fresh = self._spawn_eddy(small=True)
-                weak.update(x=fresh["x"], y=fresh["y"],
-                            sign=fresh["sign"], str=0.2)
-                weak["vx"] = weak["vy"] = 0.0
-                weak["wx"] = weak["wy"] = 0.0
-            self._last_beat = beat
-
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
         e = int(round(app.mode_value(2))) % len(TINT_NAMES)
         self._set(prog, "u_tint", float(e))
         r = int(round(app.mode_value(3))) % 4
         self._set(prog, "u_resp", RESP_PRESETS[r])
-        ti = int(round(app.mode_value(4))) % len(EDGE_PRESETS)
-        self._set(prog, "u_edge", EDGE_PRESETS[ti])
-        yi = int(round(app.mode_value(5))) % len(TWIST_PRESETS)
-        self._set(prog, "u_twist", TWIST_PRESETS[yi])
-        self._set(prog, "u_eddy", float(
-            int(round(app.mode_value(0))) % len(EDDY_NAMES)))
+        # EDGE folded into R ENERGY: edge glow + treble shimmer scale
+        # with the responsiveness level (was separate T/Y slots)
+        self._set(prog, "u_edge", EDGE_PRESETS[r])
+        self._set(prog, "u_treble", TREBLE_PRESETS[r])
+        # Q SPIN: coil flavor's skew magnitude rides u_twist
+        qi = int(round(app.mode_value(0))) % len(SPIN_NAMES)
+        self._set(prog, "u_twist", SPIN_COIL_TWIST[qi])
+        self._set(prog, "u_spinDir", self._dir_cur)
+        # T POSITION
+        pi = int(round(app.mode_value(4))) % len(POS_NAMES)
+        self._set(prog, "u_pos", float(pi))
+        self._set(prog, "u_centerPos",
+                  (float(self._pos_xy[0]), float(self._pos_xy[1])))
+        # Y LAYOUT
+        li = int(round(app.mode_value(5))) % len(LAY_NAMES)
+        self._set(prog, "u_layout", float(li))
         self._set(prog, "u_scheme", self.scheme)
-        # eddy upload: up to 8 vec4(x, y, sign, strength)
+        # W COLOR palette: feed the selected family's base hue; the
+        # RANDOM option re-rolls hue_roll on a timer (scenes.md §12
+        # richness rule) and contributes 0 hue of its own.
+        self._app_hint = app
+        ci = int(round(app.mode_value(1))) % len(W_COLOR_NAMES)
+        if ci == W_COLOR_RANDOM:
+            if now >= self._next_rand_roll:
+                self.hue_roll = random.random()
+                self._next_rand_roll = now + RANDOM_REROLL_EVERY
+            wcolor = 0.0
+        else:
+            wcolor = W_COLOR_HUES[ci]
+        self._set(prog, "u_wcolor", wcolor)
+        self._set(prog, "u_hueRoll", self.hue_roll)
+        # R MORPH: smoothed band energy (colour breathing depth)
+        self._set(prog, "u_morphSm", self._morph_sm)
+        # vortex upload: up to MAX_VORTEX vec4(x, y, dir, strength).
+        # Offsets are RELATIVE to the T centerpoint so POSITION moves
+        # the whole ensemble coherently.
+        cx, cy = float(self._pos_xy[0]), float(self._pos_xy[1])
         arr = []
-        for i in range(8):
+        for i in range(MAX_VORTEX):
             if i < len(self._eddies):
                 ed = self._eddies[i]
                 arr.extend((ed["x"], ed["y"], ed["sign"],

@@ -226,6 +226,19 @@ def commit_save_as(app):
 def poll_hot_reload(app):
     for i in app.lib.check_reload():
         if i == app.vis_index and not app.editor_open:
+            # HEARTBEAT KEEPALIVE (dan, 2026-12-16): lib.load() can
+            # stall the pump loop for several seconds (shader compile,
+            # texture upload) — longer than one heartbeat interval and
+            # sometimes longer than the watchdog timeout when reloads
+            # arrive in a burst. Zero the child's heartbeat timer so
+            # the NEXT tick after the load completes sends a heartbeat
+            # immediately, keeping the supervisor's stall detector fed
+            # (observed: a hot-reload storm starved heartbeats, the
+            # watchdog killed a healthy child and it respawned with
+            # the wrong fullscreen state).
+            dc = getattr(app, "display_child", None)
+            if dc is not None:
+                dc._last_hb_tx = 0.0
             vis = app.lib.load(i)
             if vis is not None:
                 app.vis = vis

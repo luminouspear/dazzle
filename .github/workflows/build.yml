@@ -148,13 +148,26 @@ jobs:
           $unins = Get-ChildItem "$env:LOCALAPPDATA\Programs\dazzle\unins*.exe" | Select-Object -First 1
           if ($unins) { Start-Process $unins.FullName -ArgumentList "/VERYSILENT","/NORESTART" -Wait }
 
+      - name: Version-stamp installer name
+        # The zip already carries the tag (dazzle-*-win64.zip); the
+        # Inno output name is fixed as dazzle-setup.exe, so rename it
+        # to match the release-naming convention used by the DMGs.
+        shell: pwsh
+        run: |
+          if ("$env:GITHUB_REF_NAME" -like "v*") {
+            $tag = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $tag = "1.0.0.dev"
+          }
+          Rename-Item ".\dist\dazzle-setup.exe" "dazzle-$tag-win64-setup.exe"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: dazzle-win64
           path: |
             dist/dazzle-*-win64.zip
-            dist/dazzle-setup.exe
+            dist/dazzle-*-win64-setup.exe
 
   macos:
     if: ${{ github.event_name == 'push' ||

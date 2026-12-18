@@ -57,7 +57,7 @@ Uninstalling a **build-from-source** install: `uninstall.bat` (Windows) and `uni
 
 ### Windows (release)
 
-Download and run `dazzle-setup.exe` from the Releases page — it installs per-user to `%LOCALAPPDATA%\Programs\dazzle` (no admin prompt) and creates Start Menu and optional desktop shortcuts. Uninstall any time via Windows Settings → Apps.
+Download and run `dazzle-vX.Y.Z-win64-setup.exe` from the Releases page — it installs per-user to `%LOCALAPPDATA%\Programs\dazzle` (no admin prompt) and creates Start Menu and optional desktop shortcuts. Uninstall any time via Windows Settings → Apps.
 
 The installer's uninstall does **not** keep your saved visualizations or settings: they live next to the app (`settings.json`, `visualizations/`, `screenshots/`, `exported_settings/`). Copy them out first if you plan to reinstall. Upgrades keep everything — only a full uninstall removes them.
 

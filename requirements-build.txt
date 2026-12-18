@@ -15,8 +15,11 @@ numpy==2.5.5
 moderngl==5.13.0
 pyglet==2.1.19
 soundcard==0.4.6
-pyobjc-framework-AVFoundation==11.0 ; sys_platform == "darwin"
-winsdk==1.0.0b10 ; sys_platform == "win32"
+pyobjc-framework-AVFoundation==13.1 ; sys_platform == "darwin"
+# Windows now-playing metadata: OPTIONAL (requirements.txt documents
+# why). winsdk is abandoned and fails to install on modern Pythons,
+# so it must NOT be pinned here — it would break fresh CI installs.
+# The app runs fine without it (nowplaying.py falls back to winrt-*).
 
 # ---- build ----
 pyinstaller==6.22.3

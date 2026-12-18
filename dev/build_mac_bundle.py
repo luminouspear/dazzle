@@ -1468,10 +1468,22 @@ def build_intel_dmg():
                     dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns(
                         "__pycache__", "*.pyc", "*.o", "*.dist-info",
-                        "pkgconfig", "tcl*", "itcl*", "thread*"))
+                        "pkgconfig", "tcl9*", "itcl*", "thread3.0*"))
     os.symlink(maj_min, os.path.join(fw_dst, "Versions", "Current"))
     # stdlib .dylibs live in lib/ already (libpython3.13.dylib etc.)
     # — exactly where @rpath/@loader_path refs expect them.
+    # GUARD: ignore_patterns apply recursively, and an over-broad
+    # pattern once shipped without threading.py (the "thread*"
+    # exclusion meant for lib/thread3.0* matched lib/python3.13/
+    # threading.py too — ModuleNotFoundError on every Intel user).
+    # Assert core pure-Python stdlib modules survived the copy.
+    stdlib_dst = os.path.join(ver_dst, "lib", "python" + maj_min)
+    for required in ("threading.py", "multiprocessing", "encodings",
+                     "collections", "importlib", "os.py"):
+        if not os.path.exists(os.path.join(stdlib_dst, required)):
+            raise SystemExit(
+                "intel assembly lost stdlib entry %r — check the "
+                "copytree ignore_patterns" % required)
 
     # site-packages into Resources
     shutil.copytree(intel_site, os.path.join(res_dir, "site-packages"))
@@ -1486,6 +1498,42 @@ def build_intel_dmg():
     shutil.copytree(stage_intel, os.path.join(res_dir, "payload"),
                     ignore=shutil.ignore_patterns("__pycache__"))
     shutil.rmtree(stage_intel, ignore_errors=True)
+
+    # 3b. REBUILD the audio helper fresh + universal. The repo copy
+    #     (dazzle/native/bin) may hold a stale SINGLE-ARCH artifact
+    #     from a local arm64 build — shipping it would fail on Intel
+    #     at first audio capture. Compile both arches here (same
+    #     method as stage_payload) and write a matching sha stamp so
+    #     ensure_mac_helper_built() never recompiles at runtime.
+    swift = os.path.join(PKG, "audio-macos.swift")
+    if os.path.isfile(swift):
+        if shutil.which("swiftc") is None:
+            raise SystemExit(
+                "swiftc not found — the intel helper must be "
+                "compiled at build time")
+        helper_dir = os.path.join(res_dir, "payload", "dazzle",
+                                  "native", "bin")
+        os.makedirs(helper_dir, exist_ok=True)
+        helper = os.path.join(helper_dir, "dazzle_audio")
+        rc_arm = run(["swiftc", "-O",
+                      "-target", "arm64-apple-macos13.0",
+                      "-o", helper + ".arm64", swift]).returncode
+        rc_x86 = run(["swiftc", "-O",
+                      "-target", "x86_64-apple-macos13.0",
+                      "-o", helper + ".x86_64", swift]).returncode
+        if rc_arm != 0 or rc_x86 != 0:
+            raise SystemExit(
+                "intel helper compile failed (arm=%d x86=%d)"
+                % (rc_arm, rc_x86))
+        run(["lipo", "-create", helper + ".arm64", helper + ".x86_64",
+             "-output", helper])
+        os.remove(helper + ".arm64")
+        os.remove(helper + ".x86_64")
+        os.chmod(helper, 0o755)
+        import hashlib
+        with open(helper + ".sha256", "w") as f:
+            f.write(hashlib.sha256(
+                open(swift, "rb").read()).hexdigest() + "\n")
 
     # launcher: reuse the universal binary already built for the
     # arm64 pass if present; else compile fresh

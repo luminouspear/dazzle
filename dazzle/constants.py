@@ -240,6 +240,12 @@ BUILTINS = [
     {"name": "Glitter", "scene": "glitter",
      "stem": "glitter",
      "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Big Bismuth", "scene": "bismuth",
+     "stem": "bismuth",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},    
+    {"name": "Tetri-Fall", "scene": "tetrifall",
+     "stem": "tetrifall",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
 ]
 
 

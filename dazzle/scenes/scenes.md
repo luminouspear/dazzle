@@ -108,6 +108,13 @@ OPTS = standard_opts(
   (the five frequency groups, pre-normalized, pre-smoothed), `u_rms`,
   `u_beat`, `u_s[4]`, `u_opt[8]`, `u_time`, `u_res`; fragment input
   `v_uv`.
+- **Tempo (BPM)** — `data["bpm"]` / `app.audio_bpm`: beats-per-minute
+  estimate from the beat detector's onsets (median inter-beat interval,
+  octave-folded). `0.0` until ~4 clean beats arrive and after ~3 s of
+  silence — scenes must treat 0 as "unknown", never as slow tempo.
+  Access in `update_cpu` via `getattr(app, "audio_bpm", 0.0)`. Range:
+  ~57..273 BPM. Use it for pacing/tempo-synced motion; per-hit
+  reactivity still belongs to `vals` and `u_beat`.
 - **Band 0 (group 0) is bass. The bottom element in EVERY visualization
   maps to the bass.** Report it as a bug when it doesn't move.
 - Elements ordered bottom→top map low→high frequency. Every band must
@@ -361,3 +368,52 @@ future pyglet version gains real tab-stop support, the emulator may
 be replaced, but the on-screen appearance must remain one tab-stop
 gap per pair separation.
 
+---
+
+## 13. Scene-parameter contract: speed / hue / complexity / glow (MANDATORY)
+
+Every scene receives four persistent, user-editable parameters that
+arrive in the shader as `u_s[4]` (declared in `INTERACT_UNIFORMS`):
+
+| Index | Name | Meaning |
+|---|---|---|
+| `u_s[0]` | **speed** | animation clock scaling; 1.0 = scene's authored tempo |
+| `u_s[1]` | **hue** | global palette rotation/offset; 0.0 = authored palette |
+| `u_s[2]` | **complexity** | structural density: element count, detail level, subdivision |
+| `u_s[3]` | **glow** | luminance/emission scaling; 1.0 = authored calibration |
+
+These are wired per stem in `constants.json` (`"params": {...}`) and
+packed into `u_s` by `app.py` / `scenes/base.py` — they persist with
+the scene like QWERTY state.
+
+**Rules:**
+
+1. **Every scene MUST consume all four values.** A scene whose shader
+   never reads `u_s[...]` is incomplete: the user's stem-specific
+   tuning silently does nothing. Check with
+   `python3 tools/scene_preflight.py <name>` plus a grep for `u_s[`.
+2. **1.0 (and 0.0 for hue) must be the neutral default.** Wiring is
+   written so the authored look is unchanged at the default values —
+   e.g. speed multiplies the clock directly
+   (`t = u_time * clamp(u_s[0], 0.1, 3.0)`), glow multiplies master
+   gain (`col *= GAIN * clamp(u_s[3], 0.3, 2.0)`).
+3. **Complexity must be structural, not cosmetic.** Good uses: particle
+   counts, grid resolution, terrace/stripe density, layer counts,
+   subdivision depth. Do not map complexity to brightness or speed —
+   those slots exist.
+4. **Revision passes must re-balance.** Whenever a scene is revised,
+   verify the four params still produce a sensible range of looks
+   (slow→fast, palette rotations, sparse→dense, dim→bright) and that
+   the extremes remain within the anti-clipping and flash-safe rules
+   (§4–§6). Adding new tuning surfaces (QWERTY slots, spawn systems,
+   sparkle tiers) means deciding how each interacts with `u_s` in the
+   same pass — e.g. R-responsiveness multipliers may scale with
+   `u_s[3]` glow, or fill/spawn rates with `u_s[0]` speed.
+5. **Reference implementation:** `mode_scenes/bigbismuth.py` — speed
+   scales the animation clock, hue offsets every film/palette ramp,
+   glow scales master output, and responsiveness-coupled effects are
+   balanced against these values.
+
+The pre-flight checker (`tools/scene_preflight.py`) validates shader
+integrity but does not enforce `u_s` usage (yet); treat a missing
+`u_s` read in any scene as a defect to fix on contact.

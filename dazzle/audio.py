@@ -116,6 +116,59 @@ BEAT_RATIO = 1.35
 BEAT_FLOOR = 0.05
 BEAT_DECAY = 0.92
 
+# ---- tempo estimation ----
+# Median inter-beat-interval tracker over the beat detector's onsets.
+# Publishes shared[TEMPO_SLOT] = BPM (0 until enough history), with
+# hysteresis so syncopated gaps don't jerk the estimate: a new interval
+# is accepted only if it is 0.45..2.2x the running median. Doubled /
+# halved gaps are folded back into range (a missed beat must not
+# halve the tempo), and long silence zeroes the estimate.
+TEMPO_MIN_INTERVAL = 0.22    # s  -> 273 BPM ceiling
+TEMPO_MAX_INTERVAL = 1.05    # s  -> 57 BPM floor
+TEMPO_HISTORY = 12           # intervals in the rolling window
+TEMPO_SILENCE_S = 3.0        # no beats this long -> BPM resets to 0
+TEMPO_MIN_HITS = 4           # intervals needed before publishing
+
+
+class _TempoTracker:
+    def __init__(self):
+        self.last_t = None
+        self.intervals = []
+        self.bpm_val = 0.0
+
+    def on_beat(self):
+        now = time.perf_counter()
+        if self.last_t is not None:
+            dt = now - self.last_t
+            # fold octave errors back into range
+            while dt > TEMPO_MAX_INTERVAL:
+                dt *= 0.5
+            if dt < TEMPO_MIN_INTERVAL:
+                dt = self.intervals[-1] if self.intervals else None
+            if (dt is not None
+                    and TEMPO_MIN_INTERVAL <= dt <= TEMPO_MAX_INTERVAL):
+                self.intervals.append(dt)
+                if len(self.intervals) > TEMPO_HISTORY:
+                    self.intervals.pop(0)
+        self.last_t = now
+
+    def decay_check(self):
+        if (self.last_t is not None
+                and time.perf_counter() - self.last_t > TEMPO_SILENCE_S):
+            self.intervals = []
+            self.bpm_val = 0.0
+            self.last_t = None
+
+    def bpm(self):
+        if len(self.intervals) >= TEMPO_MIN_HITS:
+            ivs = sorted(self.intervals)
+            n = len(ivs)
+            med = ivs[n // 2] if n % 2 else (ivs[n // 2 - 1]
+                                             + ivs[n // 2]) / 2.0
+            self.bpm_val = 60.0 / med
+        return self.bpm_val
+
+
 # ---- loudness-tier responsiveness ----
 # Maps the normalized groups into a range that depends on the
 # source's (slow) loudness, so quiet audio still looks alive but
@@ -168,7 +221,7 @@ _SHARED_N = 20
 #   16   effective gate RMS this block (meter; post-bias)
 #   17   median effective AGC gain (meter)
 #   18   learned ambient noise-floor RMS (meter; pre-bias)
-#   19   reserved
+#   19   tempo / BPM estimate (TEMPO_SLOT; 0 = unknown)
 
 # ------------- auto-detect active playback source -------------
 _DETECT_SAMPLE_S = 1.2      # seconds to sample each candidate
@@ -202,7 +255,8 @@ SOURCE_SLOT = 15               # shared slot: 0 = output, 1 = input
 #   16   effective gate RMS this block (post-bias; 0.0 = not learned)
 #   17   median effective AGC gain (min(gain, g_max))
 #   18   learned ambient noise-floor RMS (pre-bias; 0.0 = not learned)
-#   19   reserved
+#   19   tempo / BPM estimate (beats per minute, 0 = unknown)
+TEMPO_SLOT = 19
 METER_GATE_SLOT = 16
 METER_GAIN_SLOT = 17
 METER_FLOOR_SLOT = 18
@@ -644,6 +698,7 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     ring = collections.deque(maxlen=FFT_SIZE * 2)
     groups = np.zeros(N_GROUPS, dtype=np.float32)
     beat = 0.0
+    tempo_state = _TempoTracker()
     bass_hist = collections.deque(maxlen=64)
     gain = np.ones(N_GROUPS, dtype=np.float32)
     grp_avg = np.full(N_GROUPS, 0.02, dtype=np.float32)
@@ -847,6 +902,10 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
             beat = 1.0 if (adj[0] > avg * BEAT_RATIO
                            and adj[0] > BEAT_FLOOR) \
                 else beat * BEAT_DECAY
+            if beat >= 1.0:
+                tempo_state.on_beat()
+            else:
+                tempo_state.decay_check()
         with shared.get_lock():
             shared[0:5] = groups
             shared[5] = rms
@@ -861,6 +920,7 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
             shared[13] = centroid
             shared[14] = flux
             shared[SOURCE_SLOT] = 1.0 if source_is_mic else 0.0
+            shared[TEMPO_SLOT] = tempo_state.bpm()
 
     def _run_mac_output_stage(allow_perm_fallback):
         """Consume the SCK helper's frames, feeding the pipeline.
@@ -2630,6 +2690,8 @@ class AudioTap:
                     "side": vals[12] if len(vals) > 12 else 0.0,
                     "centroid": vals[13] if len(vals) > 13 else 0.0,
                     "flux": vals[14] if len(vals) > 14 else 0.0,
+                    "bpm": vals[TEMPO_SLOT] if len(vals) > TEMPO_SLOT
+                           else 0.0,
                     "gate_rms": gate_rms,
                     "agc_gain": agc_gain,
                     "floor_rms": floor_rms}

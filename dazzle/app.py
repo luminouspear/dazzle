@@ -1268,7 +1268,7 @@ class App:
         for _k, _v in (("rms", 0.0), ("beat", 0.0), ("source", "output"),
                        ("l_rms", 0.0), ("r_rms", 0.0), ("balance", 0.0),
                        ("corr", 0.0), ("side", 0.0), ("centroid", 0.0),
-                       ("flux", 0.0), ("gate_rms", 0.0),
+                       ("flux", 0.0), ("bpm", 0.0), ("gate_rms", 0.0),
                        ("agc_gain", 0.0), ("floor_rms", 0.0)):
             if _k not in data:
                 data[_k] = _v
@@ -1383,6 +1383,7 @@ class App:
             self.audio_side = data.get("side", 0.0)
             self.audio_centroid = data.get("centroid", 0.0)
             self.audio_flux = data.get("flux", 0.0)
+            self.audio_bpm = data.get("bpm", 0.0)
             scene_obj.update_cpu(self, vals, dt, now)
             self._perf_ema("cpu_sim", _pf() - _t1); _t1 = _pf()
             prog = scene_obj.program(self.ctx)

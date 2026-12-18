@@ -1535,27 +1535,33 @@ def build_intel_dmg():
             f.write(hashlib.sha256(
                 open(swift, "rb").read()).hexdigest() + "\n")
 
-    # launcher: reuse the universal binary already built for the
-    # arm64 pass if present; else compile fresh
+    # 3c. Launcher: NEVER reuse dist/launcher.swift — the arm64 build
+    #     wrote it with ITS Python's version interpolated (e.g. 3.14
+    #     from a local Homebrew venv), which would point the intel
+    #     app's 3.13 interpreter at Versions/3.14 → the same
+    #     "Failed to import encodings" DOA that hardcoded versions
+    #     caused on CI (2026-12-14). Regenerate from the template
+    #     with the INTEL python's version (maj/min), always.
     exe = os.path.join(macos_dir, "dazzle")
-    launch_src = os.path.join(DIST, "launcher.swift")
-    if os.path.isfile(launch_src) and shutil.which("swiftc"):
-        rc_a = run(["swiftc", "-O",
-                    "-target", "arm64-apple-macos13.0",
-                    "-o", exe + ".arm64", launch_src]).returncode
-        rc_x = run(["swiftc", "-O",
-                    "-target", "x86_64-apple-macos13.0",
-                    "-o", exe + ".x86_64", launch_src]).returncode
-        if rc_a == 0 and rc_x == 0:
-            run(["lipo", "-create", exe + ".arm64", exe + ".x86_64",
-                 "-output", exe])
-            os.remove(exe + ".arm64")
-            os.remove(exe + ".x86_64")
-        else:
-            raise SystemExit("intel launcher compile failed")
-    else:
-        raise SystemExit("launcher source missing — build the arm64 "
-                         "app first (writes dist/launcher.swift)")
+    launch_src = os.path.join(intel_dist, "launcher_intel.swift")
+    with open(launch_src, "w", newline="\n") as f:
+        f.write(SWIFT_LAUNCHER % maj_min)
+    if shutil.which("swiftc") is None:
+        raise SystemExit("swiftc not found — install Command Line "
+                         "Tools: xcode-select --install")
+    rc_a = run(["swiftc", "-O",
+                "-target", "arm64-apple-macos13.0",
+                "-o", exe + ".arm64", launch_src]).returncode
+    rc_x = run(["swiftc", "-O",
+                "-target", "x86_64-apple-macos13.0",
+                "-o", exe + ".x86_64", launch_src]).returncode
+    if rc_a != 0 or rc_x != 0:
+        raise SystemExit("intel launcher compile failed (arm=%d x86=%d)"
+                         % (rc_a, rc_x))
+    run(["lipo", "-create", exe + ".arm64", exe + ".x86_64",
+         "-output", exe])
+    os.remove(exe + ".arm64")
+    os.remove(exe + ".x86_64")
 
     # Info.plist + PkgInfo + icns
     with open(os.path.join(contents, "Info.plist"), "w",

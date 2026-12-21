@@ -157,6 +157,25 @@ def preset_save(app, slot):
         app.editor.build()
 
 
+def preset_delete(app, slot):
+    """CTRL+SHIFT+digit: clear a saved scene preset slot. Returns
+    True if a saved preset was removed (False if the slot was empty)."""
+    key = preset_key(app)
+    if not key:
+        return False
+    store = preset_store(app).get(key, {})
+    if str(slot) not in store:
+        save_ss(app)
+        app.preset_toast("SLOT [%d] EMPTY" % slot)
+        return False
+    store.pop(str(slot), None)
+    save_ss(app)
+    app.preset_toast("PRESET %d DELETED" % slot)
+    if app.editor_open:
+        app.editor.build()
+    return True
+
+
 def preset_load(app, slot):
     key = preset_key(app)
     if not key:

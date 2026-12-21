@@ -847,6 +847,9 @@ class App:
     def preset_save(self, slot):
         presets_mod.preset_save(self, slot)
 
+    def preset_delete(self, slot):
+        return presets_mod.preset_delete(self, slot)
+
     def preset_load(self, slot):
         presets_mod.preset_load(self, slot)
 

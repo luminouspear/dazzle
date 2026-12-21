@@ -7,6 +7,7 @@
 # PRESET SYSTEM:
 #   * SHIFT/CTRL + digit -> save current QWERTY config + filter to that
 #     slot (instant save). Holding a digit >= 1.5s also saves.
+#   * CTRL+SHIFT + digit -> unsave (delete) that slot's saved preset.
 #   * plain digit        -> load that slot instantly; empty slot loads
 #     scene defaults.
 #   * - / + (EQUAL)      -> previous / next SAVED config for this
@@ -33,11 +34,13 @@
 # 1.0 s cooldown defeating keyboard auto-repeat). The combo is
 # exempt from breaking auto-random; plain S is NOT.
 #
-# AUTO-RANDOM BREAKING: nearly every play-mode action interrupts the
-# auto-randomizer (QWERTY, digits, filters, config/scene changes...).
-# Exempt: A/Shift+A themselves, ESC, F11, H, L, C (clock), K,
-# Ctrl/Alt/Cmd+S, and long-press digit saves (held >= HOLD_SAVE_SECONDS)
-# — a short digit tap still breaks it, decided on key release.
+# AUTO-RANDOM BREAKING: most play-mode actions interrupt the
+# auto-randomizer (QWERTY, filter changes, config/scene changes...).
+# Exempt: A/Shift+A themselves, ESC, F11, H, L, C (clock), K, N/B
+# (manual scene browse), Ctrl/Alt/Cmd+S, preset save/unsave
+# (SHIFT/CTRL/CTRL+SHIFT+digit, and long-press digit saves held >=
+# HOLD_SAVE_SECONDS) — a short digit TAP (a load) still breaks it,
+# decided on key release.
 #
 # GLOBAL KEYS: F / D cycle filters; F11 and double-click fullscreen
 # (both fullscreen the monitor the window is ON).
@@ -96,6 +99,8 @@ AUTO_EXEMPT_KEYS = frozenset((
     K.SEMICOLON,    # perf HUD toggle: diagnostic, non-destructive
     K.BACKSLASH,    # Shift+\ audio-source cycling: infrastructure,
                     # not a config change — exempt like the clock
+    K.N,            # manual scene browse next (vis_next): doesn't
+    K.B,            # end the auto session
 ))
 
 
@@ -105,6 +110,7 @@ def _handle_digit(app, symbol, modifiers, slot):
     derived by the caller so both raw digits (K._1..K._0) and their
     shifted keysyms (!@#$%^&*()) reach this handler.
     SHIFT/CTRL + digit saves instantly (and breaks auto-random).
+    CTRL+SHIFT + digit UNSAVES that slot (clears the saved preset).
     Plain digit loads instantly and arms a hold timer — input.
     on_key_release decides whether the hold reached HOLD_SAVE_SECONDS
     (a save: auto-random survives) or was a short tap (a load:
@@ -112,12 +118,16 @@ def _handle_digit(app, symbol, modifiers, slot):
     print("[save-diag] digit %d mods=%x editor=%r list=%r confirm=%r"
           % (slot, modifiers, app.editor_open, app.list_open,
              app.confirm_quit))
+    if (modifiers & K.MOD_CTRL) and (modifiers & K.MOD_SHIFT):
+        # CTRL+SHIFT+digit: unsave (delete) this slot's saved preset.
+        app.pending_hold = None
+        app.preset_delete(slot)
+        return
     if (modifiers & K.MOD_SHIFT) or (modifiers & K.MOD_CTRL):
         app.preset_save(slot)
         print("[save-diag] preset_save(%d) returned, presets now: %r"
               % (slot, app.scene_settings.get("scene_presets")))
         app.pending_hold = None
-        app.break_auto_random("config saved")
         return
     now = time.monotonic()
     app.preset_load(slot)
@@ -519,10 +529,19 @@ def on_key(app, symbol, modifiers):
     # auto-random. Digits are deferred to key release (long-press
     # saves keep it alive); A/Shift+A manage it themselves;
     # Ctrl/Alt/Cmd+S (screenshot) is exempt; plain S (filter clear)
-    # is NOT.
+    # is NOT. Saving/unsaving a preset (SHIFT/CTRL/CTRL+SHIFT+digit)
+    # and manual scene browsing (N/B) are exempt too — they change
+    # what's on screen without asking to end the auto session.
+    _DIGIT_SYMS = (K._1, K._2, K._3, K._4, K._5,
+                   K._6, K._7, K._8, K._9, K._0)
     is_screenshot_s = (symbol == K.S and (modifiers & SHOT_MODS))
+    is_digit = symbol in _DIGIT_SYMS or symbol in _SHIFTED_DIGIT_SLOTS
+    # SHIFT/CTRL (incl. CTRL+SHIFT) + digit = save/unsave: exempt.
+    # A lone digit tap is a LOAD: breaks auto-random on release.
+    is_preset_save_key = is_digit and bool(
+        modifiers & (K.MOD_SHIFT | K.MOD_CTRL))
     if symbol not in AUTO_EXEMPT_KEYS and not is_screenshot_s \
-            and not ((K._1 <= symbol <= K._9) or symbol == K._0):
+            and not is_preset_save_key and not is_digit:
         app.break_auto_random()
     return EVENT_HANDLED
 

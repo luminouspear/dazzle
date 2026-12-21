@@ -41,8 +41,14 @@ NTRAIL_MAX = 96
 TRAIL_GAIN = 1.7              # phosphor-wake strength (was 0.9)
 EXT_BUDGET_MS = 8.0           # max world-extension work per frame
 LURE_MAX = 64                 # lure BFS depth (cells)
-TEMPO_SAFE = 4                # TEMPO never mutates within this many cells
-TEMPO_PATCHES = 4             # maze patches re-rolled per TEMPO beat-8
+TEMPO_SAFE = 0                # TEMPO never mutates ON an actor's cell
+# swaps re-rolled per TEMPO step, scaled by board size (SCALE_LANES
+# index): bigger board -> proportionally more of it rewires each step
+TEMPO_PATCHES_BY_SCALE = [3, 4, 6, 9]
+TEMPO_PATCHES = TEMPO_PATCHES_BY_SCALE[0]   # fallback if no scale known
+TEMPO_MUTATE_S = 2.0          # wall-clock seconds between TEMPO rewires
+                              # (fallback: TEMPO advances even with no
+                              # beat signal — beats still count too)
 SCALE_LANES = [24, 32, 40, 56]
 CHASERS_START = [2, 3, 4, 5]   # FIXED/TEMPO opening chasers, per scale
 INSET_FRAC = 0.10             # wall inset, fraction of a cell (0 at HUGE)
@@ -53,19 +59,22 @@ FEEDER_BASS_GAIN = 4.0
 SLIDE_S = 0.9
 TRAIL_LIFE = 4.0
 INVINCIBLE_S = 4.0        # runner invincible after eating a power pellet
+STUN_S = 1.0              # runner holds still after smashing a fearless chaser
 # extra-runner limits per FIXED/TEMPO/SIDESCROLL scale (matching
 # CHASERS_START + 4): 2/3/4/5 chasers -> 1/2/3/4 runners; XL caps at 6
-RUNNER_LIMITS = [1, 2, 3, 4]
+RUNNER_LIMITS = [1, 2, 3, 6]
 FRIGHT_ALL_MAX_GW = 24    # boards this narrow: a pellet frightens EVERY chaser
 FRIGHT_RADIUS_FRAC = 0.5  # wider boards: fright reaches this fraction of the board
-POWER_EVERY = 13          # a new power pellet appears after this many dots eaten
+POWER_EVERY = 28          # a new power pellet appears after this many dots eaten
 POWER_START_COUNT = 8     # pellets seeded when a maze is generated
 
 
 RESPAWN_S = 3.0           # respawn delay after the runner is destroyed
 CHASER_SPEED = 2.2
-FLEE_RADIUS = 9            # runner starts dodging within this many cells of a chaser
-PANIC_MULT = 0.55          # chasers crawl while the runner hunts them
+FLEE_RADIUS = 10            # runner starts dodging within this many cells of a chaser
+FRIGHT_HUNT_RADIUS = 8      # frightened chasers hunt vulnerable runners within this range
+PANIC_MULT = 0.55          # (retired: fright crawl is now a literal 0.75
+                           # in _step_chasers; kept so old references stay valid)
 CHTRAIL_MAX = 32           # ghost-wisp trail slots (must match u_chtrail[32])
 CHASER_SPAWN_MIN_DIST = 12.0   # chaser spawns at least this far from runner
 MERGE_ODOMETER = 200       # a cube that travels this far without eating
@@ -73,10 +82,15 @@ MERGE_ODOMETER = 200       # a cube that travels this far without eating
 CLEANUP_OFFVIEW = 100      # cubes this far off view are deleted
 CLEANUP_OFFVIEW_FREE = 1.5  # FREE: runners die right past the view edge
 CHASER_OFFVIEW_S = 6.0     # a chaser off screen this long respawns
+CHASER_IDLE_S = 12.0       # no live chaser this long -> spawn one
 CHASER_OFFVIEW_MARGIN = 6  # cells beyond the view edge = off screen
 DEATH_ANIM_S = 0.5         # cube death animation length (shrink out)
+VICTORY_S = 3.0            # end-of-board victory wiggle + chomp loop
 POWER_MIN_SEP = 4         # power pellets must be this far apart (cells)
 CHOMP_BLINK_HZ = 14.0     # chomp mouth blinks on/off at this rate
+FINALE_DEATH_S = 1.5      # DOT-DEATH finale: triple-fade over the dots
+SPIN_S = 1.5              # chaser death-spin length before it pops
+AFTERIMAGE_S = 1.5        # power-loss ghost after-image lifetime
 POWER_MAX = 40            # cap on simultaneously placed power pellets (u_power slots)
 POWER_LATTICE = 12        # candidate lattice spacing across the maze (cells)
 CHASER_COLS = [(0.95, 0.15, 0.15), (0.95, 0.55, 0.80),
@@ -87,6 +101,8 @@ SWEEP_STEPS = 6             # vertical decisions a committed sweep takes
 TRIM_MARGIN = 12            # cells of off-screen buffer kept
 TRIM_MIN_CUT = 8            # don't bother trimming fewer cells
 LURE_REV_PENALTY = 4.0      # score penalty for a lure path that starts backwards
+EXPLORE_HUNGER = 30.0       # cells travelled w/o eating -> anti-loop explore
+FIELD_RC_DIST = 64          # chaser hunt-field depth (was 24)
 LURE_FWD_BONUS = 1.5        # score bonus for a lure path that keeps heading
 SPLIT_EAT_COUNT = 50        # first cube splits after eating this many
                             # dots; each new cube needs 25 more (50/75/100)
@@ -101,7 +117,7 @@ PALETTES = [
     ("ARCADE",     (0.16, 0.35, 0.95), (1.00, 0.92, 0.55)),
     ("MSPAC",      (0.95, 0.35, 0.60), (1.00, 0.80, 0.30)),
     ("GALAXIAN",   (0.25, 0.45, 1.00), (1.00, 0.30, 0.25)),
-    ("CENTIPEDE",  (0.20, 0.85, 0.35), (1.00, 0.60, 0.15)),
+    ("CENTI",  (0.20, 0.85, 0.35), (1.00, 0.60, 0.15)),
     ("MONO GRN",   (0.20, 0.95, 0.40), (0.55, 1.00, 0.60)),
     ("INV ARCADE", (1.00, 0.92, 0.55), (0.16, 0.35, 0.95)),
     ("INV GLOW",   (0.90, 0.95, 1.00), (0.95, 0.30, 0.60)),
@@ -166,7 +182,12 @@ uniform vec3  u_itrail[48];     // invincible trail (x, y, birth)
 uniform int   u_itrail_n;
 uniform int   u_dying_n;
 uniform float u_cubeat[24];     // per-cube eat pulse (1 -> 0)
+uniform float u_cuberun[24];    // per-cube flee body-motion (0..1)
+uniform float u_cubevic[24];    // per-cube victory wiggle (age s, -1 none)
 uniform float u_cubemouth[24];  // per-cube chomp mouth open (0..1)
+uniform vec3  u_fin;            // finale: (kind 1=dot death 2=maze vic,
+                                //          age s, 0)
+uniform vec3  u_spin[16];       // chaser death-spin (x, y, age s)
 uniform int   u_cubes_n;
 uniform int   u_cube_primary;   // index of the primary cube
 uniform vec4  u_chasers[16];    // (x, y, colour idx, or 4+idx = FLEE)
@@ -184,11 +205,17 @@ vec3 hsv2rgb(float h, float s, float v) {
 }
 
 bool cellWall(ivec2 c) {
-    // OUTSIDE THE GRID = WALL on every side: the view can be a hair
-    // wider than the grid (lane-grid sizing slack), and that overshoot
-    // strip must read as frame wall, not open void.
-    if (c.x < 0 || c.y < 0 || c.x >= u_gw || c.y >= u_gh) return true;
-    return texelFetch(u_tex, c, 0).r > 0.5;
+    // IN GRID: wall comes from the texture.
+    if (c.x >= 0 && c.y >= 0 && c.x < u_gw && c.y < u_gh)
+        return texelFetch(u_tex, c, 0).r > 0.5;
+    // OUTSIDE THE GRID = wall on every side (the view can be a hair
+    // wider than the grid and the overshoot must read as frame wall),
+    // EXCEPT the line beyond a WARP GAP: those cells carry a void
+    // marker in the texture's alpha, and everything past them renders
+    // as black void so the tunnel mouths read as openings leading off
+    // the board, not pockets walled shut.
+    ivec2 a = ivec2(clamp(c.x, 0, u_gw - 1), clamp(c.y, 0, u_gh - 1));
+    return texelFetch(u_tex, a, 0).a < 0.5;
 }
 
 // ---- merged wall shape -------------------------------------------
@@ -292,6 +319,8 @@ float corridorDist(vec2 gc) {
 // Distance to the ROUNDED free-corner cut of the wall cell containing
 // the point (same CAP_R rule as wallCellSdf). Positive = distance to
 // the arc boundary from EITHER side — the sliver just outside the arc
+// the point (same CAP_R rule as wallCellSdf). Positive = distance to
+// the arc boundary from EITHER side — the sliver just outside the arc
 // (still inside the cell) reports the arc distance too, so the field
 // is continuous across the 45-degree diagonal (the old signed version
 // fell back to corridorDist there and drew a tick on lone blocks).
@@ -300,14 +329,18 @@ float roundDist(vec2 gc) {
     ivec2 c = ivec2(floor(gc));
     if (!cellWall(c)) return -1.0;
     vec2 f = gc - vec2(c) - 0.5;
-    float r_ne = (!cellWall(c + ivec2(1, 0)) && !cellWall(c + ivec2(0, 1))
-                  && !cellWall(c + ivec2(1, 1))) ? CAP_R : 0.0;
-    float r_nw = (!cellWall(c + ivec2(-1, 0)) && !cellWall(c + ivec2(0, 1))
-                  && !cellWall(c + ivec2(-1, 1))) ? CAP_R : 0.0;
-    float r_se = (!cellWall(c + ivec2(1, 0)) && !cellWall(c + ivec2(0, -1))
-                  && !cellWall(c + ivec2(1, -1))) ? CAP_R : 0.0;
-    float r_sw = (!cellWall(c + ivec2(-1, 0)) && !cellWall(c + ivec2(0, -1))
-                  && !cellWall(c + ivec2(-1, -1))) ? CAP_R : 0.0;
+    // Round a corner whenever the TWO ORTHOGONAL neighbours are open.
+    // The old rule also demanded the DIAGONAL be open, which left the
+    // WPW/PWP diamond (two wall tips touching corner-to-corner)
+    // perfectly square; those tips are endpoints and should round.
+    float r_ne = (!cellWall(c + ivec2(1, 0)) && !cellWall(c + ivec2(0, 1)))
+                 ? CAP_R : 0.0;
+    float r_nw = (!cellWall(c + ivec2(-1, 0)) && !cellWall(c + ivec2(0, 1)))
+                 ? CAP_R : 0.0;
+    float r_se = (!cellWall(c + ivec2(1, 0)) && !cellWall(c + ivec2(0, -1)))
+                 ? CAP_R : 0.0;
+    float r_sw = (!cellWall(c + ivec2(-1, 0)) && !cellWall(c + ivec2(0, -1)))
+                 ? CAP_R : 0.0;
     float r = f.x > 0.0 ? (f.y > 0.0 ? r_ne : r_se)
                         : (f.y > 0.0 ? r_nw : r_sw);
     if (r <= 0.0) return -1.0;
@@ -380,7 +413,6 @@ vec3 invTrail(vec2 p) {
     }
     return g;
 }
-
 void main() {
     // work in uv space: 0..1 over the actual render target. u_res only
     // supplies the ASPECT (same for window and perf-scaled FBO), so the
@@ -496,6 +528,24 @@ void main() {
         // the (now zero) masks, and the constant wall tint below is
         // skipped via wallVis.
     }
+    // ---- finale overlays --------------------------------------------
+    // u_fin = (kind 1=dot death 2=maze victory, age s, 0)
+    // kind 1: dots fade out THREE times (arcade game-over blink),
+    //         0.5 s per fade, dark by the end of the 1.5 s.
+    // kind 2: a festive light wave sweeps diagonally across the maze
+    //         squares for 3 s, dimming as it goes.
+    float finOn = 1.0;
+    float finWave = 0.0;
+    if (u_fin.x > 0.5 && u_fin.x < 1.5) {
+        float fseg = fract(u_fin.y * 2.0);       // 0.5 s segments
+        finOn = 1.0 - smoothstep(0.10, 0.90, fseg);
+    } else if (u_fin.x > 1.5) {
+        float front = u_fin.y * 34.0;            // wavefront, cells
+        float ddiag = gc.x + gc.y - front;
+        finWave = exp(-ddiag * ddiag * 0.18)
+                * (1.0 - clamp(u_fin.y / 3.0, 0.0, 1.0));
+    }
+
     float wallVis = (style == 8) ? 0.0 : 1.0;
 
     // ---- wall audio-reactivity, per zone ---------------------------
@@ -504,9 +554,11 @@ void main() {
     col += wallCol * edge * (0.35 * zl + 0.22 * beatw2);
     col += wallCol * m0 * (0.10 * zl + 0.06 * beatw2);
     col += wallCol * glow * 0.8 * (m0 + edge);
-    // spectral wake while invincible: additive ghost glow over the
-    // corridors behind the cubes
-    col += itg * (1.0 - m0);
+    // MAZE-VICTORY wave: a travelling light band along the walls
+    col += (wallCol * 2.2 + vec3(0.35)) * finWave * (m0 + edge)
+         * wallVis;
+    // spectral wake REMOVED: nothing additive is drawn behind
+    // powered runners any more (user call).
 
     float pelD = pelletDist(gc);
     // ---- pellet audio-reactivity + life ----------------------------
@@ -549,8 +601,14 @@ void main() {
     } else {
         lit = tw * amp * (0.82 + 0.55 * beatw + 0.30 * rms);
     }
+    // dot visibility under the finale: DOT-DEATH blinks the whole
+    // field out in three fades; MAZE-VICTORY leaves dots alone
+    float finDot = 1.0;
+    if (u_fin.x > 0.5 && u_fin.x < 1.5) finDot = finOn;
+
     col = mix(col, u_cpel * lit,
-              smoothstep(psz + 0.05, psz - 0.01, pelD) * (1.0 - m0));
+              smoothstep(psz + 0.05, psz - 0.01, pelD)
+              * (1.0 - m0) * finDot);
     // rms halo: the whole pellet field glows as the music swells
     col += u_cpel * clamp(glow, 0.0, 1.0)
          * smoothstep(0.30, 0.10, pelD) * (1.0 - m0);
@@ -584,6 +642,25 @@ void main() {
               smoothstep(pwsz + 0.06, pwsz - 0.01, pD) * (1.0 - m0));
     col += u_cpel * (0.20 + 0.30 * flashy)
          * exp(-pD * pD * 9.0) * (1.0 - m0);
+
+    // ---- chaser death-spins: each spins a 6-armed star fast and
+    // shrinks slightly, at its frozen cell — drawn BEFORE the live
+    // chasers so a live body would sit on top (they never coexist).
+    for (int si = 0; si < 16; si++) {
+        vec3 sp = u_spin[si];
+        if (sp.z < 0.0) continue;
+        float sage = sp.z;
+        vec2 scp = gc - (floor(sp.xy + 0.5) + vec2(0.5));
+        float sa = atan(scp.y, scp.x) - u_time * 11.0;
+        float sr = (0.17 + 0.24 * pow(abs(cos(sa * 3.0)), 0.55))
+                 * (1.0 - 0.25 * sage);
+        float sm = 1.0 - smoothstep(sr, sr + 0.05, length(scp));
+        // neutral white-grey spin: these chasers are no longer "live"
+        // (fright dropped), the spin reads as their wind-down
+        col = mix(col, vec3(0.92, 0.92, 0.88), sm);
+        col += vec3(0.92, 0.92, 0.88) * 0.25
+             * exp(-dot(scp, scp) * 24.0);
+    }
 
     // ---- ghosts (EYE figure) with a ghostly trail ------------------
     // wisps first so bodies draw on top
@@ -622,7 +699,8 @@ void main() {
         // SPIKE ghost: a rotating 6-armed star. All smoothsteps use
         // increasing edges — this driver miscompiles reversed edges
         // inside dynamic loops.
-        float gsa = atan(cp.y, cp.x) - u_time * 4.0;
+        float gsa = atan(cp.y, cp.x) - u_time * 4.0
+                 * (flee ? -0.5 : 1.0);
         float gsr = 0.17 + 0.24 * pow(abs(cos(gsa * 3.0)), 0.55);
         float gm = 1.0 - smoothstep(gsr, gsr + 0.05, d);
         float gg = 0.35;
@@ -666,9 +744,19 @@ void main() {
         float cbuu = dot(cbrp, cbdir);               // along travel
         float cbvv = dot(cbrp, cbperp);              // across
         float cbeat = u_cubeat[cb_i];
-        float cbescal = (1.0 + 0.55 * cbeat) * 1.15; // stretch along travel
-        float cbecrsh = 1.0 / (1.0 + 0.45 * cbeat);  // squash across
-        vec2 cbq = vec2(cbuu / cbescal, cbvv / cbecrsh);
+        float cbrun = clamp(u_cuberun[cb_i], 0.0, 1.0);
+        // body motion: the eat-stretch, plus a RUN pulse while fleeing
+        // (same stretch, pulsing so it reads as urgent footfall). The
+        // mouth is closed while fleeing (the sim zeroes it), so the
+        // stretch reads as a runner leaning into the sprint.
+        float cbstretch = cbeat + 0.55 * cbrun;
+        float cbescal = (1.0 + 0.55 * cbstretch) * 1.15; // along travel
+        float cbecrsh = 1.0 / (1.0 + 0.45 * cbstretch);  // squash across
+        // VICTORY: stay put and chomp happily left/right (no drift)
+        float cbvic = u_cubevic[cb_i];
+        float cbuu2 = dot(cbrp, cbdir);
+        float cbvv2 = dot(cbrp, cbperp);
+        vec2 cbq = vec2(cbuu2 / cbescal, cbvv2 / cbecrsh);
         float cbqd = length(cbq);
         float cbm = 0.0;                             // body mask
         // bigger, beat-pumped body; rms adds a gentle swell
@@ -686,10 +774,55 @@ void main() {
         // dot. Carving the mask (rather than tinting) keeps it visible
         // on the bright invincible body too.
         float open_f = clamp(u_cubemouth[cb_i], 0.0, 1.0);
-        vec2 mbp = vec2(cbuu - (cbR * 0.92 - 0.06), cbvv);
-        float mouth = 1.0 - smoothstep(0.13, 0.17,
-                                       max(abs(mbp.x), abs(mbp.y)));
-        cbm *= 1.0 - mouth * open_f;
+        // Mouth carved in NORMALISED body space (cbq): the visible
+        // edge sits at cbR*0.92 there regardless of the eat/run
+        // stretch. Carving in raw coords sank the bite INSIDE the
+        // stretched body — invisible whenever the runner moved fast
+        // along its axis (the disappearing-mouth bug). The hot lip
+        // is localized to the mouth tip (the old half-plane version
+        // washed half the screen grey while powered).
+        float mpush = cbR * 0.92 + 4.0 / 900.0 * u_cell;
+        float mh = 0.11;        // mouth half-size (across travel)
+        if (cbinv > 0.5) {
+            // POWERED MOUTH: pushed WELL past the visible edge and
+            // made BIG — a wide open bite that must read through the
+            // bloom. Dark rim shading inside the carve (see below)
+            // keeps the hole visible against the icy body.
+            mpush = cbR * 1.45 + 4.0 / 900.0 * u_cell;
+            mh = 0.20;
+        }
+        if (cbvic >= 0.0) {
+            // VICTORY: the body stays centred in its cell and the
+            // mouth chomps happily, alternating LEFT and RIGHT.
+            float vph = cbvic * 9.5;
+            float side = sin(vph) >= 0.0 ? 1.0 : -1.0;
+            float open_v = abs(sin(vph));
+            vec2 vbp = vec2(side * mpush, 0.0);
+            float vmouth = 1.0 - smoothstep(0.11, 0.15,
+                                            max(abs(cbq.x - vbp.x),
+                                                abs(cbq.y)));
+            cbm *= 1.0 - vmouth * open_v;
+        } else {
+            vec2 mbp = vec2(cbq.x - mpush, cbq.y);
+            float mrad = max(abs(mbp.x), abs(mbp.y));
+            float mouth = 1.0 - smoothstep(mh, mh + 0.03, mrad);
+            cbm *= 1.0 - mouth * open_f;
+            if (cbinv > 0.5) {
+                // DARK THROAT: tint the carve's inner floor to near
+                // black so the open bite reads as a HOLE through the
+                // bloom, not a subtle notch. Applied via mix before
+                // the body colour lands on top (the body mask now
+                // has the carve cut out, so this shows through).
+                col = mix(col, vec3(0.01, 0.02, 0.03),
+                          mouth * open_f * 0.9);
+                // tiny hot-white lip AT the mouth tip only
+                col += vec3(1.0, 0.99, 0.96)
+                     * 0.55 * open_f
+                     * exp(-pow(length(vec2(cbq.x - (mpush + 0.02),
+                                            cbq.y)) / 0.09, 2.0));
+            }
+        }
+        // thin live rim so the shape reads without washing to white
         // thin live rim so the shape reads without washing to white
         float cbrim = exp(-pow((cbqd - (cbR * 0.95)) / 0.09, 2.0)) * 0.35;
         // eat-pop: a quick swallow-flash on the body (no ring trail).
@@ -698,12 +831,13 @@ void main() {
         col += vec3(1.0, 0.98, 0.94) * (0.30 + 0.35 * cbeat)
              * smoothstep(0.09, 0.01, cbqd) * (1.0 - 0.4 * cbinv);
         // invincible: big icy bloom around the whole cube (contrast
-        // boost) — wide soft halo + a tight hot ring at the edge.
+        // boost) — strengthened: wider soft halo + brighter ring.
+        // Purely radial (gaussians), so it cannot flood the screen.
         if (cbinv > 0.5) {
             float pulse = 0.85 + 0.35 * sin(u_time * 9.0);
             col += vec3(0.55, 0.95, 1.00) * pulse
-                 * (0.55 * exp(-cbqd * cbqd * 5.0)
-                    + 0.9 * exp(-pow((cbqd - cbR) / 0.10, 2.0)));
+                 * (0.75 * exp(-cbqd * cbqd * 8.0)
+                    + 1.35 * exp(-pow((cbqd - cbR) / 0.12, 2.0)));
         }
     }
 
@@ -720,7 +854,27 @@ void main() {
         vec3 dc = dy.w > 0.5
             ? vec3(0.25, 0.55, 1.00)                       // ghost burst
             : mix(u_cpel, vec3(1.0, 0.97, 0.90), 0.22) * 1.3;
-        if (dy.w > 0.5) {
+        if (dy.w > 1.5) {
+            // IMPACT: powered runner smashes a fearless ghost — a
+            // double shockwave ring + sparks in the runner colour.
+            // No deflate: the runner survives.
+            float rr = 0.10 + ph * 0.85;
+            col += dc * exp(-pow((length(drp) - rr) / 0.10, 2.0))
+                 * (1.0 - ph) * 1.5;
+            float rr2 = 0.05 + ph * 1.25;
+            col += dc * exp(-pow((length(drp) - rr2) / 0.14, 2.0))
+                 * (1.0 - ph) * (1.0 - ph) * 0.9;
+            float fa = dy.x * 0.913 + dy.y * 1.317;
+            for (int sp = 0; sp < 8; sp++) {
+                float a2 = fa + float(sp) * 0.785;
+                vec2 sv = vec2(cos(a2), sin(a2))
+                        * (0.2 + 1.0 * ph * (0.55 + 0.45
+                           * fract(sin(fa * 12.9 + float(sp) * 4.7) * 91.7)));
+                float sd = length(drp - sv);
+                float spark = exp(-sd * sd * 130.0) * (1.0 - ph);
+                col += vec3(1.0, 0.98, 0.94) * spark * 1.2;
+            }
+        } else if (dy.w > 0.5) {
             // GHOST: an expanding burst ring plus flying sparks that
             // each fly outward on their own hash angle and fade out.
             float rr = 0.15 + ph * 0.95;
@@ -736,6 +890,22 @@ void main() {
                 float spark = exp(-sd * sd * 130.0) * (1.0 - ph);
                 col += dc * spark * 1.5;
             }
+        } else if (dy.w > 2.5) {
+            // POWER-LOSS AFTER-IMAGE (kind 3): a translucent icy
+            // silhouette where the runner's power ran out. Holds for
+            // ~0.5 s, then fades and shrinks over the remaining life
+            // (~1.5 s total). Subtle by design — it marks the spot,
+            // it doesn't light the room.
+            float pha = clamp(dy.z / 1.5, 0.0, 1.0);   // 0..1 over 1.5 s
+            float ftail = smoothstep(0.33, 1.0, pha);  // 0 held, 1 gone
+            float fade = 1.0 - ftail;
+            float sc2 = 1.0 - 0.45 * ftail;            // 1.0 -> 0.55
+            vec2 aq = drp / max(sc2, 0.05);
+            float am = smoothstep(0.34, 0.27, length(aq));
+            col = mix(col, vec3(0.55, 0.95, 1.00),
+                      am * 0.30 * fade);
+            col += vec3(0.55, 0.95, 1.00) * 0.35 * fade
+                 * exp(-pow((length(drp) - 0.33) / 0.05, 2.0));
         } else {
             // RUNNER: the old deflate, plus a flashburst: a quick
             // bright flash + a shockwave ring in the first frames.
@@ -1040,6 +1210,40 @@ def _ring_reachable(grid, ring):
     return False
 
 
+def _fix_pinches(grid, gw, gh):
+    """Resolve diagonal pinches (two wall cells touching corner to
+    corner, WP/PW): open ONE of the two touching wall cells so the
+    corner can round. Opening is safe when it neither creates a 2x2
+    open block nor disconnects the corridor; if it does, open the
+    OTHER cell instead; if both fail, leave the pinch (visual only)."""
+    for (x, y) in list(grid.keys()):
+        if grid.get((x, y), 1) != 1 or x >= gw - 1 or y >= gh - 1:
+            continue
+        a, b = grid.get((x + 1, y), 1), grid.get((x, y + 1), 1)
+        c, d = grid.get((x + 1, y + 1), 1), grid.get((x, y), 1)
+        if (c, d, a, b) != (0, 1, 1, 0) and (a, b, c, d) != (0, 1, 1, 0):
+            continue
+        # pinch: diagonally opposite walls in this 2x2
+        diag = [(x, y), (x + 1, y + 1)] if d == 1 else \
+               [(x + 1, y), (x, y + 1)]
+        random.shuffle(diag)
+        for wall in diag:
+            grid[wall] = 0
+            ok = True
+            for jx in range(x - 1, x + 2):
+                for jy in range(y - 1, y + 2):
+                    if _is_bad_block(grid, jx, jy):
+                        ok = False
+                        break
+                if not ok:
+                    break
+            if ok and not _corridor_connected(grid):
+                ok = False
+            if ok:
+                break
+            grid[wall] = 1
+
+
 def _stamp_blocks(grid, gx0, gy0, gw, gh, tries=6):
     """With a small chance, convert a rectangle of corridors into a
     solid wall block (2x2 .. 3x3), merging with adjacent walls. The
@@ -1322,6 +1526,15 @@ class PacMazeScene(Scene):
         self._chaser_flip = False
         self._pal_shift = 0.0      # palette hue rotation (advances on game over)
         self.dying = []            # cubes animating out (0.5 s shrink)
+        self.victory_until = -1.0  # > now while the board-clear wiggle plays
+        # FINALE: (kind, t0) — 1 = DOT DEATH (1.5 s arcade triple-fade
+        # over the dots, before the board resets), 2 = MAZE VICTORY
+        # (3 s festive wave over the maze squares). The runner keeps
+        # its victory dance through the finale; the reset happens when
+        # the finale ends.
+        self.finale = None
+        self.spinners = []
+        self._resume_chasers = None
         self._itrail = deque()     # invincible wake (spectral)
         self._zoom = 18
         self._gh = self._zoom + 12
@@ -1354,6 +1567,7 @@ class PacMazeScene(Scene):
         self.trans = None
         self._beat_prev = 0.0
         self._beats = 0
+        self._tempo_mut_t = -9.0   # last wall-clock TEMPO rewire
         self._scale_seen = SCALE_LANES[0]
         self._scale_idx = 0
         self._now = 0.0
@@ -1416,6 +1630,7 @@ class PacMazeScene(Scene):
                 "hunger": 0, "odo": 0, "splits": 0,
                 "inv": 0.0, "run_x": 0.0, "sweep": None,
                 "inside_pellet": False, "mouth": 0.0,
+                "fleeing": False, "vic_age": -1.0,
                 "warp_lock": None}
 
     def _spawn_cubes(self):
@@ -1424,12 +1639,24 @@ class PacMazeScene(Scene):
         self._primary = 0
 
     def _start_cycle(self, now=None):
-        """Fresh level/cycle: one cube, and one ghost to worry about."""
+        """Fresh level/cycle: one cube, and one ghost to worry about —
+        unless a DOT-DEATH finale just played, in which case the
+        surviving chasers resume hunting from where they stood
+        (self._resume_chasers set by _finish_finale)."""
         self._spawn_cubes()
-        self.chasers = []
+        resumed = getattr(self, "_resume_chasers", None)
+        self._resume_chasers = None
+        self.chasers = resumed if resumed else []
         self._chtrail.clear()
         self._cycle_t0 = getattr(self, "_now", 0.0)
-        self._spawn_start_chasers()
+        self._nochaser_t0 = 0.0
+        if resumed:
+            # the survivors ARE the wave; just refresh their LRU maps
+            for ch in self.chasers:
+                if len(ch) > 9:
+                    ch[9] = []
+        else:
+            self._spawn_start_chasers()
 
     def _primary_cube(self):
         if not self.cubes:
@@ -1521,6 +1748,7 @@ class PacMazeScene(Scene):
         self._apply_frame()
         self._bump_grid_ver()
         self._eaten.clear()
+        self._tempo_moved = set()
         self._refresh_dots()
         self._mark_walls_dirty()
         self.trail.clear()
@@ -1533,6 +1761,7 @@ class PacMazeScene(Scene):
         self._dot_since_power = 0
         self._board_clear_latched = False
         self._cycle_t0 = getattr(self, "_now", 0.0)
+        self._nochaser_t0 = 0.0
         if old_cubes:
             self._rescue_cubes(old_cubes)
         else:
@@ -1645,9 +1874,22 @@ class PacMazeScene(Scene):
     def _chaser_tick(self, now):
         """Keep the board at (runners + 1) chasers at most: when the
         runner count drops, trim the newest excess chasers. Chasers
-        that sit off screen for CHASER_OFFVIEW_S are relocated."""
+        that sit off screen for CHASER_OFFVIEW_S are relocated.
+
+        NO-CHASER SAFETY NET: a mode with zero live chasers for
+        CHASER_IDLE_S seconds gets one spawned (so the board is never
+        left completely unthreatened)."""
         cap = self._chaser_cap()
         alive = [c for c in self.chasers if c[4] > 0]
+        if not alive:
+            t0 = getattr(self, "_nochaser_t0", 0.0)
+            if t0 == 0.0:
+                self._nochaser_t0 = now
+            elif now - t0 >= CHASER_IDLE_S:
+                self._spawn_chaser()
+                self._nochaser_t0 = 0.0
+        else:
+            self._nochaser_t0 = 0.0
         # the opening wave legitimately exceeds the cap until the
         # runner count grows: give the cycle's first 20 s amnesty so
         # the opening chasers aren't insta-trimmed next frame
@@ -1683,6 +1925,22 @@ class PacMazeScene(Scene):
                         ch[8] = None
                 ch[7] = 0.0
 
+    def _start_victory(self, now):
+        """Board cleared: the runners start their 3 s victory wiggle
+        (vic_age = 0) and loop the chomp; chasers on screen spin in
+        place for 1.5 s (fright dropped to their own colour) and then
+        pop; the maze squares play a festive wave (MAZE-VICTORY
+        finale) for the same 3 s. Reset when victory_until passes."""
+        self.spinners = [(float(c[0]), float(c[1]), now)
+                         for c in self.chasers if c[4] > 0]
+        for ch in self.chasers:
+            if len(ch) > 6:
+                ch[6] = 0.0
+        for cu in self.cubes:
+            cu["vic_age"] = 0.0
+            cu["fleeing"] = False
+        self.victory_until = now + VICTORY_S
+
     def _palette_shift(self):
         """Advance the palette hue rotation (called on game over) so
         each fresh run has a visibly different colour scheme."""
@@ -1690,21 +1948,45 @@ class PacMazeScene(Scene):
 
     def _game_over(self, now):
         """The runner is trapped (SIDESCROLL pocket with no pellets in
-        reach): end the run like the last cube dying — the level resets
-        after RESPAWN_S."""
+        reach) or the last runner died: start the DOT-DEATH finale —
+        a 1.5 s arcade triple-fade over the dots (the chasers still on
+        screen spin in place, any fright dropped) — and only then
+        reset the board."""
         self._palette_shift()
-        for cu in list(self.cubes):
-            self.dying.append({"x": cu["x"], "y": cu["y"], "t0": now})
-        self.cubes = []
-        self._primary = 0
-        self.chasers = []
+        # DOT-DEATH finale: the chasers STAY ALIVE — they spin in
+        # place for FINALE_DEATH_S (fright dropped to their own
+        # colour), then resume hunting from where they stand on the
+        # fresh board (see _finish_finale).
+        self.finale = (1, now)
+        self.spinners = [(float(c[0]), float(c[1]), now)
+                         for c in self.chasers if c[4] > 0]
+        for ch in self.chasers:
+            if len(ch) > 6:
+                ch[6] = 0.0
+
+    def _finish_finale(self, now, keep_chasers=False):
+        """The finale animation ran its course: do the actual reset —
+        pellets respawned, a fresh cube after RESPAWN_S. On a death
+        reset the chasers survived the spin (keep_chasers) and resume
+        hunting from where they stand; on a cleared board they are
+        already gone."""
+        self.finale = None
+        self.spinners = []
+        if not keep_chasers:
+            self.chasers = []
+        else:
+            # hand the survivors across the respawn: _respawn_runner
+            # calls _start_cycle (which rebuilds the chaser wave) —
+            # this flag makes it restore the spinning chasers instead
+            self._resume_chasers = list(self.chasers)
         self._chtrail.clear()
         self._eaten.clear()
+        self._tempo_moved = set()
         self._refresh_dots()
         self._mark_walls_dirty()
         self._board_clear_latched = False
         self._respawn_at = now + RESPAWN_S
-        self._board_clear_latched = False
+        self._palette_shift()
 
     def _huntable(self, cx, cy):
         """True if any pellet (dot or power pellet) is reachable from
@@ -1785,9 +2067,17 @@ class PacMazeScene(Scene):
         c = self._pick_chaser_cell()
         if c is None:
             return
-        col_i = len(self.chasers) % 4
+        # colour: RANDOM, preferring a colour no live chaser already
+        # wears (distinct palette when possible). The old pick was
+        # len(self.chasers) % 4 — with the roster mostly at size 1
+        # that always resolved to 0 (red), so every respawn looked
+        # identical.
+        used = {ch[3] for ch in self.chasers if ch[4] > 0}
+        fresh = [i for i in range(4) if i not in used]
+        col_i = random.choice(fresh) if fresh else random.randrange(4)
         self.chasers.append([float(c[0]), float(c[1]), (0, 0), col_i, 1,
-                             None, 0.0, 0.0, None])
+                             None, 0.0, 0.0, None,
+                             deque(maxlen=16)])
         # 6 = fright, 7 = off-view since, 8 = warp lock
 
     def _cube_destroyed(self, now, cube):
@@ -1809,16 +2099,10 @@ class PacMazeScene(Scene):
             elif self._primary == idx:
                 self._primary = min(idx, len(self.cubes) - 1)
             return
-        # last cube gone: reset the level
-        self._primary = 0
-        self.chasers = []
-        self._chtrail.clear()
-        self._eaten.clear()
-        self._refresh_dots()
-        self._mark_walls_dirty()
-        self._board_clear_latched = False
-        self._respawn_at = now + RESPAWN_S
-        self._palette_shift()
+        # last cube gone: DOT-DEATH finale first (1.5 s arcade
+        # triple-fade over the dots, chasers spinning in place), then
+        # the real reset (see _finish_finale)
+        self._game_over(now)
 
     def _spawn_cube_at(self, cx, cy, gen=0):
         """A new runner at the given cell, on its own route (a different
@@ -1836,6 +2120,20 @@ class PacMazeScene(Scene):
         self._start_cycle(now)      # fresh cycle: one cube + one ghost
         # jump somewhere random far from previous spot
         cand = [c for c, v in self.grid.items() if v == 0 and c in self.dots]
+        # keep the respawn OFF any surviving chaser's cell (the DOT-
+        # DEATH finale resumes chasers in place on the fresh board)
+        safe_margin = 2
+        if getattr(self, "chasers", None):
+
+            def chaser_free(c):
+                return all((c[0] - int(round(ch[0]))) ** 2
+                           + (c[1] - int(round(ch[1]))) ** 2
+                           > safe_margin ** 2
+                           for ch in self.chasers if ch[4] > 0)
+
+            near = [c for c in cand if chaser_free(c)]
+            if near:
+                cand = near
         if self._q == Q_SIDE:
             # SIDESCROLL: respawn ON SCREEN, as close to the view
             # centre as the maze allows (and right of the wall edge)
@@ -1970,10 +2268,18 @@ class PacMazeScene(Scene):
                 out.append((dx, dy))
         return out
 
-    def _warped(self, x, y, locked_to=None):
-        """If (x, y) sits on a frame-gap cell, teleport to its twin:
-        the walker continues from the twin with the SAME heading, plus
-        the gap's inward nudge so it emerges walking INTO the maze.
+    def _warped(self, px, py, x, y, locked_to=None):
+        """Crossing a frame gap teleports the walker to the twin gap
+        with the SAME heading plus the twin's inward nudge so it
+        emerges walking INTO the maze.
+
+        (px, py) is the position BEFORE this movement step, (x, y)
+        after it. Fast walkers can overshoot the 2-cell gap cell in
+        one step (the rounded key then falls OUTSIDE the grid and the
+        plain lookup misses) — the crossed gap is recovered from the
+        pre-step position and the crossing axis, so the border is
+        never physically crossed and nobody slides along the frame.
+
         locked_to = a twin cell this walker just emerged on: warping
         is suppressed while it stands there (the half-cell arrival
         nudge rounds back onto the twin gap, which would otherwise
@@ -1981,6 +2287,23 @@ class PacMazeScene(Scene):
         bug). Returns None when there is no warp at (x, y)."""
         key = (int(round(x)), int(round(y)))
         w = self._warps.get(key)
+        if w is None and (x < 0.0 or x > self._gw - 1.0
+                          or y < 0.0 or y > self._gh - 1.0):
+            # overshoot: recover the gap that was crossed from the
+            # pre-step cell + the axis of travel. The gap sits ON the
+            # edge that was crossed (top edge = y 0, bottom edge =
+            # y gh-1, left = x 0, right = x gw-1).
+            pk = (int(round(px)), int(round(py)))
+            if y < 0.0:                      # crossed the TOP edge
+                cand = (pk[0], 0)
+            elif y > self._gh - 1.0:         # crossed the BOTTOM edge
+                cand = (pk[0], self._gh - 1)
+            elif x > self._gw - 1.0:         # crossed the RIGHT edge
+                cand = (self._gw - 1, pk[1])
+            else:                            # crossed the LEFT edge
+                cand = (0, pk[1])
+            if cand != locked_to:
+                w = self._warps.get(cand)
         if w is None or key == locked_to:
             return None
         tx, ty = w[0]
@@ -2041,13 +2364,6 @@ class PacMazeScene(Scene):
                 dist[n] = d0 + 1
                 prev[n] = (px, py)
                 qd.append(n)
-            w = self._warps.get((px, py))
-            if w is not None:
-                tw = w[0]
-                if tw not in dist:
-                    dist[tw] = d0 + 1
-                    prev[tw] = (px, py)
-                    qd.append(tw)
                 is_power = n in self.power
                 if (n in self.dots) or is_power:
                     node = n
@@ -2062,6 +2378,13 @@ class PacMazeScene(Scene):
                     elif step == (c["d"][0], c["d"][1]):
                         sc -= LURE_FWD_BONUS
                     cands.append((sc, n))
+            w = self._warps.get((px, py))
+            if w is not None:
+                tw = w[0]
+                if tw not in dist:
+                    dist[tw] = d0 + 1
+                    prev[tw] = (px, py)
+                    qd.append(tw)
         if not cands:
             c["lure_cells"] = None
             c["lure_tgt"] = None
@@ -2127,6 +2450,19 @@ class PacMazeScene(Scene):
         takes its own route."""
         x, y, d = c["x"], c["y"], c["d"]
         visit = c["visit"]
+        # STUN: the cube exploded into a fearless chaser and is
+        # holding still until stun_until passes (collisions still
+        # register, nothing moves).
+        if c.get("stun_until", 0.0) > self._now:
+            c["x"], c["y"] = x, y
+            # STUNNED = sitting in one spot after smashing a chaser:
+            # keep the chomping animation running (like victory — the
+            # mouth loops open/closed at the chomp rate while it eats
+            # the air where the chaser used to be).
+            c["mouth"] = (1.0 if (self._now * CHOMP_BLINK_HZ) % 1.0 < 0.5
+                          else 0.0)
+            c["fleeing"] = False
+            return
         travelled = speed * dt
         while travelled > 1e-4:
             cx, cy = int(round(x)), int(round(y))
@@ -2185,35 +2521,73 @@ class PacMazeScene(Scene):
                         cand = [(fv, dd) for dd, fv in zip(options, fvals)]
                         cand.sort(key=lambda t: t[0])
                         d = cand[0][1]
+                        c["fleeing"] = False
                     elif (not inv) and self.chasers \
                             and min(fvals) < FLEE_RADIUS:
                         # FLEE: up the chaser-distance gradient,
-                        # stale-arm tie-break so it never shuttles
+                        # stale-arm tie-break so it never shuttles.
+                        # While fleeing the cube heads for a POWER
+                        # PELLET if one exists — routing beats pure
+                        # gradient aim only when it does not walk into
+                        # the threat.
+                        c["fleeing"] = True
+                        flee_dir = None
+                        if self.power:
+                            flee_dir = self._lure_step(c, cx, cy, options)
                         cand = []
                         for dd, fv, t in zip(options, fvals, threats):
                             age = c["step_i"] - visit.get(t, -1)
-                            cand.append((-min(fv, 1 << 29), -age, dd))
-                        cand.sort(key=lambda t: (t[0], t[1]))
-                        d = cand[0][2]
+                            # a power-pellet lure step was already
+                            # safety-vetted above; otherwise pure flee
+                            if flee_dir is not None and dd == flee_dir:
+                                cand.append((0, -min(fv, 1 << 29),
+                                             -age, dd))
+                            else:
+                                cand.append((1, -min(fv, 1 << 29),
+                                             -age, dd))
+                        cand.sort(key=lambda t: (t[0], t[1], t[2]))
+                        d = cand[0][3]
                     else:
+                        c["fleeing"] = False
                         # LURE: shortest path to the nearest pellet,
                         # with a local graze fallback when nothing is
-                        # in reach.
-                        ld = self._lure_step(c, cx, cy, options)
-                        if ld is not None:
-                            d = ld
-                        else:
+                        # in reach. Long stretches without a pellet
+                        # (pellet-scarce FREE worlds) switch to
+                        # ANTI-LOOP EXPLORE: the least-recently-
+                        # visited arm wins (dot arms preferred), so
+                        # blind wandering becomes systematic coverage
+                        # instead of a circuit.
+                        if c.get("hungry_d", 0.0) >= EXPLORE_HUNGER:
                             cand = []
                             for dd in options:
-                                score = sum(
-                                    1 for k in range(1, 4)
-                                    if (cx + dd[0] * k, cy + dd[1] * k)
-                                    in self.dots)
                                 ahead = (cx + dd[0], cy + dd[1])
+                                da = 1 if ahead in self.dots else 0
                                 age = c["step_i"] - visit.get(ahead, -1)
-                                cand.append((score, age, dd))
-                            cand.sort(key=lambda t: (-t[0], -t[1]))
+                                cand.append((-da, -age, dd))
+                            cand.sort(key=lambda t: (t[0], t[1]))
                             d = cand[0][2]
+                            c["hungry_d"] -= 10.0
+                            c["sweep"] = None
+                            c["sweep_steps"] = 0
+                        else:
+                            ld = self._lure_step(c, cx, cy, options)
+                            if ld is not None:
+                                d = ld
+                            else:
+                                cand = []
+                                for dd in options:
+                                    score = sum(
+                                        1 for k in range(1, 4)
+                                        if (cx + dd[0] * k,
+                                            cy + dd[1] * k)
+                                        in self.dots)
+                                    ahead = (cx + dd[0], cy + dd[1])
+                                    age = (c["step_i"]
+                                           - visit.get(ahead, -1))
+                                    cand.append((score, age, dd))
+                                cand.sort(key=lambda t:
+                                          (-t[0], -t[1]))
+                                d = cand[0][2]
             elif len(options) == 1:
                 d = options[0]
             visit[(cx, cy)] = c["step_i"]
@@ -2224,16 +2598,21 @@ class PacMazeScene(Scene):
                 cut = c["step_i"] - 128
                 c["visit"] = visit = {k: v for k, v in visit.items()
                                       if v >= cut}
+            px, py = x, y
             step = min(travelled, 1.0)
             x += d[0] * step
             y += d[1] * step
             c["hunger"] += 1
+            c["hungry_d"] = c.get("hungry_d", 0.0) + step
             travelled -= step
-            warp = self._warped(x, y, c.get("warp_lock"))
+            warp = self._warped(px, py, x, y, c.get("warp_lock"))
             if warp is not None:
                 x, y, ox, oy = warp
-                x += ox * 0.5        # nudge off the twin gap cell
-                y += oy * 0.5
+                # nudge a FULL cell in off the twin gap: a half-cell
+                # offset (x.5) straddles the shader's floor(p+0.5)
+                # cell snap and draws the body on the frame row
+                x += ox * 1.0
+                y += oy * 1.0
                 c["warp_lock"] = (int(round(x)), int(round(y)))
             x = min(max(x, 0.0), self._gw - 1.0)
             y = min(max(y, 0.0), self._gh - 1.0)
@@ -2243,19 +2622,25 @@ class PacMazeScene(Scene):
             cc = (int(round(x)), int(round(y)))
             if cc in self.dots or cc in self.power:
                 c["chomp_cell"] = cc         # ENTERING a pellet tile
-            if cc in self.dots:
-                self.dots.discard(cc)
+            is_dot = cc in self.dots
+            is_power = cc in self.power
+            if is_dot or is_power:
+                if is_dot:
+                    self.dots.discard(cc)
                 self._eaten.add(cc)
                 self._sync_pixel(cc[0], cc[1])
                 self._pix_edits.add(cc)
                 c["eat_at"] = self._now
                 c["eat"] += 1
                 c["hunger"] = 0
-                self.trail.append((float(cc[0]), float(cc[1]),
-                                   self._now, 1.0))
-                if len(self.trail) > NTRAIL_MAX:
-                    self.trail.popleft()
-                if cc in self.power:
+                c["hungry_d"] = 0.0
+                # PHOSPHOR WAKE REMOVED: every eaten dot used to stamp
+                # a 4-second heat blob here (self.trail -> u_trail ->
+                # trailGlow), which stacked into a bright comet
+                # trailing the runner — worst while powered. The wake
+                # is gone; the trail deque/uniform stay (harmless,
+                # always empty) to keep the plumbing valid.
+                if is_power:
                     self.power.discard(cc)
                     # only THIS cube turns invincible
                     c["inv"] = self._now + INVINCIBLE_S
@@ -2315,6 +2700,11 @@ class PacMazeScene(Scene):
             # entry because the wave starts at phase 0 -> ON
             c["mouth"] = 1.0 if (self._now * CHOMP_BLINK_HZ) % 1.0 < 0.5 \
                 else 0.0
+        # FLEEING: no mouth — the runner sprints lean-stretched instead
+        # (the shader reads c["fleeing"] via u_cuberun). A pellet-eat
+        # chomp or a collision still gets its mouth back on that frame.
+        if c.get("fleeing") and c.get("eat_at", -9.0) < self._now - 0.01:
+            c["mouth"] = 0.0
 
     def _step_cubes(self, speed, dt):
         """Every cube advances; a split may append a cube mid-loop so
@@ -2324,16 +2714,18 @@ class PacMazeScene(Scene):
             if c in self.cubes:
                 self._step_cube(c, speed, dt)
         self._cleanup_cubes()
-        # invincible wake: stamp a spectral blob at each cube's cell
+        # POWERED WAKE REMOVED: the spectral after-trail behind
+        # powered runners is gone entirely (user call) — no _itrail
+        # stamps while powered, and the shader no longer adds the
+        # wake. Nothing lights up behind a runner any more.
         for c in self.cubes:
-            if c["inv"] > self._now:
-                cell = (int(math.floor(c["x"] + 0.5)),
-                        int(math.floor(c["y"] + 0.5)))
-                last = c.get("it_last")
-                if last != cell:
-                    c["it_last"] = cell
-                    self._itrail.append((float(cell[0]),
-                                         float(cell[1]), self._now))
+            powered = c["inv"] > self._now
+            if powered:
+                c["it_last"] = (int(math.floor(c["x"] + 0.5)),
+                                int(math.floor(c["y"] + 0.5)))
+            elif c.pop("_was_powered", False):
+                c["it_last"] = None
+            c["_was_powered"] = powered
         while self._itrail and \
                 self._now - self._itrail[0][2] > 2.6 + 0.5:
             self._itrail.popleft()
@@ -2440,12 +2832,16 @@ class PacMazeScene(Scene):
                        distance to the nearest powered-up runner.
                        Frightened chasers ASCEND it to flee."""
         inv_cubes = [cu for cu in self.cubes if cu.get("inv", 0.0) > now]
+        vuln_cubes = [cu for cu in self.cubes
+                      if cu.get("inv", 0.0) <= now]
         cs = [(int(round(c[0])), int(round(c[1])))
               for c in self.chasers if c[4] > 0]
         rs = [(int(round(cu["x"])), int(round(cu["y"])))
               for cu in self.cubes]
         inv_src = [(int(round(cu["x"])), int(round(cu["y"])))
                    for cu in inv_cubes]
+        vuln_src = [(int(round(cu["x"])), int(round(cu["y"])))
+                    for cu in vuln_cubes]
         if not cs:
             self._field_cc = {}
         else:
@@ -2453,7 +2849,11 @@ class PacMazeScene(Scene):
                 self._field_cc = self._bfs_field(cs)
                 self._field_cc_t = now
         if (now - getattr(self, "_field_rc_t", -9.0)) > 0.25:
-            self._field_rc = self._bfs_field(rs) if rs else {}
+            # 64 deep (was 24): chasers beyond the old horizon saw all
+            # directions as "unknown" and orbited deterministically,
+            # sometimes never re-entering field coverage at all
+            self._field_rc = (self._bfs_field(rs, FIELD_RC_DIST)
+                              if rs else {})
             self._field_rc_t = now
         if inv_src:
             if (now - getattr(self, "_field_inv_t", -9.0)) > 0.25:
@@ -2461,6 +2861,13 @@ class PacMazeScene(Scene):
                 self._field_inv_t = now
         else:
             self._field_inv = {}
+        if (now - getattr(self, "_field_vuln_t", -9.0)) > 0.25:
+            # vulnerable (UNPOWERED) runners only: frightened chasers
+            # hunt these when close — killing one is worth a HALF
+            # power pellet (see _check_collisions half_power)
+            self._field_vuln = (self._bfs_field(vuln_src)
+                                if vuln_src else {})
+            self._field_vuln_t = now
 
     def _step_chasers(self, dt, now):
         """Chasers walk the shortest path to the nearest runner.
@@ -2480,7 +2887,9 @@ class PacMazeScene(Scene):
                 ch[6] = 0.0              # no powered runner: no fright
             fright = ch[6] > now
             x, y, d = ch[0], ch[1], ch[2]
-            spd = CHASER_SPEED * (PANIC_MULT if fright else 1.0)
+            # FRIGHTENED: spin BACKWARDS at HALF the normal rate;
+            # fright crawl is 0.75x normal speed (was 0.55)
+            spd = CHASER_SPEED * (0.75 if fright else 1.0)
             travelled = spd * dt
             while travelled > 1e-4:
                 cx, cy = int(round(x)), int(round(y))
@@ -2490,40 +2899,92 @@ class PacMazeScene(Scene):
                 back = (-d[0], -d[1])
                 options = [dd for dd in dirs if dd != back] or [back]
                 if len(options) > 1:
-                    if fright and finv:
-                        # run AWAY from the nearest invincible runner
-                        cand = [(-finv.get((cx + dd[0], cy + dd[1]),
-                                            1 << 30), dd)
-                                for dd in options]
-                        cand.sort(key=lambda t: t[0])
+                    rec = ch[9] if len(ch) > 9 else None
+                    def lru(dd):
+                        if rec is None:
+                            return 0
+                        try:
+                            return rec.index((cx + dd[0], cy + dd[1]))
+                        except ValueError:
+                            return -1
+                    if fright:
+                        fv = getattr(self, "_field_vuln", {})
+                        near_vuln = (fv.get((cx, cy), 1 << 30)
+                                     <= FRIGHT_HUNT_RADIUS)
+                        if near_vuln and fv:
+                            # HUNT the nearby vulnerable runner —
+                            # killing one is worth half a power pellet
+                            cand = [(fv.get((cx + dd[0], cy + dd[1]),
+                                            1 << 30), lru(dd), dd)
+                                    for dd in options]
+                            cand.sort(key=lambda t: (t[0], t[1]))
+                        elif finv:
+                            # no vulnerable runner in range: run AWAY
+                            # from the nearest invincible runner
+                            cand = [(-finv.get((cx + dd[0], cy + dd[1]),
+                                                1 << 30), lru(dd), dd)
+                                    for dd in options]
+                            cand.sort(key=lambda t: (t[0], t[1]))
+                        else:
+                            # PATROL FOOD: no one to hunt or flee —
+                            # head for the nearest remaining dots /
+                            # power pellets (greedy 3-cell lookahead,
+                            # power pellets weigh 3x), LRU tie-break
+                            # so they spread out
+                            cand = []
+                            for dd in options:
+                                px_, py_ = cx, cy
+                                food = 0
+                                for k in range(1, 4):
+                                    px_ += dd[0]
+                                    py_ += dd[1]
+                                    if (px_, py_) in self.dots:
+                                        food += 1
+                                    elif (px_, py_) in self.power:
+                                        food += 3
+                                cand.append((-food, lru(dd), dd))
+                            cand.sort(key=lambda t: (t[0], t[1]))
                     else:
-                        # hunt the nearest runner
+                        # hunt the nearest runner; when several arms
+                        # tie (outside the field horizon) the least-
+                        # recently-walked arm wins, so the wander is
+                        # systematic coverage, not a deterministic
+                        # circuit that can orbit forever
                         cand = [(frc.get((cx + dd[0], cy + dd[1]),
-                                          1 << 30), dd)
+                                          1 << 30), lru(dd), dd)
                                 for dd in options]
-                        cand.sort(key=lambda t: t[0])
-                    d = cand[0][1]
+                        cand.sort(key=lambda t: (t[0], t[1]))
+                    d = cand[0][2]
                 else:
                     d = options[0]
+                ppx, ppy = x, y
                 step = min(travelled, 1.0)
                 x += d[0] * step
                 y += d[1] * step
                 travelled -= step
                 lk = ch[8] if len(ch) > 8 else None
-                warp = self._warped(x, y, lk)
+                warp = self._warped(ppx, ppy, x, y, lk)
                 if warp is not None:
                     x, y, ox, oy = warp
-                    x += ox * 0.5        # nudge off the twin gap cell
-                    y += oy * 0.5
+                    # full-cell nudge (see _step_cube: half-cell
+                    # straddles the shader's floor(p+0.5) snap)
+                    x += ox * 1.0
+                    y += oy * 1.0
                     nlk = (int(round(x)), int(round(y)))
                     if len(ch) > 8:
                         ch[8] = nlk
                     else:
                         ch.append(nlk)
+                x = min(max(x, 0.0), self._gw - 1.0)
+                y = min(max(y, 0.0), self._gh - 1.0)
             ch[0], ch[1], ch[2] = x, y, d
             lk = ch[8] if len(ch) > 8 else None
             if lk is not None and (int(round(x)), int(round(y))) != lk:
                 ch[8] = None
+            if len(ch) > 9:
+                cell = (int(round(x)), int(round(y)))
+                if not ch[9] or ch[9][-1] != cell:
+                    ch[9].append(cell)
             # ghost trail: stamp a wisp when the chaser enters a cell
             ccx, ccy = int(round(x)), int(round(y))
             last = ch[5] if len(ch) > 5 else None
@@ -2538,26 +2999,64 @@ class PacMazeScene(Scene):
                     self._chtrail.popleft()
 
     def _check_collisions(self, now):
-        """Any runner vs a chaser within ~0.55 cells: exactly one of
-        them dies. A FRIGHTENED chaser (ch[6] > now) dies; otherwise
-        the runner dies unless it is invincible — then the chaser
-        dies."""
+        """Any runner vs a chaser whose cells TOUCH: exactly
+        one of them dies. Both sprites render snapped to their cell
+        centre (floor(p + 0.5)), so adjacent cells render as a
+        near-touch — adjacency must count as contact or the two read
+        as walking straight through each other.
+
+        Cases:
+
+        - FRIGHTENED chaser (ch[6] > now) vs an UNPOWERED runner: the
+          chaser dies and the runner is granted a HALF-length power-up
+          (INVINCIBLE_S / 2, like a half-power pellet).
+        - FRIGHTENED chaser vs a POWERED runner: chaser dies, power
+          kept (no impact).
+        - FEARLESS chaser vs a POWERED runner: chaser dies, an impact
+          explosion plays on the runner, its power-up is burned, and
+          the runner is STUNNED for STUN_S seconds (holds position).
+        - FEARLESS chaser vs an UNPOWERED runner: the runner dies.
+        """
         if not self.cubes or not self.chasers:
             return
         inv = {id(cu): cu.get("inv", 0.0) > now for cu in self.cubes}
-        dead = []
+        impact = []            # runners to strip of power + stun
+        dead = []              # runners that die
+        half_power = []        # runners gaining half power from a frightened kill
         for cu in list(self.cubes):
             rx, ry = cu["x"], cu["y"]
             for ch in self.chasers:
                 if ch[4] <= 0:
                     continue
                 dx, dy = ch[0] - rx, ch[1] - ry
-                if dx * dx + dy * dy <= 0.30:
-                    if ch[6] > now or inv[id(cu)]:
+                # collide when the sprites' CELLS touch (same or
+                # adjacent): with both drawn at their snapped cell
+                # centres, adjacent cells render as a near-touch and
+                # MUST kill, or they read as passing through
+                if dx * dx + dy * dy <= 1.0:
+                    if ch[6] > now:
                         self._kill_chaser(ch, now)
+                        if not inv[id(cu)]:
+                            half_power.append(cu)
+                    elif inv[id(cu)]:
+                        self._kill_chaser(ch, now)
+                        impact.append(cu)
+                        break
                     else:
                         dead.append(cu)
                         break
+        for cu in impact:
+            # impact explosion ON THE RUNNER + power-up burned +
+            # stun: the runner holds still for STUN_S
+            self.dying.append({"x": cu["x"], "y": cu["y"],
+                               "t0": now, "kind": 2.0})
+            cu["inv"] = 0.0
+            cu["stun_until"] = now + STUN_S
+        for cu in half_power:
+            # unpowered runner killed a frightened chaser: half-length
+            # power-up (like eating half a power pellet)
+            cu["inv"] = max(cu.get("inv", 0.0),
+                            now + INVINCIBLE_S * 0.5)
         if any(c[4] <= 0 for c in self.chasers):
             # chasers killed are simply gone; the cap refills on the
             # next power pellet
@@ -2955,10 +3454,15 @@ class PacMazeScene(Scene):
                 if 0 <= x < gw and 0 <= y < gh:
                     self._wall_buf[y, x, 1] = 255
             # warp gap cells carry no dot (and never will): bake them
-            # as eaten so cellDot() is false and nothing renders there
+            # as eaten so cellDot() is false and nothing renders there.
+            # ALPHA = 255 marks them as tunnel mouths: the shader reads
+            # the marker to render the space BEYOND the grid in line
+            # with the gap as black void instead of frame wall, so the
+            # portals look like openings, not sealed sockets.
             for (x, y) in self._warps:
                 if 0 <= x < gw and 0 <= y < gh:
                     self._wall_buf[y, x, 1] = 255
+                    self._wall_buf[y, x, 3] = 255
             self._wall_buf.setflags(write=True)
             data = self._wall_buf.tobytes()
             if self._wall_tex is None or self._wall_tex.size != (gw, gh):
@@ -2991,6 +3495,9 @@ class PacMazeScene(Scene):
         self.dying = []
         self.trail.clear()
         self._itrail.clear()
+        self.finale = None            # manual reset skips the finale
+        self.spinners = []
+        self._resume_chasers = None
         self._layout_key = None      # force a full re-layout next update
         self._placeholder_reset(now)
         return True
@@ -3049,7 +3556,9 @@ class PacMazeScene(Scene):
         self.grid = _gen_maze(self._gw, self._gh)
         self._apply_frame()
         self._fix_open_squares()
+        _fix_pinches(self.grid, self._gw, self._gh)
         self._eaten.clear()
+        self._tempo_moved = set()
         self._refresh_dots()
         self._mark_walls_dirty()
         self._bump_grid_ver()
@@ -3068,6 +3577,7 @@ class PacMazeScene(Scene):
         self._respawn_at = 0.0
         self._board_clear_latched = False
         self._cycle_t0 = getattr(self, "_now", 0.0)
+        self._nochaser_t0 = 0.0
         return True
 
     def _place_power_corners(self):
@@ -3084,83 +3594,153 @@ class PacMazeScene(Scene):
 
     # ---- TEMPO: in-place maze mutation --------------------------------
     def _tempo_mutate(self, now):
-        """Re-roll parts of the maze in place: a handful of 2x2/3x3
-        patches flip between wall and corridor, but NEVER within
-        TEMPO_SAFE cells of a cube or chaser (nobody gets entombed).
-        Connectivity is re-checked for every accepted patch so the
-        corridor network always stays one connected region."""
+        """Rewire the maze in place, CONSERVING the game state.
+
+        Primitive: the LANE-LINK SWAP — one corridor link between two
+        lane squares is walled up while a wall cell beside another
+        lane square is opened. This is the smallest change the lane
+        lattice can express (single-cell granularity), so uniform
+        2x2/3x3 patches (which almost never exist on a lattice maze)
+        are not needed. It preserves every TEMPO requirement:
+
+          - dots/pellets are TRANSFERRED, never created or destroyed:
+            a dot on the closed link re-homes onto the opened wall
+            cell (types kept), so counts are invariant;
+          - every swap is verified: rim rules (no 2x2 plazas, no
+            diagonal pinches) at both cells AND full corridor
+            connectivity, so the maze always stays solvable;
+          - flip cells (plus a 1-cell halo) are never within
+            TEMPO_SAFE of any runner or chaser, and never on a warp
+            gap or its shoulder;
+          - the swap happens away from actors: sections with people
+            in them are untouched (the connectivity guarantee means
+            nobody can be trapped either way).
+
+        TEMPO_PATCHES swaps per call; typical acceptance ~30%."""
         if not self.grid:
             return
         gw, gh = self._gw, self._gh
-        avoid = [(cu["x"], cu["y"]) for cu in self.cubes] + \
-                [(ch[0], ch[1]) for ch in self.chasers if ch[4] > 0]
-        r2 = TEMPO_SAFE ** 2
+        # cells that must not be flipped, nor flipped right next to
+        avoid = set()
+        for cu in self.cubes:
+            ax, ay = int(round(cu["x"])), int(round(cu["y"]))
+            for dx in range(-TEMPO_SAFE, TEMPO_SAFE + 1):
+                for dy in range(-TEMPO_SAFE, TEMPO_SAFE + 1):
+                    avoid.add((ax + dx, ay + dy))
+        for ch in self.chasers:
+            if ch[4] <= 0:
+                continue
+            ax, ay = int(round(ch[0])), int(round(ch[1]))
+            for dx in range(-TEMPO_SAFE, TEMPO_SAFE + 1):
+                for dy in range(-TEMPO_SAFE, TEMPO_SAFE + 1):
+                    avoid.add((ax + dx, ay + dy))
+
+        def warp_safe(c):
+            return (c not in self._warps
+                    and all((c[0] + dx, c[1] + dy) not in self._warps
+                            for dx, dy in ((1, 0), (-1, 0),
+                                           (0, 1), (0, -1))))
+
+        def rim_ok(c):
+            return all(not _is_bad_block(self.grid, c[0] + dx,
+                                         c[1] + dy)
+                       for dx in (-1, 0, 1) for dy in (-1, 0, 1))
+
         patches = 0
         tries = 0
-        while patches < TEMPO_PATCHES and tries < TEMPO_PATCHES * 6:
+        moved_cells = set()   # cells a swap in THIS call placed a dot on
+        want = TEMPO_PATCHES_BY_SCALE[
+            getattr(self, "_scale_idx", 0) % len(TEMPO_PATCHES_BY_SCALE)]
+        while patches < want and tries < want * 16:
             tries += 1
-            bw = random.choice((2, 3))
-            bh = random.choice((2, 3))
-            # never touch the outer frame (mode-dependent solid border)
-            bx = random.randrange(1, max(1, gw - bw - 1))
-            by = random.randrange(1, max(1, gh - bh - 1))
-            cells = [(bx + i, by + j)
-                     for i in range(bw) for j in range(bh)]
-            if any((cx - ax) ** 2 + (cy - ay) ** 2 < r2
-                   for (cx, cy) in cells for (ax, ay) in avoid):
+            # candidate link: a corridor cell adjacent to a lane square
+            lx = 2 * random.randrange(1, max(1, (gw - 2) // 2))
+            ly = 2 * random.randrange(1, max(1, (gh - 2) // 2))
+            links = [(lx + 1, ly), (lx - 1, ly),
+                     (lx, ly + 1), (lx, ly - 1)]
+            open_links = [L for L in links
+                          if self.grid.get(L, 1) == 0
+                          and L not in avoid and warp_safe(L)
+                          and rim_ok(L)
+                          # never close a cell a PREVIOUS swap just
+                          # placed a dot/pellet on: the dot would be
+                          # stranded on a wall (this persists across
+                          # calls too — see _tempo_moved)
+                          and L not in moved_cells
+                          and L not in getattr(self, "_tempo_moved", set())]
+            if not open_links:
                 continue
-            if any(c in self._warps
-                   or any((c[0] + dx, c[1] + dy) in self._warps
-                          for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)))
-                   for c in cells):
+            L = random.choice(open_links)
+            # candidate opening: a wall cell beside another lane square
+            wx = 2 * random.randrange(1, max(1, (gw - 2) // 2))
+            wy = 2 * random.randrange(1, max(1, (gh - 2) // 2))
+            walls = [(wx + 1, wy), (wx - 1, wy),
+                     (wx, wy + 1), (wx, wy - 1)]
+            wall_cands = [W for W in walls
+                          if self.grid.get(W, 1) == 1
+                          and W not in avoid and warp_safe(W)
+                          and (W not in self.dots
+                               and W not in self.power)
+                          # never open a ONE-CELL POCKET: a cell with a
+                          # single corridor neighbour is a dead end the
+                          # runner's lure skips (it ranks turning in a
+                          # dead end behind any forward pellet), so a
+                          # dot dropped there would never be collected
+                          and sum(1 for dx2, dy2 in ((1, 0), (-1, 0),
+                                                     (0, 1), (0, -1))
+                                  if self.grid.get((W[0] + dx2,
+                                                    W[1] + dy2), 1) == 0)
+                          >= 2]
+            if not wall_cands:
                 continue
-            vals = [self.grid.get(c, 1) for c in cells]
-            if all(v == 1 for v in vals):
-                newv = 0            # wall patch -> corridor (new dots)
-            elif all(v == 0 for v in vals):
-                newv = 1            # corridor patch -> wall
-            else:
-                continue            # ragged edge: blur the pattern, skip
-            saved = dict(zip(cells, vals))
-            for c in cells:
-                self.grid[c] = newv
-            # keep the rules: no pinch / 2x2 dot blob at the rim, and
-            # the corridor network stays connected
-            ok = True
-            for jx in range(bx - 1, bx + bw):
-                for jy in range(by - 1, by + bh):
-                    if _is_bad_block(self.grid, jx, jy):
-                        ok = False
-                        break
-                if not ok:
-                    break
-            if ok and newv == 1 and not _corridor_connected(self.grid):
-                ok = False
+            W = random.choice(wall_cands)
+            # trial swap
+            self.grid[L] = 1
+            self.grid[W] = 0
+            ok = rim_ok(W) and _corridor_connected(self.grid)
             if not ok:
-                for c, v in saved.items():
-                    self.grid[c] = v
+                self.grid[L] = 0
+                self.grid[W] = 1
                 continue
+            # committed: transfer dots/pellets from the closed link
+            # onto the opened cell (counts invariant, types kept)
+            had_dot = L in self.dots
+            had_pow = L in self.power
+            was_eaten = L in self._eaten
+            self.dots.discard(L)
+            self.power.discard(L)
+            self._eaten.discard(L)
+            if had_pow:
+                self.power.add(W)
+            elif had_dot:
+                self.dots.add(W)
+            elif was_eaten:
+                # L's dot was already eaten: bake W eaten so the
+                # shader doesn't draw a PHANTOM pellet there (a dot
+                # rendered but absent from self.dots — the runner
+                # would walk straight through it forever)
+                self._eaten.add(W)
+            else:
+                # L was a bare corridor cell (no dot, never eaten):
+                # W must also be dotless, or it renders a phantom
+                self._eaten.add(W)
+            # patch BOTH cells in the wall-texture mirror: without this
+            # the shader kept drawing the opened cell as wall/dotless
+            # and the moved pellet was invisible (and un-eatable-looking,
+            # though the sim's dot set was right)
+            self._sync_pixel(L[0], L[1])
+            self._sync_pixel(W[0], W[1])
+            self._pix_edits.add(L)
+            self._pix_edits.add(W)
+            moved_cells.add(W)
+            if not hasattr(self, "_tempo_moved"):
+                self._tempo_moved = set()
+            if W in (self.dots | self.power):
+                self._tempo_moved.add(W)
             patches += 1
         if patches:
-            # freshly-carved patches can open 2x2/3x3 plazas; re-close
-            # them (a cheap whole-world pass; early-outs when nothing
-            # is open)
-            self._fix_open_squares()
-            self._refresh_dots()
             self._mark_walls_dirty()
             self._bump_grid_ver()
-            # any cube left standing on a new wall is nudged to corridor
-            self._rescue_cubes(list(self.cubes))
-            for ch in self.chasers:
-                cc = (int(round(ch[0])), int(round(ch[1])))
-                if self.grid.get(cc, 1) == 1:
-                    nr = self._nearest_corridor(cc[0], cc[1])
-                    if nr is not None:
-                        ch[0], ch[1] = float(nr[0]), float(nr[1])
-            # pellets may have been walled over: prune them
-            self.power = {p for p in self.power
-                          if self.grid.get(p, 1) == 0
-                          and p not in self._eaten}
 
     # ---- SIDESCROLL: grow right only -----------------------------------
     def _ensure_right(self, x_need):
@@ -3239,28 +3819,74 @@ class PacMazeScene(Scene):
         # ---- cube / chaser lifecycle ----
 
         if not self.cubes:
-            if now >= self._respawn_at:
+            # a finale owns the screen between death and reset: no
+            # respawn off a stale _respawn_at mid-animation
+            if self.finale is None and now >= self._respawn_at:
                 self._respawn_runner(now)
         else:
             if self.trans is None:
-                self._step_cubes(speed, dt)
-                self._step_chasers(dt, now)
-                self._check_collisions(now)
-                self._chaser_tick(now)
-                if q == Q_SIDE:
+                # during VICTORY the runners hold their spot (the
+                # shader does the happy left/right chomp in place)
+                # and during ANY finale the chasers are frozen —
+                # spinning in place, no hunting/collisions/trims
+                if not (self.victory_until > now):
+                    self._step_cubes(speed, dt)
+                if self.finale is None:
+                    self._step_chasers(dt, now)
+                    self._check_collisions(now)
+                    self._chaser_tick(now)
+                if q == Q_SIDE and self.finale is None:
                     self._trapped_check(now)
-        while self.dying and now - self.dying[0]["t0"] > DEATH_ANIM_S:
+        while self.dying and now - self.dying[0]["t0"] > \
+                self.dying[0].get("life", DEATH_ANIM_S):
             self.dying.pop(0)
         pc = self._primary_cube()
 
-        # ---- board cleared: game over + full reset -------------------
-        if not self.dots and self._refresh_dots_once():
+        # ---- FINALEs --------------------------------------------------
+        # chaser death-spins: each spins in place for SPIN_S then pops
+        # (kind 1.0 burst). They hold position and ignore the sim —
+        # dead chasers.
+        if self.spinners:
+            for s in list(self.spinners):
+                if now - s[2] >= SPIN_S:
+                    self.dying.append({"x": s[0], "y": s[1],
+                                       "t0": s[2] + SPIN_S, "kind": 1.0})
+                    self.spinners.remove(s)
+        if self.finale is not None:
+            dur = FINALE_DEATH_S if self.finale[0] == 1 else VICTORY_S
+            if now - self.finale[1] >= dur:
+                was_death = self.finale[0] == 1
+                self.finale = None
+                if was_death:
+                    # DOT-DEATH ran: reset the board but KEEP the
+                    # chasers — they resume hunting from where they
+                    # stood through the spin
+                    self._finish_finale(now, keep_chasers=True)
+        # board cleared: start the victory dance + MAZE-VICTORY wave
+        # (latched once per cycle; never mid-finale)
+        if not self.dots and self._refresh_dots_once() \
+                and self.finale is None:
+            self._start_victory(now)
+            self.finale = (2, now)    # MAZE-VICTORY festive wall wave
+        if self.victory_until > now and self.cubes:
+            for cu in self.cubes:
+                if cu.get("vic_age", -1.0) < 0.0:
+                    cu["vic_age"] = 0.0
+                else:
+                    cu["vic_age"] += dt
+            # loop the chomp animation while wiggling
+            for cu in self.cubes:
+                cu["mouth"] = 1.0 if (now * CHOMP_BLINK_HZ) % 1.0 < 0.5 \
+                    else 0.0
+        # board-clear victory ALSO resets when its window passes
+        if self.victory_until > 0.0 and now >= self.victory_until:
+            self.victory_until = -1.0
             if q in (Q_FIXED, Q_TEMPO):
                 # a CLEARED board gets a brand-new maze (a death does
-                # not — see _cube_destroyed); sidescroll/endless grow
+                # not — see _finish_finale); sidescroll/endless grow
                 # forever and cannot be cleared
                 self._regen(now)
-            self._game_over(now)
+            self._finish_finale(now)
 
         # ---- per-mode camera + level pacing --------------------------
         if q in (Q_FIXED, Q_TEMPO):
@@ -3273,8 +3899,13 @@ class PacMazeScene(Scene):
             self.cam[0] = (self._gw - self._vw) * 0.5
             self.cam[1] = (self._gh - vz) * 0.5
             self.cam_target = [self.cam[0], self.cam[1]]
-            if q == Q_TEMPO and self._beats >= 8:
+            if q == Q_TEMPO and (self._beats >= 8
+                                 or now - self._tempo_mut_t >= TEMPO_MUTATE_S):
+                # TEMPO advances on 8 audio beats OR on the wall-clock
+                # timer — whichever comes first — so the maze keeps
+                # rewiring even when no beat signal is arriving.
                 self._beats = 0
+                self._tempo_mut_t = now
                 self._tempo_mutate(now)
         elif q == Q_SIDE:
             # camera advances to the right only (never back), pinned in y
@@ -3384,9 +4015,32 @@ class PacMazeScene(Scene):
             ce.append(float(eat * eat))                # eased-out pulse
         ce += [0.0] * (CUBE_MAX - len(ce))
         self._set(prog, "u_cubeat", tuple(ce))
+        cr = []
+        for cu in cube_list:
+            # flee body-motion: a pulsing stretch while the cube is
+            # fleeing (mouth stays closed), 0 otherwise
+            cr.append(1.0 if cu.get("fleeing") else 0.0)
+        cr += [0.0] * (CUBE_MAX - len(cr))
+        self._set(prog, "u_cuberun", tuple(cr))
+        cv = []
+        for cu in cube_list:
+            va = cu.get("vic_age", -1.0)
+            cv.append(float(va) if va >= 0.0 else -1.0)
+        cv += [-1.0] * (CUBE_MAX - len(cv))
+        self._set(prog, "u_cubevic", tuple(cv))
         cm = [float(cu.get("mouth", 0.0)) for cu in cube_list]
         cm += [0.0] * (CUBE_MAX - len(cm))
         self._set(prog, "u_cubemouth", tuple(cm))
+        # finale overlay state (see __init__ / _game_over /
+        # _start_victory): u_fin = (kind 1=dot death 2=maze victory,
+        # age s, 0); u_spin = the chasers currently mid death-spin
+        fint0 = self.finale[0] if self.finale else 0.0
+        finage = (now - self.finale[1]) if self.finale else -1.0
+        self._set(prog, "u_fin", (float(fint0), float(finage), 0.0))
+        spin = [(float(s[0]), float(s[1]), now - s[2])
+                for s in self.spinners[:16]]
+        spin += [(0.0, 0.0, -1.0)] * (16 - len(spin))
+        self._set(prog, "u_spin", tuple(spin))
         dying = [(d["x"], d["y"], now - d["t0"], d.get("kind", 0.0))
                  for d in self.dying]
         dn = min(len(dying), 8)
@@ -3442,3 +4096,4 @@ class PacMazeScene(Scene):
 # nearest-edge sampler constant (avoids importing moderngl at module
 # top; imported lazily on first texture creation)
 moderngl_nearest = 0x2600          # GL_NEAREST
+gl_nearest = 0x2600          # GL_NEAREST

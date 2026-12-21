@@ -2180,7 +2180,7 @@ def run():
                 print("!! render raised — pump loop continues", flush=True)
             _hw_render = time.perf_counter() - _hw0
             if _hw_render > 0.05 and getattr(
-                    self, "settings", {}).get("hitch_log", True):
+                    app, "settings", {}).get("hitch_log", True):
                 print("[HITCH] render=%.0fms" % (_hw_render * 1000.0),
                       flush=True)
             _render_ms = 0.0
@@ -2195,7 +2195,7 @@ def run():
             win.flip()
             _hw_flip = time.perf_counter() - _hw1
             if _hw_flip > 0.05 and getattr(
-                    self, "settings", {}).get("hitch_log", True):
+                    app, "settings", {}).get("hitch_log", True):
                 print("[HITCH] flip=%.0fms (vsync/gpu/driver block)"
                       % (_hw_flip * 1000.0), flush=True)
             if _metering:

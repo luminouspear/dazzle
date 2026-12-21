@@ -4,6 +4,7 @@
 # Restyled to match the TUI editor: mono font, yellow/purple palette.
 # 'editor_bold' setting force-bolds ALL overlay text (accessibility).
 import os
+import sys
 import time
 
 import pyglet
@@ -16,10 +17,15 @@ from . import clock as clock_mod
 
 MONO = "Spline Sans Mono"
 # The true bold face of MONO. Quartz ignores weight= for the bundled
-# family (falls back to regular — ink pixels identical), so the bold
-# span in the QWERTY line is addressed by the postscript name of
-# SplineSansMono-Bold.ttf (registered by dazzle.fonts at startup).
-MONO_BOLD = "SplineSansMono-Bold"
+# family (falls back to regular — ink pixels identical), so on macOS
+# the bold span in the QWERTY line is addressed by the postscript name
+# of SplineSansMono-Bold.ttf (registered by dazzle.fonts at startup).
+# Windows/DirectWrite resolves ONLY family names (FindFamilyName) and
+# picks the face via the bold flag, so there we must pass the family
+# name plus bold=True — the PS name asserts out in dwrite/__init__.py.
+MONO_BOLD = "SplineSansMono-Bold" if sys.platform == "darwin" \
+    else "Spline Sans Mono"
+WIN_BOLD_FLAG = sys.platform != "darwin"
 
 # editor palette mapped to overlay roles
 C_TITLE   = TEXT_COL          # bright text
@@ -171,11 +177,13 @@ class RichHudLabel:
             self._doc = self._make_doc_for(text)
             if bold_span:
                 # scenes.md §12: bold the selected pair via the true
-                # bold face (postscript name — Quartz ignores the
-                # weight flag for this bundled family).
+                # bold face. On macOS that is the postscript name
+                # (Quartz ignores the weight flag for the bundled
+                # family); on Windows/DirectWrite it is the family
+                # name plus bold=True (PS names are not resolvable).
                 bs = dict(self._base_style)
                 bs["font_name"] = MONO_BOLD
-                bs["bold"] = True
+                bs["bold"] = WIN_BOLD_FLAG
                 self._doc.set_style(bold_span[0], bold_span[1], bs)
             self._layout.document = self._doc
             self._text = text

@@ -16,7 +16,7 @@ import pyglet
 from .editor_theme import (BORDERS, BORDER_SWITCH_SECS,
                            accent_color)
 
-MONO = "Sometype Mono"
+MONO = "Spline Sans Mono"
 
 # Fonts to try for the banner, in order. Must cover the box-drawing
 # set at ONE uniform advance.

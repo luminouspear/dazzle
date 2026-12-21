@@ -26,7 +26,7 @@
 #   - The animated frame is stored RELATIVE to the box origin and
 #     repositioned every frame — it rides with the window (resize/
 #     move safe; the pre-13.1 stale-position bug can't recur here).
-#   - Everything draws in the SHARED monospace font (Sometype Mono
+#   - Everything draws in the SHARED monospace font (Spline Sans Mono
 #     via editor_grid.make_label); callers pass their own sizes only
 #     for sub-views like ANSI logo art (see welcome.py).
 

@@ -179,6 +179,12 @@ def on_key(app, symbol, modifiers):
     if mm is not None:
         mm.on_key(symbol, modifiers)
         return EVENT_HANDLED
+    # EQ TUNING modal (ctrl+;): swallow all keys while open, like the
+    # monitor grid. Opened below via CTRL+SEMICOLON.
+    em = getattr(app, "eq_menu", None)
+    if em is not None:
+        em.on_key(symbol, modifiers)
+        return EVENT_HANDLED
     if symbol == K.ESCAPE:
         print("[esc-diag] on_key ESC: confirm_quit=%r fs(pyglet)=%r "
               "fs(manual)=%r editor=%r list=%r saving=%r"
@@ -311,6 +317,14 @@ def on_key(app, symbol, modifiers):
         # perf HUD toggle: undocumented debug key
         if modifiers & K.MOD_SHIFT:
             app.perf_reset()
+        elif modifiers & K.MOD_CTRL:
+            # EQ TUNING modal: open/close the knob board
+            from .eq_menu import EqMenu
+            if getattr(app, "eq_menu", None) is None:
+                app.eq_menu = EqMenu(app)
+                app.eq_menu.apply_all()   # persisted values are live
+            else:
+                app.eq_menu.close()
         else:
             app.perf_hud = not getattr(app, "perf_hud", False)
     else:
@@ -369,6 +383,12 @@ def on_key(app, symbol, modifiers):
         elif action == "cycle_clock_pos":
             app.overlays.clock.cycle_placement(app)
         elif action == "clear_canvas":
+            # scene-level intercept: a scene may consume the clear key
+            # (e.g. tetrifall starts a flush instead)
+            sc = app.current_scene_obj()
+            if sc is not None and hasattr(sc, "on_clear_key") \
+                    and sc.on_clear_key(app):
+                return EVENT_HANDLED
             app.clear_canvas()
         elif action == "fullscreen" or action == "fullscreen_cmd":
             windowing.fullscreen_on_current(app)
@@ -522,6 +542,11 @@ def on_mouse_press(app, x, y, button, modifiers):
     if wm is not None:
         # draw() stores its own hit rects; just forward the click.
         return wm.on_mouse_press(x, y, button, modifiers)
+    # EQ TUNING modal: row-select + drag-arm; swallow everything.
+    em = getattr(app, "eq_menu", None)
+    if em is not None:
+        em.on_mouse_press(x, y)
+        return EVENT_HANDLED
     if getattr(app, "drag_state", None) is not None \
         and app.drag_state.get("dragging_os"):
         app.drag_state = None
@@ -565,6 +590,11 @@ def on_mouse_press(app, x, y, button, modifiers):
 
 def on_mouse_drag(app, x, y, dx, dy, buttons, modifiers):
     # ---- window dragging (play mode, windowed, left button) ----
+    # EQ TUNING modal: horizontal scrub of the armed knob row.
+    em = getattr(app, "eq_menu", None)
+    if em is not None and (buttons & mouse.LEFT):
+        em.on_mouse_drag(x, y, dx)
+        return EVENT_HANDLED
     ds = getattr(app, "drag_state", None)
     if ds is not None and (buttons & mouse.LEFT) \
             and not (app.editor_open or app.saving_as or app.list_open):
@@ -573,9 +603,9 @@ def on_mouse_drag(app, x, y, dx, dy, buttons, modifiers):
                     or abs(y - ds["sy"]) > DRAG_THRESHOLD):
                 ds["armed"] = True
         if ds["armed"]:
+            handed_off = False
             try:
                 import ctypes
-                from ctypes import wintypes
                 hwnd = getattr(app.win, "_hwnd", None)
                 if hwnd:
                     user32 = ctypes.windll.user32
@@ -583,9 +613,24 @@ def on_mouse_drag(app, x, y, dx, dy, buttons, modifiers):
                     # WM_NCLBUTTONDOWN + HTCAPTION: hand the drag to
                     # Windows — tracks all monitors and DPI correctly
                     user32.SendMessageW(hwnd, 0x00A1, 2, 0)
-                ds["dragging_os"] = True
+                    ds["dragging_os"] = True
+                    handed_off = True
             except Exception:
-                pass
+                handed_off = False
+            if not handed_off and sys.platform != "win32" \
+                    and not ds.get("started"):
+                # macOS / Linux: delegate to the native window-manager
+                # move (Cocoa: NSWindow performDrag) — same idea as the
+                # Win32 HTCAPTION hand-off. Called ONCE at arming; the
+                # OS tracks the drag thereafter. Manual per-event/
+                # per-frame set_location fights the event stream.
+                try:
+                    app.win.begin_move_drag(mouse.LEFT, ds["sx"],
+                                            ds["sy"], 0)
+                    ds["started"] = True
+                    ds["dragging_os"] = True
+                except Exception:
+                    pass
     if app.editor_open:
         app.editor.on_mouse_drag(x, y)
     ds = getattr(app, "drag_state", None)

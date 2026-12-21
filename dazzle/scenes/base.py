@@ -263,14 +263,39 @@ class Scene:
                         prog['%s[%d]' % (name, i)].value = v
                 return
             except Exception as exc:
-                shown = Scene._uniform_warn.get(name, 0)
-                if shown < 3:
-                    sample = repr(value[:8] if isinstance(value,
-                                                          (tuple, list))
-                                  else value)
+                # The GLSL compiler may TRIM an array uniform to fewer
+                # elements than declared (u_amt[8] -> [1] when only
+                # [0] is read). Shape-match numpy to the accepted size
+                # and cache the recipe so we never probe again.
+                try:
+                    import numpy as np
+                    u = prog[name]
+                    n = u.array_length or 1
+                    dim = u.dimension or 1
+                    flat = []
+                    for item in value if isinstance(value, (tuple, list))                             else [value]:
+                        if isinstance(item, (tuple, list)):
+                            flat.extend(item)
+                        else:
+                            flat.append(item)
+                    flat = [float(v) for v in flat]
+                    need = n * dim
+                    if len(flat) >= need:
+                        flat = flat[:need]
+                    else:
+                        flat = flat + [0.0] * (need - len(flat))
+                    arr = np.array(flat, dtype='f4')
+                    u.value = arr.reshape((n, dim)) if dim > 1 else arr
+                    return
+                except Exception:
+                    pass
+                # Log ONCE per name, ever (not per frame): repeated
+                # rejection messages flooded the console (120+/s) and
+                # froze the app when the terminal backed up.
+                if name not in Scene._uniform_warn:
+                    Scene._uniform_warn[name] = 1
                     print("[uniform] %s rejected (%s); value=%s"
-                          % (name, exc, sample), flush=True)
-                    Scene._uniform_warn[name] = shown + 1
+                          % (name, exc, repr(value)[:40]), flush=True)
                 else:
                     Scene._uniform_warn_suppressed += 1
 

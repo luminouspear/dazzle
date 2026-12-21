@@ -24,15 +24,12 @@ FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          "assets", "fonts")
 
 _FONT_FILES = [
-    "Roboto-Regular.ttf",          # sans still used for captions/title
-    "Roboto-Bold.ttf",
-    "SometypeMono-Regular.ttf",    # console rows, meters, values
-    "SometypeMono-Medium.ttf",
-    "SometypeMono-SemiBold.ttf",
-    "SometypeMono-Bold.ttf",
+    "SplineSansMono-Regular.ttf",     # interface font (console rows,
+    "SplineSansMono-SemiBold.ttf",    #  meters, values, menus, editor)
+    "SplineSansMono-Bold.ttf",
 ]
 
-_FONT_NAMES = ("Roboto", "Sometype Mono")
+_FONT_NAMES = ("Spline Sans Mono",)
 
 _loaded = False
 
@@ -145,7 +142,7 @@ def load_editor_fonts():
         attempted += 1
         # editor fonts ship under the file's own naming; the family is
         # known ahead of time, so we verify under it
-        fam = fn.split("-")[0].replace("SometypeMono", "Sometype Mono")
+        fam = fn.split("-")[0].replace("SplineSansMono", "Spline Sans Mono")
         got = register_font_file(BATCH, "system", path,
                                  expected_family=fam)
         if got is not None:

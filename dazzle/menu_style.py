@@ -22,7 +22,7 @@
 #   the footer.
 
 # ---- font -------------------------------------------------------------
-MONO = "Sometype Mono"
+MONO = "Spline Sans Mono"
 
 # ---- THE dials --------------------------------------------------------
 WIDTH_CHOICES = [80, 88, 96]      # the zoom setting (replaces font size)

@@ -1104,6 +1104,26 @@ class App:
         _stage = {}
         _stage["t0"] = _pf()
         _t1 = _pf()
+        # ---- hitch watchdog: flag any frame whose FULL cost (since the
+        # previous render finished) blew the budget; prints the stage
+        # breakdown so the guilty pass is identifiable from the log.
+        try:
+            _hw_prev = getattr(self, "_hitch_prev_t", None)
+            _hitch_log = self.settings.get("hitch_log", True) \
+                if hasattr(self, "settings") else True
+            if _hw_prev is not None and _hitch_log:
+                _hw_gap = _pf() - _hw_prev
+                if _hw_gap > 0.05:
+                    _stages = getattr(self, "_perf", {})
+                    _parts = " ".join(
+                        "%s=%.1fms" % (k, v * 1000.0)
+                        for k, v in sorted(_stages.items(),
+                                           key=lambda kv: -kv[1])[:6])
+                    print("[HITCH] %.0fms ago-frame-stages: %s"
+                          % (_hw_gap * 1000.0, _parts), flush=True)
+            self._hitch_prev_t = _pf()
+        except Exception:
+            pass
         self._perf_stage = _stage
         if not hasattr(self, "_perf"):
             self._perf = {}
@@ -1496,6 +1516,12 @@ class App:
                     break
         if self.confirm_quit:
             self.overlays.draw_confirm(self)
+        elif getattr(self, "eq_menu", None) is not None:
+            # EQ TUNING modal (ctrl+;): top of the overlay ladder
+            # alongside monitor menu. input.py routes all keys into it.
+            if self.show_hud:
+                self.overlays.draw_hud(self, vals, scene_obj)
+            self.eq_menu.draw()
         elif getattr(self, "monitor_menu", None) is not None:
             # MULTI-MONITOR GRID modal: top of the overlay ladder
             # alongside welcome. input.py routes all keys into it.
@@ -2146,11 +2172,17 @@ def run():
                 
             if _metering:
                 _r0 = time.perf_counter()
+            _hw0 = time.perf_counter()
             try:
                 app.render(min(dt, 0.25) if dt > 0.0 else 1.0 / 60.0)
             except Exception:
                 traceback.print_exc()
                 print("!! render raised — pump loop continues", flush=True)
+            _hw_render = time.perf_counter() - _hw0
+            if _hw_render > 0.05 and getattr(
+                    self, "settings", {}).get("hitch_log", True):
+                print("[HITCH] render=%.0fms" % (_hw_render * 1000.0),
+                      flush=True)
             _render_ms = 0.0
             _flip_ms = 0.0
             if _metering:
@@ -2159,7 +2191,13 @@ def run():
                     app._perf_ema("frame_total", _render_ms / 1000.0)
                     app._perf_frame(_render_ms / 1000.0)
                 _f0 = time.perf_counter()
+            _hw1 = time.perf_counter()
             win.flip()
+            _hw_flip = time.perf_counter() - _hw1
+            if _hw_flip > 0.05 and getattr(
+                    self, "settings", {}).get("hitch_log", True):
+                print("[HITCH] flip=%.0fms (vsync/gpu/driver block)"
+                      % (_hw_flip * 1000.0), flush=True)
             if _metering:
                 _flip_ms = (time.perf_counter() - _f0) * 1000.0
                 _render_ms_acc += _render_ms

@@ -1,8 +1,8 @@
 # tetrifall.py — TETRIS BRICKS, FIVE END-WORLD MODES
 #
 # Pieces fall from the top and land on the floor or the stack; each
-# piece owns one of the five audio bands (its colorway pulses and
-# accelerates with that band). At count 1 the scene plays itself:
+# piece owns one of the five audio bands (its colorway pulses with
+# that band). At count 1 the scene plays itself:
 # the piece steers toward the emptiest landing spot and rotates on a
 # timer, like a cautious player. Any full row clears and everything
 # above drops (in every mode). End-world behavior is Q:
@@ -50,7 +50,19 @@ SPAWN_ABOVE = 2            # rows above the well where pieces animate in
 FILL_FRAC = 0.90           # occupied fraction that counts as "full"
 
 # ---- responsiveness ----------------------------------------------------------
-BASS_FALL_GAIN = 5.0       # extra rows/sec at full OWN-BAND level (x R)
+BASS_FALL_GAIN = 5.0       # UNUSED (fall speed no longer audio-modulated)
+TRAIL_GAP = 0.05           # UNUSED (stamping is distance-based now)
+TRAIL_STEP = 1.6           # cells fallen between trail snapshots; must
+                           # exceed 2x the 0.5-cell brick extent so the
+                           # ghost/live nearest-cell boundary always
+                           # lands in the black gap BETWEEN bricks —
+                           # inside that range it truncates brick faces
+                           # (the V-notch warping artifact)
+TRAIL_LIFE = 0.90          # trail ghost lifetime (s)
+TRAIL_ALPHA = 0.55         # peak ghost brightness (x R)
+IMPACT_T = 0.35            # impact ring lifetime (s)
+IMPACT_RADIUS = 5.5        # impact ring max radius (cells)
+IMPACT_GAIN = 1.1          # impact ring brightness (x strength)
 BAND_PULSE = 0.55          # per-band brightness pulse depth (x R)
 LAND_FLASH_T = 0.30        # landing flash duration (s)
 LAND_FLASH_GAIN = 0.9      # landing flash brightness (x R)
@@ -61,18 +73,18 @@ GRAVITY_KNOCK = 0.10       # chance a landing knocks out its columns
 KNOCK_FALL_MULT = 1.5      # knocked-brick tumble speed vs fall rate
 
 # ---- count-1 "player" AI ---------------------------------------------------
-AI_TICK = 0.22             # seconds between AI decisions
+AI_TICK = 0.14              # seconds between AI decisions
 W_LINES = 700.0            # completed lines reward (dominant)
-W_HOLES = 350.0            # buried-hole penalty
-W_BUMPY = 30.0             # surface bumpiness penalty
-W_HEIGHT = 18.0            # stack height penalty
+W_HOLES = 420.0            # buried-hole penalty
+W_BUMPY = 48.0             # surface bumpiness penalty
+W_HEIGHT = 22.0            # stack height penalty
+W_WELL = 14.0              # penalty: deep uncovered 1-wide well
 
 # ---- look -------------------------------------------------------------------
 SHOULDER_GAIN = 0.40
 OUT_CEIL = 0.90
 MASTER_GAIN = 0.95
-LANDED_BRIGHT = 0.62
-FALLING_BRIGHT = 0.95
+LANDED_BRIGHT = 0.62       # bricks (falling, landed, knocked alike)
 BG_BRIGHT = 0.34           # background-layer bricks (ENDLESS/FILLED)
 BG_MONO_HUE = 0.58         # FILLED background brick hue
 FLUSH_MARK = 1.0           # brightness for cells currently flushing
@@ -108,6 +120,8 @@ uniform float u_bg_hue;       // FILLED backdrop hue (follows W mode)
 uniform float u_look;         // 0 flat 1 round 2 bevel 3 3d
                               // 4 pillow 5 outline 6 gem 7 pixel
                               // 8 crack 9 sketch
+uniform float u_impacts[20];  // 4 x (cx, cy, t0, strength, hue); t0 far
+                              // past = inactive
 
 vec3 hsv2rgb(float h, float s, float v) {
     vec3 k = mod(vec3(5.0, 3.0, 1.0) + h * 6.0, 6.0);
@@ -257,6 +271,38 @@ void main() {
         }
         col += brick * shade * alpha * abs(bestC.w);
     }
+    float brickAlpha = 0.0;
+    if (abs(bestC.w) > 0.01 && cheb < 0.50) {
+        brickAlpha = 1.0;   // this pixel belongs to a brick face
+    }
+
+    // ---- impact rings ----
+    // warm expanding ring at each landing point, strength already
+    // carries R and the beat (packed on the CPU at hit time); the
+    // ring color is the falling piece's own hue. Drawn ONLY over
+    // background pixels: a brick interior must never change with
+    // motion or impact, so the ring fades to nothing over bricks.
+    if (brickAlpha < 0.05) {
+    for (int i = 0; i < 4; i++) {
+        vec2 ic = vec2(u_impacts[i * 5 + 0], u_impacts[i * 5 + 1]);
+        float it0 = u_impacts[i * 5 + 2];
+        float ist = u_impacts[i * 5 + 3];
+        float ihue = u_impacts[i * 5 + 4];
+        if (it0 <= -1.0e2) continue;       // inactive slot
+        float age = (u_time - it0) / """ + str(IMPACT_T) + """;
+        if (age < 0.0 || age > 1.0) continue;
+        float r = length(gc - ic);
+        float rad = age * """ + str(IMPACT_RADIUS) + """;
+        // sharp expanding ring, softening as it grows
+        float ring = smoothstep(rad + 0.8, rad, r)
+                   * smoothstep(rad - 1.2, rad, r);
+        float wobble = 1.0 + 0.18 * sin(r * 2.5 + age * 12.0);
+        float e = ring * wobble * (1.0 - age) * ist;
+        vec3 ringc = hsv2rgb(ihue, 0.55, 1.0);
+        ringc = mix(ringc, vec3(1.0), 0.35);   // hotter core tone
+        col += ringc * e * """ + str(IMPACT_GAIN) + """;
+    }
+    }
 
     col *= """ + str(MASTER_GAIN) + """ * clamp(u_s[3], 0.3, 2.0);
     col = col / (1.0 + SHLD * max(max(col.r, col.g), col.b));
@@ -299,6 +345,8 @@ class TetriFallScene(Scene):
         self.bg_gen = 0        # ENDLESS generation parity
         self.pieces = []       # active falling [xs, ys_float, hue, band]
         self.knocked = []      # GRAVITY tumbling [x, y_float, hue, band]
+        self.trail = []        # after-images: [x, y, hue, born, boost]
+        self._impacts = []     # landing rings: [cx, cy, t0, strength, hue]
         self.bag = []
         self.flushing = False
         self.flush_off = 0.0   # stack-down offset during CLEAR flush
@@ -370,7 +418,7 @@ class TetriFallScene(Scene):
 
     def _rotate_piece(self, piece):
         """90deg CW (y-down). Never lets the piece rise."""
-        xs, ys, hue, band = piece
+        xs, ys, hue, band = piece[:4]
         bx, by = min(xs), min(ys)
         # round(), not int(): int() truncates, merging cells whose
         # fractional positions differ by <1 (the "lost squares" bug)
@@ -400,7 +448,7 @@ class TetriFallScene(Scene):
 
     def _steer_piece(self, piece):
         """Nudge one column toward the emptier landing slot."""
-        xs, ys, hue, band = piece
+        xs, ys, hue, band = piece[:4]
 
         def occupancy(dx):
             n = 0
@@ -460,6 +508,19 @@ class TetriFallScene(Scene):
         self.flush_off = 0.0
         self._spawn_hold = True
 
+    def on_clear_key(self, app):
+        """SPACE in a clearing mode (CLEAR/GRAVITY/FILLED): start the
+        same flush a board-full triggers. ENDLESS/PERPETUAL return
+        False so the global clear-canvas binding applies."""
+        if self.mode in (0, 2, 3) and not self.flushing:
+            self._begin_flush()
+            import time as _t
+            now = _t.perf_counter() - app.t0    # scene clock
+            self._clear_flash_t = now
+            self._hold_until = now + 1.0
+            return True
+        return False
+
     def _max_bg_layers(self):
         return max(1, (CELL_MAX - 200) // (self._bw * self._gh))
 
@@ -491,6 +552,37 @@ class TetriFallScene(Scene):
             self.knocked.append([float(x), float(y), hue, band])
         self.board = {}
 
+    def _stamp_trail(self, now, resp):
+        """Distance-based trail: a piece leaves a ghost only after it
+        has fallen TRAIL_STEP cells since its last stamp. Ghost cells
+        are snapped to the lattice so each renders as a clean whole
+        brick, and the step exceeds the 1-cell brick extent so the
+        ghost/live nearest-cell boundary always lands in black space
+        (never truncating a brick face)."""
+        beat = float(getattr(self._ctx_app, "last_beat", 0.0) or 0.0)
+        boost = resp * (0.55 + 0.85 * beat)
+        # prune dead ghosts
+        self.trail = [g for g in self.trail
+                      if now - g[3] < TRAIL_LIFE]
+        for piece in self.pieces:
+            xs, ys, hue, band = piece[:4]
+            top = min(ys)
+            last = piece[4] if len(piece) > 4 else None
+            if last is not None and (top - last) < TRAIL_STEP:
+                continue
+            for x, y in zip(xs, ys):
+                ix, iy = int(round(x)), int(round(y))
+                if 0 <= iy < self._gh:
+                    self.trail.append([float(ix), float(iy), hue,
+                                       now, boost])
+            if len(piece) > 4:
+                piece[4] = top
+            else:
+                piece.append(top)
+        # hard cap: ghosts are transient
+        if len(self.trail) > 400:
+            self.trail = self.trail[-400:]
+
     def _sync_board_width(self):
         """Board spans the FULL screen width in every mode: columns
         = ceil(screen aspect x rows). Re-run when the aspect changes
@@ -513,6 +605,8 @@ class TetriFallScene(Scene):
             self.bg_layers = []
             self.pieces = []
             self.knocked = []
+            self.trail = []
+            self._impacts = []
             self.bag = []
             self.flushing = False
             self.flush_off = 0.0
@@ -556,7 +650,7 @@ class TetriFallScene(Scene):
     def _compute_plan(self, piece):
         """Evaluate every rotation x column placement, pick the best
         (lines made, holes avoided, flat surface, low stack)."""
-        xs, ys, hue, band = piece
+        xs, ys, hue, band = piece[:4]
         rel0 = self._normalize([(int(x), int(y)) for x, y in zip(xs, ys)])
         rots = self._rotations(rel0)
         tops = [int(t) for t in self._column_tops()]
@@ -599,8 +693,24 @@ class TetriFallScene(Scene):
                 bump = sum(abs(heights[i] - heights[i + 1])
                            for i in range(self._bw - 1))
                 mh = self._gh - min(heights)
-                score = (lines * W_LINES - holes * W_HOLES
-                         - bump * W_BUMPY - mh * W_HEIGHT)
+                # near-complete rows: nudge the AI to keep stacking
+                # toward flushes instead of leaving ragged rows
+                near = sum(1 for y, add in newrows.items()
+                           if rowc.get(y, 0) + add >= self._bw - 2)
+                # deepest 1-wide well AFTER this placement (covered by
+                # a piece = gone from the count). Deep uncovered wells
+                # are future I-piece droughts: penalize.
+                well = 0
+                for cx in range(self._bw):
+                    lh = heights[cx - 1] if cx > 0 else self._gh
+                    rh = heights[cx + 1] if cx + 1 < self._bw else self._gh
+                    cover = min(lh, rh) - heights[cx]
+                    if cover > well:
+                        well = cover
+                score = (lines * W_LINES + near * 40.0
+                         - holes * W_HOLES
+                         - bump * W_BUMPY - mh * W_HEIGHT
+                         - well * W_WELL)
                 if best is None or score > best[0]:
                     best = (score, ri, px, rel)
         if best is None:
@@ -614,7 +724,7 @@ class TetriFallScene(Scene):
             if self._plan is None:
                 return
         _, tpx, trel = self._plan
-        xs, ys, hue, band = piece
+        xs, ys, hue, band = piece[:4]
         rel_now = self._normalize(list(zip(xs, ys)))
         if rel_now != trel:
             self._rotate_piece(piece)
@@ -658,6 +768,7 @@ class TetriFallScene(Scene):
             self._fb_size = app.win.get_framebuffer_size()
         except Exception:
             self._fb_size = (1280, 800)
+        self._ctx_app = app
 
         # board geometry: full-width, aspect-derived
         if si != self._scale_i:
@@ -708,17 +819,31 @@ class TetriFallScene(Scene):
             self.knocked = [k for k in self.knocked
                             if k[1] < self._gh + 1]
 
+        # ---- playful mid-fall rotation: in multi-piece modes a piece
+        # has a 5% per-second chance to spin while falling (never the
+        # square O piece; never in count-1 where the AI owns rotation).
+        # Roll once per decision tick per piece.
+        if target_n != 1 and self.pieces and not self.flushing:
+            if now - self._ai_t >= AI_TICK:
+                self._ai_t = now
+                for piece in self.pieces:
+                    rel = sorted(set(zip(piece[0], piece[1])))
+                    if len(rel) < 4:
+                        continue          # degenerate: skip
+                    bx = min(x for x, y in rel)
+                    by = min(y for x, y in rel)
+                    if (max(x for x, y in rel) - bx == 1
+                            and max(y for x, y in rel) - by == 1):
+                        continue          # O piece: 2x2, skip
+                    if random.random() < 0.05 * AI_TICK:
+                        self._rotate_piece(piece)
+
         # ---- CLEAR/GRAVITY flush: stack slides out; pieces keep
         # falling and land on its descending top. The flush descends at
         # LEAST the fastest current piece fall (incl. band accel), so a
         # falling piece can never collide with the descending floor.
         if self.flushing:
             fastest = speed
-            for piece in self.pieces:
-                xs, ys, hue, band = piece
-                lvl = vals[band] if band < len(vals) else 0.0
-                fastest = max(fastest,
-                              speed + BASS_FALL_GAIN * lvl * resp)
             self.flush_off += fastest * dt
             gone = [k for k in self.board
                     if k[1] + self.flush_off >= self._gh]
@@ -739,10 +864,10 @@ class TetriFallScene(Scene):
                 self._land_t = now
                 return
             survivors = []
+            self._stamp_trail(now, resp)
             for piece in self.pieces:
-                xs, ys, hue, band = piece
-                lvl = vals[band] if band < len(vals) else 0.0
-                fall = speed + BASS_FALL_GAIN * lvl * resp
+                xs, ys, hue, band = piece[:4]
+                fall = speed
                 piece[1] = [y + fall * dt for y in ys]
                 if min(piece[1]) < self._gh + 2:
                     survivors.append(piece)
@@ -774,10 +899,10 @@ class TetriFallScene(Scene):
         # in the NORMAL screen frame (always visible from the top) and
         # do not land until the flush is done. ----
         survivors = []
+        self._stamp_trail(now, resp)
         for piece in self.pieces:
-            xs, ys, hue, band = piece
-            lvl = vals[band] if band < len(vals) else 0.0
-            fall = speed + BASS_FALL_GAIN * lvl * resp
+            xs, ys, hue, band = piece[:4]
+            fall = speed
             piece[1] = [y + fall * dt for y in ys]
             if self.flushing:
                 if min(piece[1]) < self._gh + 2:
@@ -802,6 +927,18 @@ class TetriFallScene(Scene):
                 self._land_t = now
                 self._flash_t = now   # juice: landing flash
                 self._flash_x = sum(xs) / len(xs)   # flash center col
+                # impact effect: strength rides R and the beat AT hit time
+                beat = float(getattr(app, "last_beat", 0.0) or 0.0)
+                self._impacts.append([
+                    sum(xs) / len(xs),
+                    max(y for y in piece[1] if y < self._gh)
+                    if any(y < self._gh for y in piece[1]) else self._gh - 1.0,
+                    now,
+                    resp * (0.6 + 0.8 * beat),
+                    piece[2],
+                ])
+                if len(self._impacts) > 8:
+                    self._impacts = self._impacts[-8:]
             else:
                 survivors.append(piece)
         self.pieces = survivors
@@ -864,16 +1001,30 @@ class TetriFallScene(Scene):
         # falling pieces: ALWAYS the normal screen frame, so a piece
         # that spawns during a flush enters at the top of the screen
         for piece in self.pieces:
-            xs, ys, hue, band = piece
+            xs, ys, hue, band = piece[:4]
             lvl = vals[band] if band < len(vals) else 0.0
-            bright = FALLING_BRIGHT * (1.0 + 0.35 * BAND_PULSE * lvl * resp)
+            # falling bricks read EXACTLY like landed ones: same base
+            # brightness and same band pulse, so motion changes nothing
+            bright = LANDED_BRIGHT * (1.0 + BAND_PULSE * lvl * resp)
             bright += clear_flash * 0.3
             for x, y in zip(xs, ys):
                 if -1.0 < y < self._gh:
                     cells.append((float(x) + 0.5, y + 0.5, hue, bright))
         # tumbling knocked bricks
         for k in self.knocked:
-            cells.append((k[0] + 0.5, k[1] + 0.5, k[2], FALLING_BRIGHT))
+            cells.append((k[0] + 0.5, k[1] + 0.5, k[2], LANDED_BRIGHT))
+        # after-image trail ghosts (fade out over their life; brightness
+        # was stamped with R x beat at birth). NEGATIVE bright = the
+        # background layer: live/landed bricks (foreground) always win
+        # their full extent, so a ghost can never alter a brick
+        # interior — it only shows in the black around it.
+        for gx, gy, ghue, born, boost in reversed(self.trail):
+            age = now - born
+            if age >= TRAIL_LIFE:
+                continue
+            fade = 1.0 - age / TRAIL_LIFE
+            b = TRAIL_ALPHA * fade * fade * fade * boost
+            cells.append((gx + 0.5, gy + 0.5, ghue, -b))
         cells = cells[:CELL_MAX]
         flat = []
         for cx, cy, hue, bright in cells:
@@ -892,3 +1043,14 @@ class TetriFallScene(Scene):
         self._set(prog, "u_fill", 1.0 if self.mode == 3 else 0.0)
         self._set(prog, "u_look",
                   float(getattr(self, "_look", 0)))
+        # impact rings: pack up to 4 as (cx, cy, t0, strength, hue);
+        # stale entries pruned on the CPU each frame. Strength carries
+        # R x beat and hue the piece's color, both packed at hit time.
+        self._impacts = [im for im in self._impacts
+                         if now - im[2] < IMPACT_T]
+        imp = [[0.0, 0.0, -1.0e3, 0.0, 0.0]] * 4
+        for i, (cx, cy, t0, strength, hue) in enumerate(
+                self._impacts[:4]):
+            imp[i] = [cx, cy, t0, strength, hue]
+        imp_flat = [v for row in imp for v in row]
+        self._set(prog, "u_impacts", imp_flat)

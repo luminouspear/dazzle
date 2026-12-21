@@ -14,12 +14,12 @@ from .constants import (APP_NAME, TEXT_COL, TEXT_DIM, VAL_COL,
 from .keybinds import bindings, _DEFAULTS
 from . import clock as clock_mod
 
-MONO = "Sometype Mono"
+MONO = "Spline Sans Mono"
 # The true bold face of MONO. Quartz ignores weight= for the bundled
 # family (falls back to regular — ink pixels identical), so the bold
 # span in the QWERTY line is addressed by the postscript name of
-# SometypeMono-Bold.ttf (registered by dazzle.fonts at startup).
-MONO_BOLD = "SometypeMono-Bold"
+# SplineSansMono-Bold.ttf (registered by dazzle.fonts at startup).
+MONO_BOLD = "SplineSansMono-Bold"
 
 # editor palette mapped to overlay roles
 C_TITLE   = TEXT_COL          # bright text
@@ -29,9 +29,36 @@ C_DIM     = TEXT_DIM          # legends, hints
 C_HIGHLIGHT = (140, 255, 170, 230)
 
 BAR_WIDTH = 24
-PIXELS_PER_CHAR = 6            # measured advance of bold Sometype Mono 11px;
-                               # 7 overestimated and wrapped lines early
+# Fallback advance (px) if pyglet can't measure the face (no GL context
+# yet, font missing, etc.). Prefer measure_advance(): it asks the loaded
+# font for the real glyph advance at the HUD's current font size, so the
+# layout self-corrects for ANY face or size.
+PIXELS_PER_CHAR = 6            # fallback only; see measure_advance()
 LIST_ROW_PITCH = 18           # px between list rows
+
+_ADVANCE_CACHE = {}
+
+
+def measure_advance(family=None, size=11, sample="M"):
+    """Right-side advance in px of one glyph in `family` at `size`,
+    measured from the actually-loaded face (pyglet font metrics).
+    Falls back to PIXELS_PER_CHAR when measurement is impossible (no
+    rendered/loaded face yet, e.g. before the window exists).
+    Results are cached per (family, size).
+    """
+    key = (family or MONO, size)
+    if key in _ADVANCE_CACHE:
+        return _ADVANCE_CACHE[key]
+    adv = PIXELS_PER_CHAR
+    try:
+        face = pyglet.font.load(family or MONO, size=size)
+        glyphs, _pos = face.get_glyphs(sample)
+        if glyphs:
+            adv = max(1.0, float(glyphs[0].advance))
+    except Exception:
+        adv = PIXELS_PER_CHAR
+    _ADVANCE_CACHE[key] = adv
+    return adv
 
 LEGEND_TITLE = "(N) Next    (B) Previous    (SPACE) Clear"
 LEGEND_PRESETS = "(-) Prev config    (+) Next config    (`) Random " \
@@ -873,8 +900,11 @@ class Overlays:
             lines.append("  surge %s rms %.3f/%.3f"
                          % ("YES " if surging else "no ", rms, slow))
             lines.append("  batt  %.2f/%.2fs" % (bat, hold))
-            sil_s = "%.1fs" % (now_m - sil) if sil else "-"
-            lines.append("  silent %-5s age %.1fs" % (sil_s, age))
+            sil = getattr(app, "_silent_since", None)
+            sil_s = ("%.1fs" % (now_m - sil)) if sil else "-"
+            lines.append("  silent %-5s age %-6s"
+                         % ("YES" if getattr(app, "_was_silent", False)
+                            else "no", sil_s))
         return lines
 
     # ---- scene mode rows (Q/W/E/R/T/Y) ------------------------------
@@ -916,18 +946,21 @@ class Overlays:
                  for w in textwrap.wrap(ln, width=wrap_chars,
                                         break_long_words=False,
                                         break_on_hyphens=False)]
-        # Locate the selected pair in the FINAL wrapped text so the
-        # bold span is correct even after soft-wrapping shifts offsets
-        # (scenes.md §12: only the selected pair is bold).
-        bold_span = None
+        # Locate the selected pair within the MODE BLOCK ONLY. The
+        # caller must add its line offset (prefix line count, joined
+        # with newlines) — the span applies to the full HUD document,
+        # which has header/EQ text before this block (bug fix: the
+        # old code bolded the wrong range, corrupting the channel
+        # bar glyph style).
+        bold_offset = None
         if sel_pair:
             full = "\n".join(lines)
             i = full.find(sel_pair)
             if i >= 0:
-                bold_span = (i, i + len(sel_pair))
+                bold_offset = (i, i + len(sel_pair))
         if auto_status is not None:
             lines.append(LEGEND_MODE % auto_status)
-        return lines, bold_span
+        return lines, bold_offset
 
     # ---- channel level rows (legacy EQ block) -----------------------
     def _hud_eq_lines(self, app, vals):
@@ -972,7 +1005,12 @@ class Overlays:
         if getattr(self, "_hud_label_width", None) != w - 20:
             self.hud_label.width = w - 20
             self._hud_label_width = w - 20
-        wrap_chars = max(40, (w - 20) // PIXELS_PER_CHAR)
+        # real glyph advance for THIS face at the current HUD size:
+        # wrap width is measured, never assumed (falls back to the
+        # constant if pyglet can't tell us)
+        sc_now = getattr(self, "_hud_scale_cur", 1.0)
+        px_char = measure_advance(MONO, _hs(11, sc_now))
+        wrap_chars = max(40, int((w - 20) // px_char))
         show_eq = bool(app.settings.get("show_eq_in_hud", True))
 
         # ---- header always first: lines[-1] is guaranteed valid ----
@@ -1029,8 +1067,19 @@ class Overlays:
         # QWERTY/auto-random line: first line after the EQ block.
         mode_result = self._hud_mode_lines(app, scene_obj, wrap_chars,
                                            auto_status)
-        mode_lines, bold_span = mode_result
+        mode_lines, bold_offset = mode_result
         if mode_lines:
+            if bold_offset is not None:
+                # shift the mode-block-local bold offset into full-
+                # document coordinates: the mode lines START after the
+                # already-assembled prefix lines (header, EQ bars).
+                block_start = len("\n".join(lines))
+                if lines:
+                    block_start += 1   # newline joining the blocks
+                bold_span = (block_start + bold_offset[0],
+                             block_start + bold_offset[1])
+            else:
+                bold_span = None
             lines.extend(mode_lines)
         elif show_eq:
             lines.extend(self._hud_eq_lines(app, vals))
@@ -1046,7 +1095,7 @@ class Overlays:
         # Source segment to its own line instead of letting pyglet
         # wrap the text arbitrarily mid-segment.
         sc = getattr(self, "_hud_scale_cur", 1.0)
-        if len(preset_line) * PIXELS_PER_CHAR * sc <= (w - 20):
+        if len(preset_line) * measure_advance(MONO, _hs(11, sc)) <= (w - 20):
             lines.append(preset_line)
         else:
             lines.append("(1-0) Load saved scene   (SHIFT+1-0) Save scene   "

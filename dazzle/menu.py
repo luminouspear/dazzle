@@ -1819,19 +1819,26 @@ class Menu:
         if 0 <= self.focus < len(lines):
             ln = lines[self.focus]
             if ln is not None and ln[0] == "ctl":
-                kind, v = ln[2]
+                label, (kind, v) = ln[1], ln[2]
                 if kind == "bar":
-                    val = self._setting_get(ln[1])
+                    # Scrub from the row's rendered fraction, NOT
+                    # _setting_get: scene-tab meters (speed/hue/
+                    # complexity/glow/trail decay) have no _setting_get
+                    # branch — it falls through to demo_vals.get(label,
+                    # 0.5), which pinned every adjustment to 0.5 (one
+                    # nudge then locked). The cache is popped below so
+                    # held-key repeats re-read the freshly rendered frac.
                     self._setting_set(
-                        ln[1], max(0.0, min(1.0,
-                            val + delta * REPEAT_STEP)))
+                        label, max(0.0, min(1.0,
+                            v + delta * REPEAT_STEP)))
                 else:
                     # toggles flip on a discrete LEFT/RIGHT too
-                    self._setting_set(ln[1], 0 if v else 1)
+                    self._setting_set(label, 0 if v else 1)
                 self._content_cache.pop(self.tab, None)
                 self.touch()
             elif ln is not None and ln[0] == "choice":
                 self._choice_cycle(ln[1], delta)
+
     def _arm_repeat(self, symbol, delta, mover=None):
         """Schedule repeats while the key is held. Pyglet's key-repeat
         doesn't distinguish held vs. pressed in on_key for our purposes,
@@ -2098,7 +2105,7 @@ class Menu:
         _lab = pyglet.text.Label(
             ver_text, font_size=self._font_size, x=ver_x, y=ver_y,
             color=(110, 106, 130), dpi=96,
-            font_name="Sometype Mono",
+            font_name="Spline Sans Mono",
             anchor_x="right", anchor_y="center")
         _lab.draw()
         _lab.delete()

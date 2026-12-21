@@ -31,7 +31,7 @@ PLACEMENTS = ["bottom-right", "bottom-left", "top-right", "top-left",
               "centered"]
 FORMATS = ["am/pm small", "24 hr", "am/pm large"]
 
-_FALLBACK_FAMILY = "Sometype Mono"
+_FALLBACK_FAMILY = "Spline Sans Mono"
 
 DEFAULTS = {
     "visible": False,

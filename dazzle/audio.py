@@ -57,6 +57,7 @@ import platform
 import time
 import warnings
 import collections
+import math
 import multiprocessing as mp
 import shutil
 import subprocess
@@ -276,7 +277,10 @@ TUNING_DEFAULT_BIAS_DB = -14.0
 
 def load_audio_tuning():
     """Read the user tuning file; returns (bias_db, path or None if
-    absent/corrupt). Never raises. Missing file -> TUNING_DEFAULT_BIAS_DB."""
+    absent/corrupt). Never raises. Missing file -> TUNING_DEFAULT_BIAS_DB.
+    SIDE EFFECT (ship defaults, 2026-12-18): any eq_* keys in the file
+    are applied to this module's constants — Dan's tuned defaults ride
+    along wherever the worker spawns."""
     from .constants import DATA_DIR
     path = os.path.join(DATA_DIR, TUNING_FILE)
     if not os.path.isfile(path):
@@ -287,6 +291,27 @@ def load_audio_tuning():
         bias = float(data.get("mic_floor_bias_db",
                               TUNING_DEFAULT_BIAS_DB))
         bias = min(max(bias, -20.0), 20.0)
+        # ---- ship-default override hooks (eq_menu persistence) ----
+        global EQ_DB_MIN, EQ_DB_MAX, EQ_MOVE_SPAN, EQ_MOVE_MAX
+        global EQ_BAR_BASE, EQ_BAR_SPAN, RESP_ENVELOPE_ALPHA
+        global RESP_ENV_FALL_ALPHA, ATTACK_BLEND, RELEASE_BLEND
+        try:
+            EQ_DB_MIN = float(data.get("eq_db_min", EQ_DB_MIN))
+            EQ_DB_MAX = float(data.get("eq_db_max", EQ_DB_MAX))
+            EQ_MOVE_SPAN = float(data.get("eq_move_span",
+                                          EQ_MOVE_SPAN))
+            EQ_MOVE_MAX = float(data.get("eq_move_max", EQ_MOVE_MAX))
+            EQ_BAR_BASE = float(data.get("eq_bar_base", EQ_BAR_BASE))
+            EQ_BAR_SPAN = float(data.get("eq_bar_span", EQ_BAR_SPAN))
+            RESP_ENVELOPE_ALPHA = float(data.get(
+                "eq_env_rise", RESP_ENVELOPE_ALPHA))
+            RESP_ENV_FALL_ALPHA = float(data.get(
+                "eq_env_fall", RESP_ENV_FALL_ALPHA))
+            ATTACK_BLEND = float(data.get("eq_attack", ATTACK_BLEND))
+            RELEASE_BLEND = float(data.get("eq_release",
+                                           RELEASE_BLEND))
+        except Exception:
+            pass
         return bias, path
     except Exception:
         return TUNING_DEFAULT_BIAS_DB, path
@@ -720,7 +745,9 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
     # per-band own-history normalizer (option B): EMA of each band's
     # rel; replaces the single cross-band rel_med tracker
     peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
-    loud_env = 0.0              # slow loudness envelope (tier input)
+    loud_env = 0.0              # fast loudness envelope (silence detect)
+    prog_env = 0.0              # program-loudness envelope (tier input)
+    move_env = 0.0              # sustained positive deviation (boost)
     # user tuning (audio_tuning.json): dB bias on the learned mic gate
     bias_db, _tune_path = load_audio_tuning()
     bias_mult = 10.0 ** (bias_db / 20.0)
@@ -739,7 +766,8 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
         nonlocal ring, groups, beat, bass_hist, gain, grp_avg
         nonlocal silent_since, silent_reported, silent_loud_run
         nonlocal last_warn_time, dbg_last, source_is_mic
-        nonlocal adaptive, floor, gated_run, rel_own, peg_pull, loud_env
+        nonlocal adaptive, floor, gated_run, rel_own, peg_pull
+        nonlocal loud_env, prog_env, move_env
         ring.extend(mono)
         buf = np.asarray(ring, dtype=np.float32)
         if len(buf) < FFT_SIZE:
@@ -799,6 +827,14 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                 .astype(np.float32)
             spec = np.abs(np.fft.rfft(windowed))
             freqs = np.fft.rfftfreq(FFT_SIZE, 1.0 / SAMPLE_RATE)
+            if source_is_mic:
+                # mic spectral cleanup: kill fan rumble + mains
+                # harmonics before the band split (see constants)
+                spec = spec.copy()
+                spec[freqs < MIC_HP_HZ] = 0.0
+                for nh in MIC_NOTCH_HZ:
+                    spec[np.abs(freqs - nh)
+                         <= MIC_NOTCH_WIDTH_HZ] = 0.0
             l_rms, r_rms, bal_raw, corr, side_rms = \
                 _stereo_metrics(st_frames)
             bal_smooth += (bal_raw - bal_smooth) * 0.12
@@ -881,16 +917,49 @@ def _run_pipeline(device_substr, shared, worker_settings, stop_ev):
                     peg_pull = PEG_PULL_MIN
             if peg_pull > 1.0:
                 adj = adj / peg_pull * (peg_pull ** 0.5)
-            # LOUDNESS-TIER MAPPING: the source's slow loudness picks
-            # how much of the bar range dynamics occupy. Loud sources
-            # (env -> 1) render in the upper 70% (base 0.30 + span);
-            # quiet sources keep the full range down to real silence.
-            loud_env += (rms - loud_env) * RESP_ENVELOPE_ALPHA
-            tier = max(0.0, min(1.0,
-                     (loud_env - RESP_LOW_RMS)
-                     / max(RESP_FULL_RMS - RESP_LOW_RMS, 1e-9)))
-            adj = adj * (1.0 - tier * RESP_TIER_SPAN) \
-                + tier * RESP_TIER_BASE
+            # LOUDNESS TIER — DUAL ENVELOPE (dan, option 2):
+            # prog_env tracks the SONG's loudness (very slow, ~12 s
+            # symmetric) and drives the tier, so a quiet VERSE keeps a
+            # proportional-but-alive envelope instead of nulling.
+            # loud_env stays fast/asymmetric only to detect TRUE
+            # silence: when the instantaneous level collapses toward
+            # the dB window floor, tier falls at the fast rate.
+            env_a = RESP_ENVELOPE_ALPHA if rms >= loud_env \
+                else RESP_ENV_FALL_ALPHA
+            loud_env += (rms - loud_env) * env_a
+            prog_env += (rms - prog_env) * RESP_ENV_PROG_ALPHA
+            db_prog = 20.0 * math.log10(max(prog_env, 1e-7))
+            tier = min(max((db_prog - EQ_DB_MIN)
+                           / (EQ_DB_MAX - EQ_DB_MIN), 0.0), 1.0)
+            # TRUE-SILENCE SLAM: if the fast envelope's dB sits at/near
+            # the window floor, the tier decays to match it quickly
+            # (music off => bars die in ~0.4 s, no 12 s coast).
+            db_fast = 20.0 * math.log10(max(loud_env, 1e-7))
+            t_fast = min(max((db_fast - EQ_DB_MIN)
+                             / (EQ_DB_MAX - EQ_DB_MIN), 0.0), 1.0)
+            if t_fast < tier:
+                tier += (t_fast - tier) * EQ_SILENCE_SLAM
+            # ONE-SIDED DEVIATION: audio ABOVE the fast envelope earns
+            # boost; the fall does not (the rms-vs-envelope gap after
+            # leaving a loud room is not "something happening").
+            db_dev = 20.0 * math.log10(
+                max(rms, 1e-7) / max(loud_env, 1e-7))
+            # VARIATION BOOST, SUSTAINED: the boost is a slow EMA of
+            # the one-sided deviation (audio above the envelope), so
+            # continuous music builds it over ~1 s while a single
+            # transient (door thunk, key click) barely moves it. The
+            # instantaneous version slammed full bars off one spike.
+            pos_dev = max(db_dev, 0.0)
+            move_env += (pos_dev - move_env) * EQ_MOVE_EMA
+            move_boost = min(move_env / max(EQ_MOVE_SPAN, 1e-9),
+                             EQ_MOVE_MAX)
+            tier = min(tier + move_boost, 1.0)
+            # ABSOLUTE LEVEL SHAPES THE BARS (dan): baseline expresses
+            # absolute loudness, dynamics span grows with it —
+            # bar = tier * (EQ_BAR_BASE + EQ_BAR_SPAN * dyn). Quiet
+            # tiers squeeze the whole swing low; loud tiers open the
+            # full range with a high baseline (not pegged).
+            adj = tier * (EQ_BAR_BASE + EQ_BAR_SPAN * adj)
             prev = groups
             groups = np.where(
                 adj > prev,
@@ -1465,6 +1534,61 @@ PEG_PULL_MIN = 1.0              # neutral
 # meter idles high and dynamics paint on top of it.
 RESP_TIER_BASE = 0.30           # loud-source bar floor (upper 70% band)
 RESP_TIER_SPAN = 0.70           # variation span above that floor
+# ---- FIXED ABSOLUTE DB WINDOW (2026-12-18, dan) ----
+# The loudness tier is the RAW input dBFS mapped linearly from
+# EQ_DB_MIN (t=0, silence) to EQ_DB_MAX (t=1, full bars). No floor
+# learning, no relative tricks: the same acoustic level always reads
+# the same, silence sits at the bottom, loud music drives the tier.
+EQ_DB_MIN = -21.0               # dBFS mapping to t=0 (silence)
+EQ_DB_MAX = -6.0                # dBFS mapping to t=1 (full bars)
+# CALIBRATED TO MEASURED ROOM (2026-12-18, dan): quiet room reads
+# input -19.0 dBFS (steady fan, crest ~5.6 dB), medium-loud heavy
+# metal reads -23.3 avg with -8.8 peaks (crest 14.5 dB). The window
+# puts the room's steady level just above t=0; the variation boost
+# (below) supplies the separation the absolute level cannot.
+# VARIATION BOOST (2026-12-18, dan): a steady source (fan, hum) can
+# read as loud as music on average but has ~no temporal variation,
+# while real audio swings. move_env tracks short-term rms deviation
+# (in dB); the tier gets boosted by that deviation scaled by
+# EQ_MOVE_SPAN, so steady noise never lifts the bars but dynamic
+# music does. Detected live: silent room -19 dB avg/peak -13 (5.6 dB
+# crest), heavy metal -23 dB avg/peak -8.8 (14.5 dB crest).
+EQ_MOVE_SPAN = 6.0              # dB of deviation that adds a full tier
+EQ_MOVE_MAX = 0.8               # cap on the boost itself
+RESP_ENV_FALL_ALPHA = 0.15      # envelope FALL speed (~0.4 s to shed
+                                # 20 dB); rise stays at ALPHA (1 s) —
+                                # loudness stops abruptly, arrives slow
+RESP_ENV_PROG_ALPHA = 0.01      # program-loudness envelope (~12 s
+                                # symmetric): drives the TIER, so a
+                                # quiet verse keeps proportional but
+                                # alive bars; only true silence (the
+                                # fast envelope hitting the floor)
+                                # slams the tier down
+EQ_SILENCE_SLAM = 0.12          # per-block tier decay when the fast
+                                # envelope's tier is below the program
+                                # tier (~0.3 s to shed a full tier)
+EQ_MOVE_EMA = 0.04              # boost accumulation speed (~0.7 s to
+                                # build; a 1-block spike adds only
+                                # ~4% of its instantaneous value)
+# ---- MIC SPECTRAL CLEANUP (2026-12-19, dan) ----
+# A laptop mic in a quiet room hears fan rumble and mains hum — energy
+# the AGC then amplifies into fake "music" bars and false boosts.
+# Applied to the mic spectrum BEFORE the band split; loopback (digital
+# source, real bass content) is skipped entirely.
+MIC_HP_HZ = 90.0                # zero bins below this (fan rumble,
+                                # handling thumps; spares the 60 Hz
+                                # notch work; voice fundamentals at
+                                # ~85 Hz+ mostly survive)
+MIC_NOTCH_HZ = (60.0, 120.0, 180.0, 240.0)   # mains fundamental +
+                                # harmonics (120/180/240 land in the
+                                # LOW/LOW-MID groups)
+MIC_NOTCH_WIDTH_HZ = 4.0        # +- half-width zeroed per notch
+# BAR SHAPE (dan): bar = tier * (EQ_BAR_BASE + EQ_BAR_SPAN * dyn).
+# Baseline carries absolute loudness; the dynamics span grows with
+# the tier so loud content occupies a WIDER expressive range while
+# quiet content stays compressed near the bottom (not zero-glued).
+EQ_BAR_BASE = 0.40              # baseline at full tier
+EQ_BAR_SPAN = 0.60              # dynamics width at full tier
 
 
 class _NoiseFloor:
@@ -1788,7 +1912,9 @@ def _capture_worker(device_substr, shared, worker_settings=None):
     # per-band own-history normalizer (option B): EMA of each band's
     # rel; replaces the single cross-band rel_med tracker
     peg_pull = PEG_PULL_MIN     # all-bands-peaked pull divisor
-    loud_env = 0.0              # slow loudness envelope (tier input)
+    loud_env = 0.0              # fast loudness envelope (silence detect)
+    prog_env = 0.0              # program-loudness envelope (tier input)
+    move_env = 0.0              # sustained positive deviation (boost)
 
     def _stage_linux(device_substr, feed):
         """Linux backend: subprocess monitor capture. Returns False on
@@ -1895,7 +2021,8 @@ def _capture_worker(device_substr, shared, worker_settings=None):
             nonlocal last_warn_time, dbg_last
             nonlocal bal_smooth, prev_mag
             nonlocal l_rms, r_rms, corr, side_rms, centroid, flux
-            nonlocal adaptive, floor, rel_own, peg_pull, loud_env
+            nonlocal adaptive, floor, rel_own, peg_pull
+            nonlocal loud_env, prog_env, move_env
 
             ring.extend(mono)
 
@@ -1965,6 +2092,13 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                 spec = np.abs(np.fft.rfft(windowed))
                 freqs = np.fft.rfftfreq(FFT_SIZE,
                                         1.0 / SAMPLE_RATE)
+                if worker_on_mic:
+                    # mic spectral cleanup (see thread-mode note)
+                    spec = spec.copy()
+                    spec[freqs < MIC_HP_HZ] = 0.0
+                    for nh in MIC_NOTCH_HZ:
+                        spec[np.abs(freqs - nh)
+                             <= MIC_NOTCH_WIDTH_HZ] = 0.0
                 # append-only stereo/spectral metrics (parallel)
                 l_rms, r_rms, bal_raw, corr, side_rms = \
                     _stereo_metrics(st_frames)
@@ -2062,15 +2196,36 @@ def _capture_worker(device_substr, shared, worker_settings=None):
                     if peg_pull > 1.0:
                         adj = adj / peg_pull \
                             * (peg_pull ** 0.5)
-                    # LOUDNESS-TIER MAPPING (see thread-mode note)
-                    loud_env += (rms - loud_env) \
-                        * RESP_ENVELOPE_ALPHA
-                    tier = max(0.0, min(1.0,
-                                (loud_env - RESP_LOW_RMS)
-                                / max(RESP_FULL_RMS - RESP_LOW_RMS,
-                                      1e-9)))
-                    adj = adj * (1.0 - tier * RESP_TIER_SPAN) \
-                        + tier * RESP_TIER_BASE
+                    # LOUDNESS TIER — DUAL ENVELOPE (see thread-mode
+                    # note): prog_env drives the tier (song loudness),
+                    # loud_env stays fast for the true-silence slam.
+                    env_a = RESP_ENVELOPE_ALPHA if rms >= loud_env \
+                        else RESP_ENV_FALL_ALPHA
+                    loud_env += (rms - loud_env) * env_a
+                    prog_env += (rms - prog_env) \
+                        * RESP_ENV_PROG_ALPHA
+                    db_prog = 20.0 * math.log10(max(prog_env, 1e-7))
+                    tier = min(max((db_prog - EQ_DB_MIN)
+                                   / (EQ_DB_MAX - EQ_DB_MIN),
+                                   0.0), 1.0)
+                    db_fast = 20.0 * math.log10(max(loud_env, 1e-7))
+                    t_fast = min(max((db_fast - EQ_DB_MIN)
+                                     / (EQ_DB_MAX - EQ_DB_MIN),
+                                     0.0), 1.0)
+                    if t_fast < tier:
+                        tier += (t_fast - tier) * EQ_SILENCE_SLAM
+                    db_dev = 20.0 * math.log10(
+                        max(rms, 1e-7) / max(loud_env, 1e-7))
+                    # VARIATION BOOST, SUSTAINED (see thread-mode note)
+                    pos_dev = max(db_dev, 0.0)
+                    move_env += (pos_dev - move_env) * EQ_MOVE_EMA
+                    move_boost = min(move_env
+                                     / max(EQ_MOVE_SPAN, 1e-9),
+                                     EQ_MOVE_MAX)
+                    tier = min(tier + move_boost, 1.0)
+                    # ABSOLUTE LEVEL SHAPES THE BARS (dan, see
+                    # thread-mode note): baseline + proportional span
+                    adj = tier * (EQ_BAR_BASE + EQ_BAR_SPAN * adj)
 
                 prev = groups
                 groups = np.where(

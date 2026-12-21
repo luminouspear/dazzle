@@ -8,7 +8,7 @@
 #   | DATA col (6) | 3 pad | wall |
 # The scrollbar, when shown, lives inside the right 3-col padding.
 
-MONO = "Sometype Mono"
+MONO = "Spline Sans Mono"
 
 # ---- THE dials ----
 ROW_PITCH = 1.9           # row height = font size x this factor

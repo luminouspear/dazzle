@@ -343,6 +343,11 @@ class EtchScene(Scene):
     needs_feedback = False
     OPTS = OPTS
     ACTIONS = ACTIONS
+
+    def on_clear_key(self, app):
+        """SPACE wipes the persistent paper (drawn ink vanishes)."""
+        self._wipe_paper = True
+        return True
     interactive = True
     FRAG_SRC = FRAG_SRC
 

@@ -217,6 +217,18 @@ enum AudioSamples {
         let channels = Int(asbd.mChannelsPerFrame)
         guard channels > 0 else { return nil }
 
+        // FORMAT-AWARE CONVERSION (2026-12-18): AVCaptureAudioDataOutput
+        // delivers whatever native format the device gives it — the
+        // audioSettings dict is only a hint. ScreenCaptureKit always
+        // hands us Float32, but MIC buffers arrive as int16 (or
+        // float32) with the format described in the ASBD. Converting
+        // by reinterpreting int16 bytes as Float produced the
+        // measured 3-value square wave (rms 0.707) and the
+        // "burst then dead" mic fizzle. Branch on the real ASBD.
+        let isFloat = (asbd.mFormatFlags
+                       & AudioFormatFlags(kAudioFormatFlagIsFloat)) != 0
+        let bitsPerChannel = Int(asbd.mBitsPerChannel)
+
         var blockBuffer: CMBlockBuffer?
         var status = noErr
         // Allocate an AudioBufferList with room for one buffer per
@@ -244,6 +256,36 @@ enum AudioSamples {
         // Build one flat interleaved [Int16] of channel* frames.
         var out = [Int16]()
         out.reserveCapacity(channels * numSamples)
+
+        if !isFloat && bitsPerChannel == 16 {
+            // INT16 delivery (the mic path): copy samples through.
+            // Interleaved buffer: channels values per frame; a
+            // non-interleaved one holds a frame run per channel.
+            if nonInterleaved {
+                for f in 0..<numSamples {
+                    for c in 0..<channels {
+                        guard c < abl.count else { continue }
+                        let b = abl[c]
+                        guard let base = b.mData else { continue }
+                        let ints = base.assumingMemoryBound(to: Int16.self)
+                        let ic = Int(b.mDataByteSize) / 2
+                        guard f < ic else { continue }
+                        out.append(ints[f])
+                    }
+                }
+            } else {
+                guard abl.count > 0, let base = abl[0].mData else {
+                    return nil
+                }
+                let ints = base.assumingMemoryBound(to: Int16.self)
+                let ic = Int(abl[0].mDataByteSize) / 2
+                let total = min(numSamples * channels, ic)
+                for i in 0..<total {
+                    out.append(ints[i])
+                }
+            }
+            return out
+        }
 
         if nonInterleaved {
             // Buffer i holds ALL frames of channel i.

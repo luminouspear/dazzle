@@ -246,6 +246,24 @@ BUILTINS = [
     {"name": "Tetri-Fall", "scene": "tetrifall",
      "stem": "tetrifall",
      "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Etch 2", "scene": "etch2",
+     "stem": "etch2",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Wireframe City", "scene": "wireframe_city",
+     "stem": "wireframe_city",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Disco Ball", "scene": "disco",
+     "stem": "disco",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Pac-Maze", "scene": "pacmaze",
+     "stem": "pacmaze",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Rainfall", "scene": "rainfall",
+     "stem": "rainfall",
+     "params": {"speed": 1.0, "hue": 0.11, "complexity": 0.5, "glow": 1.0}},
+    {"name": "Orbits", "scene": "orbits",
+     "stem": "orbits",
+     "params": {"speed": 1.0, "hue": 0.09, "complexity": 0.5, "glow": 1.0}},
 ]
 
 
@@ -352,10 +370,10 @@ def ensure_builtin_files(write_fn):
 OPTIONS = ["AMOUNT", "SENSITIVITY", "FREEZE", "SPEED", "HUE"]
 
 # ---- editor look: console theme ----
-# Roboto (sans) for labels/captions, Roboto Mono for values, meters,
-# and rows that must align in columns.
-EDITOR_FONT_NAME = "Roboto"
-EDITOR_MONO_NAME = "Sometype Mono"
+# Spline Sans Mono for all interface text (labels, captions, values,
+# meters, and rows that must align in columns).
+EDITOR_FONT_NAME = "Spline Sans Mono"
+EDITOR_MONO_NAME = "Spline Sans Mono"
 
 BG_BASE      = (24, 24, 28)       # dark base behind the tint
 BG_TINT      = (185, 190, 200, 12)  # faint grey wash over the base

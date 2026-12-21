@@ -404,8 +404,14 @@ class TetriFallScene(Scene):
                 break
         if px is None:
             px = random.randrange(0, max(1, self._bw - wshape + 1))
+        # tempo-scaled spawn stagger: faster music -> wider vertical
+        # spread between simultaneous pieces, so a batch never spawns
+        # (and therefore never lands) in lockstep.
+        sp = max(0.0, float(getattr(self, "_last_speed", 3.0)))
+        stagger = SPAWN_ABOVE + random.uniform(0.0, 3.0 + 4.0 * min(
+            1.0, sp / 10.0))
         self.pieces.append([[px + dx for dx, dy in shape],
-                            [float(dy) - SPAWN_ABOVE for dx, dy in shape],
+                            [float(dy) - stagger for dx, dy in shape],
                             hue, band])
 
     def _fits(self, xs, ys):
@@ -795,15 +801,17 @@ class TetriFallScene(Scene):
             self.bg_layers = []   # other modes carry no backdrop
 
         # fall rate derives from audio tempo: idle (bpm 0) = 3/10,
-        # slow music (<=70 bpm) = 1/10, fast (>=160 bpm) = 10/10.
+        # slow music (<=70 bpm) = 1/10, reaches 10/10 at ~140 bpm
+        # (steeper than the old 160-bpm ramp: pieces used to crawl).
         # The score IS rows/sec.
         bpm = float(getattr(app, "audio_bpm", 0.0) or 0.0)
         if bpm <= 0.0:
             tempo_score = 3.0
         else:
             tempo_score = 1.0 + 9.0 * min(1.0, max(0.0,
-                                                     (bpm - 70.0) / 90.0))
+                                                   (bpm - 70.0) / 70.0))
         speed = tempo_score
+        self._last_speed = speed
         try:
             spd = float(app.vis["params"].get("speed", 1.0))
         except Exception:

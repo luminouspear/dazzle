@@ -321,6 +321,11 @@ class TetriFallScene(Scene):
     FRAG_SRC = FRAG_SRC
     default_params = (1.0, 0.55, 0.5, 1.0)
 
+    # class-level fallback: cached/reloaded scene instances predating
+    # the even-spacing scheduler would lack _next_spawn entirely
+    # (their __init__ ran before it existed), causing AttributeError.
+    _next_spawn = -10.0
+
     OPTS = standard_opts(
         MODE("MODE", ["CLEAR", "ENDLESS", "GRAVITY", "FILLED", "PERPETUAL"],
              [0.0, 1.0, 2.0, 3.0, 4.0]),
@@ -360,6 +365,7 @@ class TetriFallScene(Scene):
         self._mode_prev = -1
         self._ai_t = -10.0
         self._plan = None      # (target_px, target_rel_cells) for AI
+        self._next_spawn = -10.0   # even-spacing spawn scheduler clock
         self._ctx = None
         self._tex = None
         self._gh = SCALE_ROWS[1]                 # MEDIUM default
@@ -372,6 +378,17 @@ class TetriFallScene(Scene):
         return super().program(ctx)
 
     # ---- pieces -------------------------------------------------------
+    def _schedule_next_spawn(self, now, speed, target_n):
+        """Even-spacing spawn clock: the next piece enters after one
+        count-th of the time a piece takes to cross the board. Faster
+        music -> shorter intervals; count 12 -> 12 evenly spaced
+        entries instead of a 0.15 s trickle."""
+        if target_n <= 1 or speed <= 0.01:
+            self._next_spawn = now + SPAWN_PAUSE   # count 1: classic gap
+            return
+        crossing = self._gh / speed                # s to fall the board
+        self._next_spawn = now + max(0.08, crossing / target_n)
+
     def _next_shape(self):
         if not self.bag:
             self.bag = list(range(len(SHAPES)))
@@ -523,6 +540,7 @@ class TetriFallScene(Scene):
             import time as _t
             now = _t.perf_counter() - app.t0    # scene clock
             self._clear_flash_t = now
+            self._next_spawn = now + 1.0
             self._hold_until = now + 1.0
             return True
         return False
@@ -811,6 +829,11 @@ class TetriFallScene(Scene):
             tempo_score = 1.0 + 9.0 * min(1.0, max(0.0,
                                                    (bpm - 70.0) / 70.0))
         speed = tempo_score
+        # GLOBAL PACE (dan): the bpm->rows/s ramp bottoms out too low —
+        # a 100 bpm track maps to ~4.9 rows/s which crawls on a 30-row
+        # board. Scale the whole curve up so idle is ~5 rows/s and a
+        # 140 bpm track hits ~16.
+        speed = speed * 1.6
         self._last_speed = speed
         try:
             spd = float(app.vis["params"].get("speed", 1.0))
@@ -861,15 +884,16 @@ class TetriFallScene(Scene):
                 self.flushing = False
                 self.flush_off = 0.0
                 self._land_t = now
+                self._next_spawn = now + 1.0   # settle beat after the drop
                 self._hold_until = now + 1.0   # settle beat after the drop
 
         # ---- PERPETUAL: pieces never land ----
         if mode == 4:
             if (len(self.pieces) < target_n
                     and now >= self._hold_until
-                    and now - self._land_t >= REFILL_PAUSE):
+                    and now >= self._next_spawn):
                 self._spawn(self._pick_band())
-                self._land_t = now
+                self._schedule_next_spawn(now, speed, target_n)
                 return
             survivors = []
             self._stamp_trail(now, resp)
@@ -893,14 +917,18 @@ class TetriFallScene(Scene):
         if target_n == 1 and len(self.pieces) > 1:
             self.pieces = self.pieces[:1]
 
-        # ---- refill: staggered trickle, never batched; held during
-        # flushes and for 1s after, so the drop reads as an event ----
-        pause = SPAWN_PAUSE if len(self.pieces) == 0 else REFILL_PAUSE
+        # ---- refill: EVEN-SPACING scheduler (dan). The old trickle
+        # spawned one piece every REFILL_PAUSE (0.15 s), which made a
+        # full wave arrive near-lockstep. Pieces now spawn at intervals
+        # of (board-crossing time / count), so each wave spreads evenly
+        # across the whole fall and the interval shrinks automatically
+        # as the music speeds up. Spawn stagger in _spawn adds the
+        # random jitter on top. Held during flushes + 1s settle. ----
         if (len(self.pieces) < target_n
                 and now >= self._hold_until
-                and now - self._land_t >= pause):
+                and now >= self._next_spawn):
             self._spawn(self._pick_band())
-            self._land_t = now
+            self._schedule_next_spawn(now, speed, target_n)
             return
 
         # ---- advance and land pieces. During a flush pieces free-fall

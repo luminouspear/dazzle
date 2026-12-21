@@ -198,8 +198,8 @@ REAP_MIN_AGE_S = 10.0       # never reap processes younger than this
                             # (protects our own brand-new spawn races)
 
 # ---- smoothing ----
-ATTACK_BLEND = 0.6
-RELEASE_BLEND = 0.10
+ATTACK_BLEND = 0.65
+RELEASE_BLEND = 0.06
 SILENCE_DECAY = 0.95
 
 # ---- shared-memory layout ----
@@ -1539,8 +1539,8 @@ RESP_TIER_SPAN = 0.70           # variation span above that floor
 # EQ_DB_MIN (t=0, silence) to EQ_DB_MAX (t=1, full bars). No floor
 # learning, no relative tricks: the same acoustic level always reads
 # the same, silence sits at the bottom, loud music drives the tier.
-EQ_DB_MIN = -21.0               # dBFS mapping to t=0 (silence)
-EQ_DB_MAX = -6.0                # dBFS mapping to t=1 (full bars)
+EQ_DB_MIN = -28.5               # dBFS mapping to t=0 (silence)
+EQ_DB_MAX = -4.0                # dBFS mapping to t=1 (full bars)
 # CALIBRATED TO MEASURED ROOM (2026-12-18, dan): quiet room reads
 # input -19.0 dBFS (steady fan, crest ~5.6 dB), medium-loud heavy
 # metal reads -23.3 avg with -8.8 peaks (crest 14.5 dB). The window
@@ -1553,9 +1553,9 @@ EQ_DB_MAX = -6.0                # dBFS mapping to t=1 (full bars)
 # EQ_MOVE_SPAN, so steady noise never lifts the bars but dynamic
 # music does. Detected live: silent room -19 dB avg/peak -13 (5.6 dB
 # crest), heavy metal -23 dB avg/peak -8.8 (14.5 dB crest).
-EQ_MOVE_SPAN = 6.0              # dB of deviation that adds a full tier
+EQ_MOVE_SPAN = 4.1              # dB of deviation that adds a full tier
 EQ_MOVE_MAX = 0.8               # cap on the boost itself
-RESP_ENV_FALL_ALPHA = 0.15      # envelope FALL speed (~0.4 s to shed
+RESP_ENV_FALL_ALPHA = 0.20      # envelope FALL speed (~0.4 s to shed
                                 # 20 dB); rise stays at ALPHA (1 s) —
                                 # loudness stops abruptly, arrives slow
 RESP_ENV_PROG_ALPHA = 0.01      # program-loudness envelope (~12 s
@@ -1587,8 +1587,8 @@ MIC_NOTCH_WIDTH_HZ = 4.0        # +- half-width zeroed per notch
 # Baseline carries absolute loudness; the dynamics span grows with
 # the tier so loud content occupies a WIDER expressive range while
 # quiet content stays compressed near the bottom (not zero-glued).
-EQ_BAR_BASE = 0.40              # baseline at full tier
-EQ_BAR_SPAN = 0.60              # dynamics width at full tier
+EQ_BAR_BASE = 0.48              # baseline at full tier
+EQ_BAR_SPAN = 0.72              # dynamics width at full tier
 
 
 class _NoiseFloor:

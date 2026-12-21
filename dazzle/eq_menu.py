@@ -67,15 +67,15 @@ _CONST_OF = {
 
 # knob table: (key, label, min, max, default, fmt, units, step)
 KNOBS = [
-    ("eq_db_min",  "DB FLOOR (silence)", -60.0, 0.0,  -21.0,
+    ("eq_db_min",  "DB FLOOR (silence)", -60.0, 0.0,  -40.5,
      "%+.1f", "dBFS", 0.5),
-    ("eq_db_max",  "DB CEIL (full bars)", -60.0, 0.0,  -6.0,
+    ("eq_db_max",  "DB CEIL (full bars)", -60.0, 0.0,  0.0,
      "%+.1f", "dBFS", 0.5),
-    ("eq_move_span", "MOVE SPAN (boost rate)", 1.0, 12.0, 6.0,
+    ("eq_move_span", "MOVE SPAN (boost rate)", 1.0, 12.0, 4.1,
      "%.1f", "dB", 0.1),
     ("eq_move_max",  "MOVE MAX (boost cap)", 0.0, 1.0, 0.8,
      "%.2f", "", 0.01),
-    ("eq_bar_base",  "BAR BASE (loud floor)", 0.0, 1.0, 0.40,
+    ("eq_bar_base",  "BAR BASE (loud floor)", 0.0, 1.0, 0.11,
      "%.2f", "", 0.01),
     ("eq_bar_span",  "BAR SPAN (dynamics)", 0.0, 1.0, 0.60,
      "%.2f", "", 0.01),

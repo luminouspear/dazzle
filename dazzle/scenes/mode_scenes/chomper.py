@@ -1,4 +1,4 @@
-# pacmaze.py — RANDOMIZED PAC-MAZE (classic arcade look)
+# chomper.py — RANDOMIZED DOT-EATING-MAZE
 #
 # Maze generated on the classic lane lattice: corridors sit on odd
 # (x, y) coordinates, walls are the single-cell lines between them.
@@ -28,7 +28,9 @@ from ..base import (Scene, COMMON_GLSL, INTERACT_UNIFORMS,
                     contextual)
 
 import math
+import os
 import random
+import sys
 import time
 from collections import deque
 
@@ -49,6 +51,9 @@ TEMPO_PATCHES = TEMPO_PATCHES_BY_SCALE[0]   # fallback if no scale known
 TEMPO_MUTATE_S = 2.0          # wall-clock seconds between TEMPO rewires
                               # (fallback: TEMPO advances even with no
                               # beat signal — beats still count too)
+TEMPO_BUDGET_MS = 3.0         # max wall-clock work per _tempo_mutate call
+TEMPO_FLOOD_CAP = 4096        # cells for the local swap-connectivity flood;
+                              # exceeding it counts as connected (accept)
 SCALE_LANES = [24, 32, 40, 56]
 CHASERS_START = [2, 3, 4, 5]   # FIXED/TEMPO opening chasers, per scale
 INSET_FRAC = 0.10             # wall inset, fraction of a cell (0 at HUGE)
@@ -61,8 +66,8 @@ TRAIL_LIFE = 4.0
 INVINCIBLE_S = 4.0        # runner invincible after eating a power pellet
 STUN_S = 1.0              # runner holds still after smashing a fearless chaser
 # extra-runner limits per FIXED/TEMPO/SIDESCROLL scale (matching
-# CHASERS_START + 4): 2/3/4/5 chasers -> 1/2/3/4 runners; XL caps at 6
-RUNNER_LIMITS = [1, 2, 3, 6]
+# CHASERS_START + 4): 2/3/4/5 chasers -> 2/2/3/4 runners; XL caps at 6
+RUNNER_LIMITS = [2, 2, 3, 6]
 FRIGHT_ALL_MAX_GW = 24    # boards this narrow: a pellet frightens EVERY chaser
 FRIGHT_RADIUS_FRAC = 0.5  # wider boards: fright reaches this fraction of the board
 POWER_EVERY = 28          # a new power pellet appears after this many dots eaten
@@ -765,7 +770,26 @@ void main() {
 
         // SQUARE — hard block (the locked-in runner look)
         float cbsq = max(abs(cbq.x), abs(cbq.y));
-        cbm = smoothstep(cbR * 0.92 + 0.03, cbR * 0.92 - 0.02, cbsq);
+        float cbsqm = smoothstep(cbR * 0.92 + 0.03, cbR * 0.92 - 0.02,
+                                 cbsq);
+        // CHARGED — rounded box SDF, same half-size so only the
+        // corners soften (the sketch's rounded slab). Corner radius
+        // is LARGE (0.38 of the half-size, per the reference) so the
+        // charged form reads clearly rounder, not just chamfered.
+        // Blended in by the invincible flag; blending keeps the
+        // transition a dissolve rather than a pop when power runs
+        // out.
+        vec2 cbab = abs(cbq) - vec2(cbR * 0.92 - 0.34);
+        float cbrdd = length(max(cbab, 0.0))
+                    + min(max(cbab.x, cbab.y), 0.0) - 0.34;
+        float cbrndm = smoothstep(0.03, -0.02, cbrdd);
+        cbm = mix(cbsqm, cbrndm, clamp(cbinv, 0.0, 1.0));
+        // body-interior mask WITHOUT the mouth carve: used to fill
+        // the charged mouth white (painting over the carve).
+        float cbinm = mix(1.0 - smoothstep(cbR * 0.92 - 0.03,
+                                           cbR * 0.92 + 0.02, cbsq),
+                          1.0 - smoothstep(-0.02, 0.03, cbrdd),
+                          clamp(cbinv, 0.0, 1.0));
         // ---- chomp mouth -----------------------------------------
         // A square bite carved INTO the nose of the square (centre
         // just inside the body edge), driven by the sim's per-cube
@@ -784,12 +808,13 @@ void main() {
         float mpush = cbR * 0.92 + 4.0 / 900.0 * u_cell;
         float mh = 0.11;        // mouth half-size (across travel)
         if (cbinv > 0.5) {
-            // POWERED MOUTH: pushed WELL past the visible edge and
-            // made BIG — a wide open bite that must read through the
-            // bloom. Dark rim shading inside the carve (see below)
-            // keeps the hole visible against the icy body.
-            mpush = cbR * 1.45 + 4.0 / 900.0 * u_cell;
-            mh = 0.20;
+            // POWERED MOUTH: same nose-anchor as the normal mouth —
+            // the bite centre rides just outside the body edge
+            // (cbR*0.92), so it visibly overlaps the body whether or
+            // not the runner is stretched. Kept BIGGER across travel
+            // (mh 0.16 vs 0.11) so it reads through the bloom.
+            mpush = cbR * 0.92 + 4.0 / 900.0 * u_cell;
+            mh = 0.16;
         }
         if (cbvic >= 0.0) {
             // VICTORY: the body stays centred in its cell and the
@@ -808,18 +833,27 @@ void main() {
             float mouth = 1.0 - smoothstep(mh, mh + 0.03, mrad);
             cbm *= 1.0 - mouth * open_f;
             if (cbinv > 0.5) {
-                // DARK THROAT: tint the carve's inner floor to near
-                // black so the open bite reads as a HOLE through the
-                // bloom, not a subtle notch. Applied via mix before
-                // the body colour lands on top (the body mask now
-                // has the carve cut out, so this shows through).
+                // WHITE MOUTH (charged): the bite is FILLED bright
+                // white instead of carved dark — the sketch's pale
+                // mouth block. Two fixes vs the first attempt:
+                // (a) paint over the BODY-INTERIOR mask (cbinm), not
+                // the carved mask — multiplying by cbm painted white
+                // exactly where the carve had removed the body;
+                // (b) widen the smoothstep so the fill is opaque in
+                // the bite's centre and soft only at its rim.
+                vec2 wmq = vec2(cbq.x - (mpush + 0.03), cbq.y);
+                float wmrad = max(abs(wmq.x), abs(wmq.y));
+                float wmouth = smoothstep(mh + 0.04, mh - 0.04, wmrad)
+                             * open_f;
+                col = mix(col, vec3(1.0, 0.99, 0.97), wmouth * cbinm);
+            } else {
+                // DARK THROAT (normal): tint the carve's inner floor
+                // to near black so the open bite reads as a HOLE,
+                // not a subtle notch. Applied via mix before the
+                // body colour lands on top (the body mask now has
+                // the carve cut out, so this shows through).
                 col = mix(col, vec3(0.01, 0.02, 0.03),
                           mouth * open_f * 0.9);
-                // tiny hot-white lip AT the mouth tip only
-                col += vec3(1.0, 0.99, 0.96)
-                     * 0.55 * open_f
-                     * exp(-pow(length(vec2(cbq.x - (mpush + 0.02),
-                                            cbq.y)) / 0.09, 2.0));
             }
         }
         // thin live rim so the shape reads without washing to white
@@ -836,8 +870,8 @@ void main() {
         if (cbinv > 0.5) {
             float pulse = 0.85 + 0.35 * sin(u_time * 9.0);
             col += vec3(0.55, 0.95, 1.00) * pulse
-                 * (0.75 * exp(-cbqd * cbqd * 8.0)
-                    + 1.35 * exp(-pow((cbqd - cbR) / 0.12, 2.0)));
+                 * (1.05 * exp(-cbqd * cbqd * 6.0)
+                    + 1.85 * exp(-pow((cbqd - cbR) / 0.14, 2.0)));
         }
     }
 
@@ -1181,6 +1215,48 @@ def _corridor_connected(grid):
     return len(seen) == total
 
 
+def _swap_connected(grid, L, cap=TEMPO_FLOOD_CAP):
+    """Cheap post-swap connectivity check for a TEMPO lane-link swap.
+
+    Opening wall cell W never disconnects the maze (it only adds
+    edges; W's lane-square neighbour is corridor-connected by
+    invariant). So only the CLOSED cell L matters: L's open
+    neighbours must stay mutually reachable WITHOUT passing through
+    L. Floods from one neighbour looking for the others, early-
+    exiting the moment the second neighbour is reached — tens of
+    cells typically, versus ~22 ms for a full-grid BFS.
+    """
+    neigh = [(L[0] + 1, L[1]), (L[0] - 1, L[1]),
+             (L[0], L[1] + 1), (L[0], L[1] - 1)]
+    opens = [n for n in neigh if grid.get(n, 1) == 0]
+    if len(opens) <= 1:
+        # closing L removes at most one corridor cell: with 0 or 1
+        # remaining neighbours it cannot join two distinct regions
+        return True
+    want = set(opens[1:])
+    seen = {opens[0]}
+    stack = [opens[0]]
+    steps = 0
+    while stack:
+        cx, cy = stack.pop()
+        for m in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1),
+                  (cx, cy - 1)):
+            if m not in seen and grid.get(m, 1) == 0:
+                if m in want:
+                    want.discard(m)
+                    if not want:
+                        return True
+                seen.add(m)
+                stack.append(m)
+        steps += 1
+        if steps > cap:
+            # flood exceeded the cap: treat as connected rather than
+            # burning the frame on a pathological case (see
+            # TEMPO_FLOOD_CAP note)
+            return True
+    return not want
+
+
 def _ring_reachable(grid, ring):
     """True when every corridor cell in `ring` is mutually reachable in
     grid. Used by _stamp_blocks instead of a full-grid BFS: a flood is
@@ -1496,9 +1572,81 @@ W_LABELS = ([p[0] for p in PALETTES] + [e[0] for e in EQ_PALETTES]
             + ["RANDOM"])
 
 
-class PacMazeScene(Scene):
-    scene_id = "pacmaze"
-    display_name = "Pac-Maze"
+# ---- victory/loss game log (dev builds only) -------------------------------
+
+Q_NAMES = ("FIXED", "TEMPO", "SIDESCROLL", "FREE")
+
+# Not frozen == a dev checkout / plain `python -m dazzle` run: the
+# game log writes into the repo-adjacent workspace and never ships.
+_GAMELOG_ON = not getattr(sys, "frozen", False)
+# <repo>/dazzle/scenes/mode_scenes/chomper.py -> three dirname steps
+# up is the repo root; the log lives beside the source in dev trees
+# (*.log is gitignored). Frozen builds never reach the recording
+# call, so no portable-data-dir handling is needed here.
+GAMELOG_PATH = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "chomper_games.log")
+
+
+def _gamelog_stats():
+    """Tally wins/games per (scale, mode) from the log so far."""
+    stats = {}
+    try:
+        with open(GAMELOG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                if "[VICTORY]" in line or "[LOSS]" in line:
+                    parts = [p for p in line.split("[") if p.strip()]
+                    if len(parts) < 3:
+                        continue
+                    scale, mode, res = (p.split("]")[0]
+                                        for p in parts[:3])
+                    rec = stats.setdefault((scale, mode),
+                                           {"wins": 0, "games": 0})
+                    rec["games"] += 1
+                    if res == "VICTORY":
+                        rec["wins"] += 1
+    except OSError:
+        pass
+    return stats
+
+
+def _gamelog_record(scale, q, win, runners, chasers, sp_runners,
+                    sp_chasers):
+    """Append one finished game to the log + console, bump the stat.
+
+    Line shape (user spec, extended with per-cycle spawn totals):
+      [HUGE] [TEMPO] [VICTORY] [2 runners / 0 chasers]
+      [SPAWNED 4 runners / 9 chasers] [23%] (15 games)
+    The middle bracket counts runners/chasers ON SCREEN at game end;
+    SPAWNED counts every runner/chaser created since this board's
+    cycle began. Win % is recomputed from the whole log, so it
+    survives restarts.
+    """
+    if not _GAMELOG_ON:
+        return
+    stats = _gamelog_stats()
+    key = (scale, Q_NAMES[q])
+    rec = stats.get(key, {"wins": 0, "games": 0})
+    rec["games"] += 1
+    if win:
+        rec["wins"] += 1
+    pct = round(100.0 * rec["wins"] / rec["games"])
+    line = (f"[{scale}] [{Q_NAMES[q]}] "
+            f"[{'VICTORY' if win else 'LOSS'}] "
+            f"[{runners} runners / {chasers} chasers] "
+            f"[SPAWNED {sp_runners} runners / {sp_chasers} chasers] "
+            f"[{pct}%] ({rec['games']} games)")
+    print(line, flush=True)
+    try:
+        with open(GAMELOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+class ChomperScene(Scene):
+    scene_id = "chomper"
+    display_name = "Chomper"
     default_params = (1.0, 0.55, 0.5, 1.0)
     FRAG_SRC = FRAG_SRC
 
@@ -1637,12 +1785,19 @@ class PacMazeScene(Scene):
         """Start the cycle with a single cube."""
         self.cubes = [self._make_cube()]
         self._primary = 0
+        # spawned-runner tally (game log): every _spawn_cubes call
+        # creates one runner
+        self._sp_runners = getattr(self, "_sp_runners", 0) + 1
 
     def _start_cycle(self, now=None):
         """Fresh level/cycle: one cube, and one ghost to worry about —
         unless a DOT-DEATH finale just played, in which case the
         surviving chasers resume hunting from where they stood
         (self._resume_chasers set by _finish_finale)."""
+        # per-cycle spawn tallies for the game log (reset BEFORE the
+        # initial spawns so they count toward this cycle)
+        self._sp_runners = 0
+        self._sp_chasers = 0
         self._spawn_cubes()
         resumed = getattr(self, "_resume_chasers", None)
         self._resume_chasers = None
@@ -1842,7 +1997,7 @@ class PacMazeScene(Scene):
         idx = getattr(self, "_scale_idx", 0)
         if idx == 3:
             return 6        # HUGE: limit = 6
-        return RUNNER_LIMITS[idx]   # chasers-1: 1/2/3
+        return RUNNER_LIMITS[idx]   # SMALL raised to 2 (was 1)
 
     def _spawn_start_chasers(self):
         """A cycle's opening ghosts: 2/3/4/5 by board scale in
@@ -1870,6 +2025,17 @@ class PacMazeScene(Scene):
         vw = getattr(self, "_vw", vz * 1.7)
         return (self.cam[0], self.cam[1],
                 self.cam[0] + vw, self.cam[1] + vz)
+
+    def _chasers_on_screen(self):
+        """Chasers visible (or within the off-view margin) right now —
+        the game-log's chaser count, mirroring _chaser_tick's view
+        test so relocated/off-view ghosts don't inflate the tally."""
+        vx0, vy0, vx1, vy1 = self._view_rect()
+        m = CHASER_OFFVIEW_MARGIN
+        return sum(1 for c in self.chasers
+                   if c[4] > 0
+                   and vx0 - m <= c[0] <= vx1 + m
+                   and vy0 - m <= c[1] <= vy1 + m)
 
     def _chaser_tick(self, now):
         """Keep the board at (runners + 1) chasers at most: when the
@@ -1940,6 +2106,12 @@ class PacMazeScene(Scene):
             cu["vic_age"] = 0.0
             cu["fleeing"] = False
         self.victory_until = now + VICTORY_S
+        _gamelog_record(["SM", "MED", "LRG", "HUGE"][self._scale_idx],
+                        self._q, True,
+                        len(self.cubes),
+                        self._chasers_on_screen(),
+                        getattr(self, "_sp_runners", 1),
+                        getattr(self, "_sp_chasers", 0))
 
     def _palette_shift(self):
         """Advance the palette hue rotation (called on game over) so
@@ -1963,6 +2135,12 @@ class PacMazeScene(Scene):
         for ch in self.chasers:
             if len(ch) > 6:
                 ch[6] = 0.0
+        _gamelog_record(["SM", "MED", "LRG", "HUGE"][self._scale_idx],
+                        self._q, False,
+                        0,   # runners are removed by the reset
+                        self._chasers_on_screen(),
+                        getattr(self, "_sp_runners", 1),
+                        getattr(self, "_sp_chasers", 0))
 
     def _finish_finale(self, now, keep_chasers=False):
         """The finale animation ran its course: do the actual reset —
@@ -2079,6 +2257,9 @@ class PacMazeScene(Scene):
                              None, 0.0, 0.0, None,
                              deque(maxlen=16)])
         # 6 = fright, 7 = off-view since, 8 = warp lock
+        # spawned-chaser tally (game log): every _spawn_chaser call
+        # creates one chaser (covers opening wave + power-pellet waves)
+        self._sp_chasers = getattr(self, "_sp_chasers", 0) + 1
 
     def _cube_destroyed(self, now, cube):
         """A cube hit a chaser while vulnerable: it plays a 0.5 s death
@@ -2113,6 +2294,9 @@ class PacMazeScene(Scene):
         cube["d"] = dirs[len(self.cubes) % len(dirs)]
         cube["splits"] = gen
         self.cubes.append(cube)
+        # spawned-runner tally (game log): power-pellet spawns come
+        # through here, not through _spawn_cubes
+        self._sp_runners = getattr(self, "_sp_runners", 0) + 1
         return cube
 
     def _respawn_runner(self, now):
@@ -2705,6 +2889,15 @@ class PacMazeScene(Scene):
         # chomp or a collision still gets its mouth back on that frame.
         if c.get("fleeing") and c.get("eat_at", -9.0) < self._now - 0.01:
             c["mouth"] = 0.0
+        # POWERED: chomp CONTINUOUSLY (same square-wave blink as the
+        # pellet chomp, running whether or not a pellet is underfoot)
+        # — the white charged mouth is the powered form's signature,
+        # and it only showed during the split-second pellet blink
+        # before this (the pellet state machine zeroes the mouth
+        # everywhere else).
+        elif c.get("inv", 0.0) > self._now and not c.get("stun_until", 0.0) > self._now:
+            c["mouth"] = 1.0 if (self._now * CHOMP_BLINK_HZ) % 1.0 < 0.5 \
+                else 0.0
 
     def _step_cubes(self, speed, dt):
         """Every cube advances; a split may append a cube mid-loop so
@@ -3649,9 +3842,11 @@ class PacMazeScene(Scene):
         patches = 0
         tries = 0
         moved_cells = set()   # cells a swap in THIS call placed a dot on
+        t_budget = time.perf_counter() + TEMPO_BUDGET_MS / 1000.0
         want = TEMPO_PATCHES_BY_SCALE[
             getattr(self, "_scale_idx", 0) % len(TEMPO_PATCHES_BY_SCALE)]
-        while patches < want and tries < want * 16:
+        while patches < want and tries < want * 16 \
+                and time.perf_counter() < t_budget:
             tries += 1
             # candidate link: a corridor cell adjacent to a lane square
             lx = 2 * random.randrange(1, max(1, (gw - 2) // 2))
@@ -3697,7 +3892,7 @@ class PacMazeScene(Scene):
             # trial swap
             self.grid[L] = 1
             self.grid[W] = 0
-            ok = rim_ok(W) and _corridor_connected(self.grid)
+            ok = rim_ok(W) and _swap_connected(self.grid, L)
             if not ok:
                 self.grid[L] = 0
                 self.grid[W] = 1

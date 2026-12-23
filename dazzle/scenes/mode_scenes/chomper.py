@@ -55,7 +55,6 @@ TEMPO_BUDGET_MS = 3.0         # max wall-clock work per _tempo_mutate call
 TEMPO_FLOOD_CAP = 4096        # cells for the local swap-connectivity flood;
                               # exceeding it counts as connected (accept)
 SCALE_LANES = [24, 32, 40, 56]
-CHASERS_START = [2, 3, 4, 5]   # FIXED/TEMPO opening chasers, per scale
 INSET_FRAC = 0.10             # wall inset, fraction of a cell (0 at HUGE)
 
 # ---- sim --------------------------------------------------------------------
@@ -63,11 +62,10 @@ FEEDER_BASE_SPEED = 2.6
 FEEDER_BASS_GAIN = 4.0
 SLIDE_S = 0.9
 TRAIL_LIFE = 4.0
-INVINCIBLE_S = 4.0        # runner invincible after eating a power pellet
 STUN_S = 1.0              # runner holds still after smashing a fearless chaser
 # extra-runner limits per FIXED/TEMPO/SIDESCROLL scale (matching
 # CHASERS_START + 4): 2/3/4/5 chasers -> 2/2/3/4 runners; XL caps at 6
-RUNNER_LIMITS = [2, 2, 3, 6]
+RUNNER_LIMITS = [2, 5, 5, 8]
 FRIGHT_ALL_MAX_GW = 24    # boards this narrow: a pellet frightens EVERY chaser
 FRIGHT_RADIUS_FRAC = 0.5  # wider boards: fright reaches this fraction of the board
 POWER_EVERY = 28          # a new power pellet appears after this many dots eaten
@@ -77,6 +75,7 @@ POWER_START_COUNT = 8     # pellets seeded when a maze is generated
 RESPAWN_S = 3.0           # respawn delay after the runner is destroyed
 CHASER_SPEED = 2.2
 FLEE_RADIUS = 10            # runner starts dodging within this many cells of a chaser
+FLEE_SAFE = 14              # flee STICKS until every chaser is past this (hysteresis)
 FRIGHT_HUNT_RADIUS = 8      # frightened chasers hunt vulnerable runners within this range
 PANIC_MULT = 0.55          # (retired: fright crawl is now a literal 0.75
                            # in _step_chasers; kept so old references stay valid)
@@ -87,8 +86,21 @@ MERGE_ODOMETER = 200       # a cube that travels this far without eating
 CLEANUP_OFFVIEW = 100      # cubes this far off view are deleted
 CLEANUP_OFFVIEW_FREE = 1.5  # FREE: runners die right past the view edge
 CHASER_OFFVIEW_S = 6.0     # a chaser off screen this long respawns
-CHASER_IDLE_S = 12.0       # no live chaser this long -> spawn one
+CHASER_SPAWN_S = 8.0      # periodic chaser spawn: one new chaser this often
+CHASER_SPAWN_S_EMPTY = 2.0  # ... unless none are alive, then this often
 CHASER_OFFVIEW_MARGIN = 6  # cells beyond the view edge = off screen
+# chaser colour ids (shader palette order): behaviours differ per
+# colour. RED = aggressive (seeks POWERED runners), GREEN = classic
+# hunt (nearest runner, the pre-existing behaviour), YELLOW = pellet
+# attractor (hovers around the nearest power pellet when no runner is
+# near), PINK = evasive (flees powered runners, hunts unpowered).
+CH_RED, CH_PINK, CH_GREEN, CH_YELLOW = 0, 1, 2, 3
+YELLOW_HOVER_RADIUS = 3    # cells: yellow orbits within this of a pellet
+YELLOW_CHASE_RADIUS = 8    # cells: yellow hunts when a runner is this near
+# WARP NO-BACK: after coming out of a warp/tunnel, the exit direction
+# (straight back through the gap) is barred for this many junction
+# decisions — runners AND chasers. 1 = only the very next decision.
+WARP_NO_BACK_STEPS = 2
 DEATH_ANIM_S = 0.5         # cube death animation length (shrink out)
 VICTORY_S = 3.0            # end-of-board victory wiggle + chomp loop
 POWER_MIN_SEP = 4         # power pellets must be this far apart (cells)
@@ -100,7 +112,43 @@ POWER_MAX = 40            # cap on simultaneously placed power pellets (u_power 
 POWER_LATTICE = 12        # candidate lattice spacing across the maze (cells)
 CHASER_COLS = [(0.95, 0.15, 0.15), (0.95, 0.55, 0.80),
                (0.30, 0.90, 0.35), (0.98, 0.90, 0.25)]   # red pink green yellow
-EAT_PULSE_S = 0.28          # seconds for the eat-pop to fade out
+EAT_PULSE_S = 0.55          # seconds for the eat-pop to fade out
+                            # (len: ger, dan 2026-12-22: was 0.28)
+EAT_GLOW_HEAT = 2.5         # lingering afterglow stamped on the
+                            # consumed cell (trail heat; the shader's
+                            # trailGlow gaussian fades it over ~1.5s)
+EAT_POWER_HEAT = 6.0        # POWERED eat stamp: heat > 4.0 tells the
+                            # shader to draw a LARGE FILLED CIRCLE
+                            # (icy, spectral-wake style) instead of
+                            # the small square afterglow
+EAT_RING_S = 0.65           # shockwave ring at the consumed cell: LONGER
+                            # than the body pop so a pellet-tile read as
+                            # "just eaten" lingers (dan, 2026-12-22)
+
+# ---- runner personality profiles (dan, 2026-12-22) ----
+# Each cube rolls one of four personalities at spawn; the profile sets
+# its fear radii (flee/safe hysteresis) and pellet-drive weights.
+#   flee/safe — cells: enters flee inside `flee`, sticks until every
+#               chaser is beyond `safe` (hysteresis, same as before).
+#   power_bonus — lure score discount for a POWER pellet (bigger =
+#               harder pull). Low values make dots competitive.
+#   dot_mult   — multiplier on the 3-cell lookahead dot score in the
+#               graze fallback (completionist hoovers pellets).
+#   power_seek_r — (POWER HUNTER) when a power pellet is within this
+#               many cells its fear radius COLLAPSES (fear_reduce) and
+#               it paths to the pellet at all costs, even threatened.
+PERSONALITIES = ("CLASSIC", "SCARED", "COMPLETIONIST", "POWER HUNTER")
+PROFILE_WEIGHTS = (4, 2, 2, 2)       # classic rolls twice as often
+PROFILES = {
+    0: {"flee": 10.0, "safe": 14.0, "power_bonus": 10.0,
+        "dot_mult": 1.0, "power_seek_r": 0.0, "fear_reduce": 1.0},
+    1: {"flee": 16.0, "safe": 22.0, "power_bonus": 10.0,
+        "dot_mult": 1.0, "power_seek_r": 0.0, "fear_reduce": 1.0},
+    2: {"flee": 5.0, "safe": 7.0, "power_bonus": 2.0,
+        "dot_mult": 2.0, "power_seek_r": 0.0, "fear_reduce": 1.0},
+    3: {"flee": 10.0, "safe": 14.0, "power_bonus": 18.0,
+        "dot_mult": 1.0, "power_seek_r": 24.0, "fear_reduce": 0.3},
+}
 SWEEP_CELLS = 5             # horizontal run that establishes a sweep
 SWEEP_STEPS = 6             # vertical decisions a committed sweep takes
 TRIM_MARGIN = 12            # cells of off-screen buffer kept
@@ -155,6 +203,23 @@ OUT_CEIL = 0.90
 MASTER_GAIN = 0.95
 
 Q_FIXED, Q_TEMPO, Q_SIDE, Q_FREE = 0, 1, 2, 3
+
+CHASERS_START = [2, 4, 6, 8]   # FIXED/TEMPO opening chasers, per scale
+INVINCIBLE_S = 4.0        # runner invincible after eating a power pellet
+INVINCIBLE_SM_S = 4.0     # SM scale currently matches the standard span
+INVINCIBLE_M = 6.0
+INVINCIBLE_L = 4.0
+INVINCIBLE_XL = 9.0
+# per-mode × per-scale invincibility seconds (index [SM, MED, LRG, HUGE])
+# — the tunable table; all cells default to the standard span. Rows
+# follow the Q_* ids (FIXED, TEMPO, SIDE, FREE). Lives after the Q_*
+# definition (it keys on them).
+INVINCIBLE_BY_MODE_SCALE = {
+    Q_FIXED: (INVINCIBLE_SM_S, INVINCIBLE_M, INVINCIBLE_L, INVINCIBLE_XL),
+    Q_TEMPO: (INVINCIBLE_SM_S, INVINCIBLE_M, INVINCIBLE_L, INVINCIBLE_XL),
+    Q_SIDE: (INVINCIBLE_SM_S, INVINCIBLE_M, INVINCIBLE_L, INVINCIBLE_XL),
+    Q_FREE: (INVINCIBLE_SM_S, INVINCIBLE_M, INVINCIBLE_L, INVINCIBLE_XL),
+}
 
 FRAG_SRC = """
 #version 330
@@ -414,7 +479,9 @@ vec3 invTrail(vec2 p) {
         // cell CENTRE (+0.5) like pellets/ghosts/cubes, or the wake sits
         // half a cell low-left of the cube's path (on grid lines).
         float d = length(p - (t.xy + vec2(0.5)));
-        g += u_cpel * exp(-d * d * 14.0) * exp(-age * 2.2) * 0.55;
+        // falloff 14 -> 22 (dan, 2026-12-22): radius ~ 1/sqrt(k), so
+        // k * 1.5625 = 20% SMALLER wake blobs, same peak intensity.
+        g += u_cpel * exp(-d * d * 22.0) * exp(-age * 2.2) * 0.55;
     }
     return g;
 }
@@ -619,6 +686,41 @@ void main() {
          * smoothstep(0.30, 0.10, pelD) * (1.0 - m0);
     col += u_cpel * (0.10 * rms + 0.22 * beatw) * smoothstep(psz + 0.10, psz, pelD) * (1.0 - m0);
 
+    // ---- eat AFTERGLOW (dan, 2026-12-22): every consumed pellet cell
+    // carries a heat stamp (u_trail, heat EAT_GLOW_HEAT); draw a soft
+    // glowing SQUARE that fades over ~1.5s (age decay 1.6/s). Not
+    // gated on pellet proximity — the cell is empty by definition.
+    {
+        float ag = 0.0;
+        for (int ti = 0; ti < NTRAIL; ti++) {
+            if (ti >= u_trail_n) break;
+            vec4 t = u_trail[ti];
+            float age = u_time - t.z;
+            if (age < 0.0 || age > 1.5) continue;
+            vec2 tc = t.xy + vec2(0.5);
+            vec2 rp = gc - tc;
+            // edges scaled by 0.8 (dan, 2026-12-22): 20% SMALLER
+            // square afterglow, same fade timing.
+            float am = smoothstep(0.336, 0.24,
+                                  max(abs(rp.x), abs(rp.y)));
+            // powered stamps (heat > 4.0) render as the large filled
+            // circle below; clamp their square-term contribution so
+            // the small square doesn't double on top of the disc.
+            ag += am * exp(-age * 1.6) * min(t.w, 2.5);
+            // POWERED eat stamp (heat > 4.0): a LARGE FILLED CIRCLE
+            // around the consumed cell — the spectral-wake look
+            // scaled up: soft-edged filled disc, ~0.9 cells radius,
+            // fading on the same 1.5 s clock.
+            if (t.w > 4.0) {
+                float cd = length(gc - tc);
+                col += vec3(0.55, 0.95, 1.00)
+                     * smoothstep(0.90, 0.55, cd)
+                     * exp(-age * 1.6) * 0.9;
+            }
+        }
+        col += u_cpel * min(ag, 2.0);
+    }
+
     col += mix(u_cpel, vec3(1.0), 0.4) * clamp(head * 2.2, 0.0, 2.5);
     col += u_cpel * glow * 0.35;
     col += wallCol * 0.012 * (0.3 + bp) * wallVis;
@@ -798,6 +900,7 @@ void main() {
         // dot. Carving the mask (rather than tinting) keeps it visible
         // on the bright invincible body too.
         float open_f = clamp(u_cubemouth[cb_i], 0.0, 1.0);
+        float wfill = 0.0;    // staged charged-mouth white (applied below)
         // Mouth carved in NORMALISED body space (cbq): the visible
         // edge sits at cbR*0.92 there regardless of the eat/run
         // stretch. Carving in raw coords sank the bite INSIDE the
@@ -818,34 +921,37 @@ void main() {
         }
         if (cbvic >= 0.0) {
             // VICTORY: the body stays centred in its cell and the
-            // mouth chomps happily, alternating LEFT and RIGHT.
+            // mouth chomps happily, alternating LEFT and RIGHT — in
+            // WORLD axes (raw cbrp), not travel axes: the travel-
+            // axis version made vertically-heading runners waggle
+            // up/down instead. Thresholds assume the victory pose is
+            // unstretched (the runners hold their spot), so raw cell
+            // coords match the normalized body space.
             float vph = cbvic * 9.5;
             float side = sin(vph) >= 0.0 ? 1.0 : -1.0;
             float open_v = abs(sin(vph));
-            vec2 vbp = vec2(side * mpush, 0.0);
             float vmouth = 1.0 - smoothstep(0.11, 0.15,
-                                            max(abs(cbq.x - vbp.x),
-                                                abs(cbq.y)));
+                                            max(abs(cbrp.x
+                                                    - side * mpush),
+                                                abs(cbrp.y)));
             cbm *= 1.0 - vmouth * open_v;
         } else {
             vec2 mbp = vec2(cbq.x - mpush, cbq.y);
             float mrad = max(abs(mbp.x), abs(mbp.y));
             float mouth = 1.0 - smoothstep(mh, mh + 0.03, mrad);
             cbm *= 1.0 - mouth * open_f;
+            wfill = 0.0;
             if (cbinv > 0.5) {
                 // WHITE MOUTH (charged): the bite is FILLED bright
                 // white instead of carved dark — the sketch's pale
-                // mouth block. Two fixes vs the first attempt:
-                // (a) paint over the BODY-INTERIOR mask (cbinm), not
-                // the carved mask — multiplying by cbm painted white
-                // exactly where the carve had removed the body;
-                // (b) widen the smoothstep so the fill is opaque in
-                // the bite's centre and soft only at its rim.
+                // mouth block. The fill is STAGED here and applied
+                // AFTER the body colour lands below (painting it
+                // here was overwritten by the body mix — the reason
+                // the powered mouth never showed).
                 vec2 wmq = vec2(cbq.x - (mpush + 0.03), cbq.y);
                 float wmrad = max(abs(wmq.x), abs(wmq.y));
-                float wmouth = smoothstep(mh + 0.04, mh - 0.04, wmrad)
-                             * open_f;
-                col = mix(col, vec3(1.0, 0.99, 0.97), wmouth * cbinm);
+                wfill = smoothstep(mh + 0.04, mh - 0.04, wmrad)
+                      * open_f * cbinm;
             } else {
                 // DARK THROAT (normal): tint the carve's inner floor
                 // to near black so the open bite reads as a HOLE,
@@ -861,6 +967,9 @@ void main() {
         float cbrim = exp(-pow((cbqd - (cbR * 0.95)) / 0.09, 2.0)) * 0.35;
         // eat-pop: a quick swallow-flash on the body (no ring trail).
         col = mix(col, cbrc * (1.0 + 0.55 * cbeat), clamp(cbm, 0.0, 1.0));
+        // NOTE: the charged WHITE MOUTH is applied at the END of this
+        // loop iteration (after the bloom below) — every earlier
+        // placement was overwritten or washed out.
         col += cbrc * cbrim * (1.0 + 0.8 * cbeat);
         col += vec3(1.0, 0.98, 0.94) * (0.30 + 0.35 * cbeat)
              * smoothstep(0.09, 0.01, cbqd) * (1.0 - 0.4 * cbinv);
@@ -869,11 +978,26 @@ void main() {
         // Purely radial (gaussians), so it cannot flood the screen.
         if (cbinv > 0.5) {
             float pulse = 0.85 + 0.35 * sin(u_time * 9.0);
+            // HALO ONLY: the wide outer gaussian stays, the centre
+            // flood term is gone — the screenshot showed the centre
+            // term washing the body to white, erasing the white
+            // mouth (white on white) and desaturating the icy body.
             col += vec3(0.55, 0.95, 1.00) * pulse
-                 * (1.05 * exp(-cbqd * cbqd * 6.0)
-                    + 1.85 * exp(-pow((cbqd - cbR) / 0.14, 2.0)));
+                 * 1.85 * exp(-pow((cbqd - cbR) / 0.14, 2.0));
         }
+        // charged WHITE MOUTH: the very last paint of the iteration —
+        // after body, rim, eat-flash and bloom — screen-blended so it
+        // reads as a solid white bite through any of it. Masked by
+        // the body interior (cbinm) so it stays inside the body.
+        col = vec3(1.0) - (vec3(1.0) - col)
+            * (1.0 - clamp(wfill, 0.0, 1.0));
     }
+
+    // ---- powered spectral wake (dan, 2026-12-22): RESTORED +
+    // STRENGTHENED. The invTrail field accumulates the icy tint
+    // behind every powered runner; scale it up so a powered chomper
+    // leaves a clearly visible comet of spectral ice.
+    col += itg * 2.2;
 
     // ---- deaths: the runner deflates; the ghost bursts into sparks --
     for (int di = 0; di < 8; di++) {
@@ -910,7 +1034,13 @@ void main() {
             }
         } else if (dy.w > 0.5) {
             // GHOST: an expanding burst ring plus flying sparks that
-            // each fly outward on their own hash angle and fade out.
+            // each fly outward on their own hash angle and fade out —
+            // NOW PLUS A COLOUR SQUARE-SHATTER (dan, 2026-12-22): the
+            // ghost bursts into ~16 tumbling squares in its PALETTE
+            // colour (encoded in kind's fraction: 1.0C fearless,
+            // 1.5C frightened), icy FRIGHT BLUE when it died afraid.
+            // Same procedural scheme as the runner shatter: hash
+            // (cell)+index, no new uniforms.
             float rr = 0.15 + ph * 0.95;
             float ring = exp(-pow((length(drp) - rr) / 0.12, 2.0));
             col += dc * ring * (1.0 - ph) * 1.4;
@@ -923,6 +1053,35 @@ void main() {
                 float sd = length(drp - sv);
                 float spark = exp(-sd * sd * 130.0) * (1.0 - ph);
                 col += dc * spark * 1.5;
+            }
+            // decode kind: whole part 1.0 = fearless / 1.5 = afraid;
+            // fraction's hundredths = palette index 0..3
+            float cidx = floor((fract(dy.w) * 100.0) + 0.5);
+            int ci = int(clamp(cidx, 0.0, 3.0));
+            // palette order: 0 red, 1 pink, 2 green, 3 yellow
+            vec3 shardc = ci == 0 ? vec3(0.95, 0.15, 0.15)
+                        : ci == 1 ? vec3(0.95, 0.55, 0.80)
+                        : ci == 2 ? vec3(0.30, 0.90, 0.35)
+                                  : vec3(0.98, 0.90, 0.25);
+            if (dy.w >= 1.45 && dy.w < 1.55)
+                shardc = vec3(0.55, 0.95, 1.00);   // FRIGHT BLUE
+            for (int shq = 0; shq < 16; shq++) {
+                float fa2 = dy.x * 0.913 + dy.y * 1.317
+                          + float(shq) * 2.399;
+                float spd = 0.55 + 0.85
+                          * fract(sin(fa2 * 12.9898) * 43758.5453);
+                vec2 sv = vec2(cos(fa2), sin(fa2))
+                        * (0.10 + spd * ph * 1.15);
+                sv.y -= ph * ph * 0.18;
+                vec2 sq = drp - sv;
+                float ssz = 0.105 * (1.0 - 0.35 * ph);
+                float ca = cos(fa2 + ph * 5.0);
+                float sa2 = sin(fa2 + ph * 5.0);
+                vec2 rq = vec2(sq.x * ca - sq.y * sa2,
+                               sq.x * sa2 + sq.y * ca);
+                float smq = smoothstep(ssz, ssz - 0.025,
+                                       max(abs(rq.x), abs(rq.y)));
+                col += shardc * smq * (1.0 - ph * ph) * 2.0;
             }
         } else if (dy.w > 2.5) {
             // POWER-LOSS AFTER-IMAGE (kind 3): a translucent icy
@@ -941,8 +1100,13 @@ void main() {
             col += vec3(0.55, 0.95, 1.00) * 0.35 * fade
                  * exp(-pow((length(drp) - 0.33) / 0.05, 2.0));
         } else {
-            // RUNNER: the old deflate, plus a flashburst: a quick
-            // bright flash + a shockwave ring in the first frames.
+            // RUNNER: the old deflate, flashburst, shockwave ring —
+            // NOW PLUS A SQUARE-SHATTER (dan, 2026-12-22): the body
+            // breaks into ~18 LARGE squares that fly outward, tumble,
+            // and fade. The shards are the dominant effect: the
+            // flash/ring are damped so they don't bury the debris
+            // (v1 lesson: 0.055-cell shards under a 1.6 flash were
+            // effectively invisible).
             float sc = 1.0 - ph * ph;
             vec2 dq = vec2(drp.x / max(sc, 0.04),
                            drp.y / max(sc * sc, 0.03));
@@ -950,11 +1114,32 @@ void main() {
             col = mix(col, dc, clamp(dm, 0.0, 1.0) * (1.0 - ph * 0.4));
             col += dc * 0.5 * exp(-dot(drp, drp) * 18.0);
             float fl = (1.0 - ph) * (1.0 - ph);
-            col += vec3(1.0, 0.98, 0.94) * fl * 1.6
+            col += vec3(1.0, 0.98, 0.94) * fl * 0.7
                  * exp(-dot(drp, drp) * 5.0);
             float rw = 0.1 + ph * 1.1;
             col += dc * exp(-pow((length(drp) - rw) / 0.14, 2.0))
-                 * (1.0 - ph) * 1.1;
+                 * (1.0 - ph) * 0.55;
+            // square shatter: 18 big shards over DEATH_ANIM_S (0.5 s)
+            for (int shq = 0; shq < 18; shq++) {
+                float fa = dy.x * 0.913 + dy.y * 1.317
+                         + float(shq) * 2.399;         // golden-angle
+                float spd = 0.55 + 0.85
+                          * fract(sin(fa * 12.9898) * 43758.5453);
+                vec2 sv = vec2(cos(fa), sin(fa))
+                        * (0.10 + spd * ph * 1.15);   // outward flight
+                // slight downward sag: shards are debris, not sparks
+                sv.y -= ph * ph * 0.18;
+                vec2 sq = drp - sv;
+                // tumbling: shrink with age, rotate via a skew matrix
+                float ssz = 0.115 * (1.0 - 0.35 * ph);
+                float ca = cos(fa + ph * 5.0);
+                float sa2 = sin(fa + ph * 5.0);
+                vec2 rq = vec2(sq.x * ca - sq.y * sa2,
+                               sq.x * sa2 + sq.y * ca);
+                float smq = smoothstep(ssz, ssz - 0.025,
+                                       max(abs(rq.x), abs(rq.y)));
+                col += dc * smq * (1.0 - ph * ph) * 2.0;
+            }
         }
     }
 
@@ -1291,7 +1476,14 @@ def _fix_pinches(grid, gw, gh):
     corner, WP/PW): open ONE of the two touching wall cells so the
     corner can round. Opening is safe when it neither creates a 2x2
     open block nor disconnects the corridor; if it does, open the
-    OTHER cell instead; if both fail, leave the pinch (visual only)."""
+    OTHER cell instead; if both fail, leave the pinch (visual only).
+
+    FRAME CELLS ARE NEVER OPENED: the sealed outer ring is wall
+    by construction (warp gaps are carved deliberately, after the
+    seal) — a pinch fix that popped a border cell open left a
+    border corridor cell that could host a pellet (the half-tile
+    pellet bug beside the warp gap in TEMPO). A border cell in the
+    pinch candidate list is skipped, same as the reconnect guard."""
     for (x, y) in list(grid.keys()):
         if grid.get((x, y), 1) != 1 or x >= gw - 1 or y >= gh - 1:
             continue
@@ -1302,6 +1494,12 @@ def _fix_pinches(grid, gw, gh):
         # pinch: diagonally opposite walls in this 2x2
         diag = [(x, y), (x + 1, y + 1)] if d == 1 else \
                [(x + 1, y), (x, y + 1)]
+
+        def _frame(cell):
+            cx, cy = cell
+            return cx <= 0 or cy <= 0 or cx >= gw - 1 or cy >= gh - 1
+
+        diag = [cell for cell in diag if not _frame(cell)]
         random.shuffle(diag)
         for wall in diag:
             grid[wall] = 0
@@ -1779,7 +1977,9 @@ class ChomperScene(Scene):
                 "inv": 0.0, "run_x": 0.0, "sweep": None,
                 "inside_pellet": False, "mouth": 0.0,
                 "fleeing": False, "vic_age": -1.0,
-                "warp_lock": None}
+                "warp_lock": None,
+                "pers": random.choices(range(len(PROFILE_WEIGHTS)),
+                                       weights=PROFILE_WEIGHTS, k=1)[0]}
 
     def _spawn_cubes(self):
         """Start the cycle with a single cube."""
@@ -1793,18 +1993,24 @@ class ChomperScene(Scene):
         """Fresh level/cycle: one cube, and one ghost to worry about —
         unless a DOT-DEATH finale just played, in which case the
         surviving chasers resume hunting from where they stood
-        (self._resume_chasers set by _finish_finale)."""
+        (self._resume_chasers set by _finish_finale).
+
+        ORDER MATTERS: the opening chaser wave is spawned FIRST, then
+        the opening runner is placed — because in FIXED/TEMPO the
+        runner enters from the warp pipe farthest from the chasers
+        (_spawn_runner_at_safest_warp). The chasers' own placement
+        call drops its runner-distance rule when no runner exists yet
+        (pure random corridor cell)."""
         # per-cycle spawn tallies for the game log (reset BEFORE the
         # initial spawns so they count toward this cycle)
         self._sp_runners = 0
         self._sp_chasers = 0
-        self._spawn_cubes()
         resumed = getattr(self, "_resume_chasers", None)
         self._resume_chasers = None
         self.chasers = resumed if resumed else []
         self._chtrail.clear()
         self._cycle_t0 = getattr(self, "_now", 0.0)
-        self._nochaser_t0 = 0.0
+        self._chaser_spawn_t = None    # periodic chaser spawn: fresh clock
         if resumed:
             # the survivors ARE the wave; just refresh their LRU maps
             for ch in self.chasers:
@@ -1812,6 +2018,21 @@ class ChomperScene(Scene):
                     ch[9] = []
         else:
             self._spawn_start_chasers()
+        # opening runners (>= 2 every game): FIXED/TEMPO enter from
+        # the warps farthest from the chasers; other modes / no warps
+        # -> default centre spawn, then a second runner placed safely
+        self.cubes = []
+        self._primary = 0
+        placed = False
+        if self._mode_class(getattr(self, "_q", Q_FIXED)) == 0:
+            placed = self._spawn_runner_at_safest_warp()
+        if not placed:
+            self._spawn_cubes()
+        while len(self.cubes) < 2:
+            before = len(self.cubes)
+            self._spawn_opening_second()
+            if len(self.cubes) == before:
+                break
 
     def _primary_cube(self):
         if not self.cubes:
@@ -1916,7 +2137,7 @@ class ChomperScene(Scene):
         self._dot_since_power = 0
         self._board_clear_latched = False
         self._cycle_t0 = getattr(self, "_now", 0.0)
-        self._nochaser_t0 = 0.0
+        self._chaser_spawn_t = None    # periodic chaser spawn: fresh clock
         if old_cubes:
             self._rescue_cubes(old_cubes)
         else:
@@ -1971,10 +2192,16 @@ class ChomperScene(Scene):
                     break
 
     def _kill_chaser(self, ch, now):
-        """A chaser pops: mark dead and queue its burst animation."""
+        """A chaser pops: mark dead and queue its burst animation.
+        The dying record's KIND carries the shard colour (dan,
+        2026-12-22): 1.CO = fearless (CO = colour index 0..3),
+        1.5CO = frightened (icy-blue shards). u_dying is vec4 so the
+        fractional encoding survives the upload untouched."""
         ch[4] = 0
+        col_idx = int(ch[3]) % 4
+        kind = (1.5 if ch[6] > now else 1.0) + col_idx * 0.01
         self.dying.append({"x": ch[0], "y": ch[1], "t0": now,
-                           "kind": 1.0})
+                           "kind": kind})
 
     def _chaser_cap(self):
         """Maximum live chasers: runners + 1, never below the scale's
@@ -2042,20 +2269,28 @@ class ChomperScene(Scene):
         runner count drops, trim the newest excess chasers. Chasers
         that sit off screen for CHASER_OFFVIEW_S are relocated.
 
-        NO-CHASER SAFETY NET: a mode with zero live chasers for
-        CHASER_IDLE_S seconds gets one spawned (so the board is never
-        left completely unthreatened)."""
+        PERIODIC SPAWN: every CHASER_SPAWN_S seconds one new chaser
+        is added, respecting the cap. If NO chaser is alive the wait
+        shortens to CHASER_SPAWN_S_EMPTY (2 s) until one spawns, then
+        returns to the normal interval."""
         cap = self._chaser_cap()
         alive = [c for c in self.chasers if c[4] > 0]
-        if not alive:
-            t0 = getattr(self, "_nochaser_t0", 0.0)
-            if t0 == 0.0:
-                self._nochaser_t0 = now
-            elif now - t0 >= CHASER_IDLE_S:
+        # ---- periodic spawn ---------------------------------------
+        # uniform clock: next due time is stamped forward from the
+        # last spawn; on the first tick of a cycle it is seeded.
+        if getattr(self, "_chaser_spawn_t", None) is None:
+            self._chaser_spawn_t = now + CHASER_SPAWN_S
+        if now >= self._chaser_spawn_t:
+            if len(alive) < cap:
                 self._spawn_chaser()
-                self._nochaser_t0 = 0.0
-        else:
-            self._nochaser_t0 = 0.0
+                alive = [c for c in self.chasers if c[4] > 0]
+            # after a spawn the normal interval resumes; only a board
+            # that is STILL empty keeps the 2 s shortcut
+            self._chaser_spawn_t = now + (CHASER_SPAWN_S if alive
+                                          else CHASER_SPAWN_S_EMPTY)
+        # board just emptied: pull the due time forward to 2 s
+        if not alive and self._chaser_spawn_t - now > CHASER_SPAWN_S_EMPTY:
+            self._chaser_spawn_t = now + CHASER_SPAWN_S_EMPTY
         # the opening wave legitimately exceeds the cap until the
         # runner count grows: give the cycle's first 20 s amnesty so
         # the opening chasers aren't insta-trimmed next frame
@@ -2097,7 +2332,7 @@ class ChomperScene(Scene):
         place for 1.5 s (fright dropped to their own colour) and then
         pop; the maze squares play a festive wave (MAZE-VICTORY
         finale) for the same 3 s. Reset when victory_until passes."""
-        self.spinners = [(float(c[0]), float(c[1]), now)
+        self.spinners = [(float(c[0]), float(c[1]), now, int(c[3]) % 4)
                          for c in self.chasers if c[4] > 0]
         for ch in self.chasers:
             if len(ch) > 6:
@@ -2130,7 +2365,7 @@ class ChomperScene(Scene):
         # colour), then resume hunting from where they stand on the
         # fresh board (see _finish_finale).
         self.finale = (1, now)
-        self.spinners = [(float(c[0]), float(c[1]), now)
+        self.spinners = [(float(c[0]), float(c[1]), now, int(c[3]) % 4)
                          for c in self.chasers if c[4] > 0]
         for ch in self.chasers:
             if len(ch) > 6:
@@ -2150,6 +2385,18 @@ class ChomperScene(Scene):
         already gone."""
         self.finale = None
         self.spinners = []
+        # a LOSS (keep_chasers=True: chasers survived the death spin)
+        # reseeds power pellets to a FRESH BOARD's worth — the death
+        # reset refreshes dots but kept only the uneaten survivors of
+        # self.power (usually zero after a long game), which read as
+        # "respawns without pellets". Corners first (FIXED/TEMPO),
+        # then the standard start count, matching _regen's victory
+        # seeding and first launch.
+        if keep_chasers:
+            self.power = set()
+            if self._mode_class(getattr(self, "_q", Q_FIXED)) == 0:
+                self._place_power_corners()
+            self._place_power(POWER_START_COUNT)
         if not keep_chasers:
             self.chasers = []
         else:
@@ -2213,9 +2460,13 @@ class ChomperScene(Scene):
     def _pick_chaser_cell(self, in_view=False):
         """A corridor cell for a chaser: at least CHASER_SPAWN_MIN_DIST
         from the primary runner (falling back to any corridor cell).
-        in_view=True restricts the candidates to the camera view."""
+        in_view=True restricts the candidates to the camera view.
+        NO RUNNER YET (cycle start: the wave spawns before the
+        opening runner) -> no distance rule applies: pure random
+        corridor cell, so the wave lands anywhere and the runner can
+        then take the warp farthest from it."""
         pc = self._primary_cube()
-        rx, ry = (pc["x"], pc["y"]) if pc else (0.0, 0.0)
+        rx, ry = (pc["x"], pc["y"]) if pc else (None, None)
         vx0 = vy0 = vx1 = vy1 = None
         if in_view:
             vx0, vy0, vx1, vy1 = self._view_rect()
@@ -2225,8 +2476,8 @@ class ChomperScene(Scene):
                 continue
             if in_view and not (vx0 <= c[0] <= vx1 and vy0 <= c[1] <= vy1):
                 continue
-            d = (c[0] - rx) ** 2 + (c[1] - ry) ** 2
-            if d >= CHASER_SPAWN_MIN_DIST ** 2:
+            if rx is None or ((c[0] - rx) ** 2
+                              + (c[1] - ry) ** 2) >= CHASER_SPAWN_MIN_DIST ** 2:
                 cand.append(c)
         if not cand:
             for (c, v) in self.grid.items():
@@ -2255,8 +2506,9 @@ class ChomperScene(Scene):
         col_i = random.choice(fresh) if fresh else random.randrange(4)
         self.chasers.append([float(c[0]), float(c[1]), (0, 0), col_i, 1,
                              None, 0.0, 0.0, None,
-                             deque(maxlen=16)])
-        # 6 = fright, 7 = off-view since, 8 = warp lock
+                             deque(maxlen=16), None, 0])
+        # 6 = fright, 7 = off-view since, 8 = warp lock,
+        # 10 = warp-exit inward dir (no-back rule), 11 = its countdown
         # spawned-chaser tally (game log): every _spawn_chaser call
         # creates one chaser (covers opening wave + power-pellet waves)
         self._sp_chasers = getattr(self, "_sp_chasers", 0) + 1
@@ -2299,9 +2551,107 @@ class ChomperScene(Scene):
         self._sp_runners = getattr(self, "_sp_runners", 0) + 1
         return cube
 
+    def _inv_s(self):
+        """Power-pellet invincibility duration for the current mode ×
+        scale — looked up in INVINCIBLE_BY_MODE_SCALE ([Q_* row][
+        scale index]). Unknown ids fall back to the standard span."""
+        try:
+            row = INVINCIBLE_BY_MODE_SCALE.get(
+                getattr(self, "_q", Q_FIXED), ())
+            return row[getattr(self, "_scale_idx", 0)]
+        except (IndexError, TypeError, KeyError):
+            return INVINCIBLE_S
+
+    def _warp_entry_cells(self):
+        """(spawn_cell, heading) pairs for every warp gap: the spawn
+        cell is one step INSIDE the maze from the gap along the inward
+        heading, so a runner placed there also starts walking inward
+        (out of the warp pipe). FIXED/TEMPO only in practice (only
+        those modes carve warp gaps)."""
+        out = []
+        for cell, (twin, outward) in self._warps.items():
+            head = (-outward[0], -outward[1])   # pointing INTO the maze
+            spawn = (cell[0] + head[0], cell[1] + head[1])
+            if self.grid.get(spawn, 1) != 0:
+                continue
+            out.append((spawn, head))
+        return out
+
+    def _spawn_runner_at_safest_warp(self, nth=0):
+        """Cycle start (FIXED/TEMPO): the opening runner enters from
+        the warp pipe FARTHEST from the chasers (max-min over every
+        warp entry cell). The runner then walks inward on its own,
+        away from the opening wave instead of spawning mid-board in
+        the middle of it. Returns False when no warp exists (the
+        caller falls back to the default centre spawn).
+
+        nth: 0 = the farthest warp, 1 = the SECOND-farthest (a
+        different warp, so opening runners don't share a pipe)."""
+        entries = self._warp_entry_cells()
+        if not entries or not self.chasers:
+            return False
+        live = [ch for ch in self.chasers if ch[4] > 0]
+        if not live:
+            return False
+        # don't re-pick a warp an existing runner already occupies
+        taken = {(int(round(cu["x"])), int(round(cu["y"])))
+                 for cu in self.cubes}
+        entries = [e for e in entries if e[0] not in taken]
+        if not entries:
+            return False
+
+        def _min_d(entry):
+            sp = entry[0]
+            return min((sp[0] - ch[0]) ** 2 + (sp[1] - ch[1]) ** 2
+                       for ch in live)
+
+        entries = sorted(entries, key=_min_d, reverse=True)
+        spawn, head = entries[min(nth, len(entries) - 1)]
+        cube = self._make_cube(spawn[0], spawn[1])
+        cube["d"] = head
+        self.cubes.append(cube)
+        if len(self.cubes) == 1:
+            self._primary = 0
+        self._sp_runners = getattr(self, "_sp_runners", 0) + 1
+        return True
+
+    def _spawn_opening_second(self):
+        """Cycle start: a SECOND opening runner (>= 2 runners at the
+        start of every game). FIXED/TEMPO with warps: the next-best
+        warp pipe; otherwise a corridor cell that keeps distance from
+        the chasers and the first runner."""
+        if self._mode_class(getattr(self, "_q", Q_FIXED)) == 0:
+            if self._spawn_runner_at_safest_warp(nth=1):
+                return
+        live = [ch for ch in self.chasers if ch[4] > 0]
+        cand = [c for c, v in self.grid.items()
+                if v == 0 and c not in self._warps
+                and c not in self.power
+                and all((c[0] - int(round(cu["x"]))) ** 2
+                        + (c[1] - int(round(cu["y"]))) ** 2 > 9
+                        for cu in self.cubes)]
+        if not cand:
+            return
+        if live:
+            cand.sort(key=lambda c: min(
+                (c[0] - ch[0]) ** 2 + (c[1] - ch[1]) ** 2 for ch in live),
+                reverse=True)
+            c = random.choice(cand[:max(1, len(cand) // 8)])
+        else:
+            c = random.choice(cand)
+        cube = self._make_cube(c[0], c[1])
+        self.cubes.append(cube)
+        self._sp_runners = getattr(self, "_sp_runners", 0) + 1
+
     def _respawn_runner(self, now):
         self._dot_since_power = 0
         self._start_cycle(now)      # fresh cycle: one cube + one ghost
+        # FIXED/TEMPO: _start_cycle placed the opening runner at the
+        # warp pipe farthest from the chaser wave — keep that spot
+        # (the random re-roll below is for the other modes).
+        if self._mode_class(getattr(self, "_q", Q_FIXED)) == 0:
+            self._trap_t = -9.0
+            return
         # jump somewhere random far from previous spot
         cand = [c for c, v in self.grid.items() if v == 0 and c in self.dots]
         # keep the respawn OFF any surviving chaser's cell (the DOT-
@@ -2528,6 +2878,8 @@ class ChomperScene(Scene):
                 return fresh
 
         # (re)target: one bounded BFS collecting candidate pellets
+        prof = PROFILES[c.get("pers", 0)]
+        pb = prof["power_bonus"]
         bias_right = 1.5 if getattr(self, "_q", None) == Q_SIDE else 0.0
         back = (-c["d"][0], -c["d"][1])
         mx = self._wall_min_x()
@@ -2555,7 +2907,7 @@ class ChomperScene(Scene):
                             and prev[node] != key:
                         node = prev[node]
                     step = (node[0] - cx, node[1] - cy)
-                    sc = (d0 + 1) - (10.0 if is_power else 0.0) \
+                    sc = (d0 + 1) - (pb if is_power else 0.0) \
                         - bias_right * (n[0] - cx)
                     if step == back:
                         sc += LURE_REV_PENALTY
@@ -2575,6 +2927,43 @@ class ChomperScene(Scene):
             return None
         cands.sort(key=lambda t: t[0])
         best_sc, best = cands[0]
+        # ANTI-SHUTTLE HARD GUARD (dan, 2026-12-22): the reversal
+        # penalty alone lost to distance — a pellet ONE cell behind
+        # beat one ahead (d-1 - 4.0 < d - 1.5), producing the
+        # back-and-forth horizontal shuttle. Retrace is now a LAST
+        # resort: a candidate whose first step reverses the heading
+        # OR re-enters a cell walked within the last 12 junctions is
+        # skipped whenever ANY other candidate exists (even up to
+        # 6 cells farther). Only a dead-end retrace stands alone.
+        step_i = c.get("step_i", 0)
+        visit_map = c.get("visit") or {}
+        recent_cut = step_i - 12
+        best_step = None
+        if best is not None:
+            node = best
+            while prev.get(node) is not None and prev[node] != key:
+                node = prev[node]
+            best_step = (node[0] - cx, node[1] - cy)
+        if best_step is not None:
+            back_now = best_step == back
+            adj = (cx + best_step[0], cy + best_step[1])
+            retrace = visit_map.get(adj, -(1 << 30)) >= recent_cut
+            if (back_now or retrace) and len(cands) > 1:
+                alts = []
+                for sc, n in cands:
+                    if n == best:
+                        continue
+                    node = n
+                    while prev.get(node) is not None and prev[node] != key:
+                        node = prev[node]
+                    st = (node[0] - cx, node[1] - cy)
+                    adj2 = (cx + st[0], cy + st[1])
+                    if st != back and visit_map.get(adj2, -(1 << 30)) \
+                            < recent_cut and sc <= best_sc + 6.0:
+                        alts.append((sc, n))
+                if alts:
+                    alts.sort(key=lambda t: t[0])
+                    best_sc, best = alts[0]
         # store the FULL path (cells from here to the target) so the
         # anchor is followed without re-deciding at every junction
         path = [best]
@@ -2588,6 +2977,18 @@ class ChomperScene(Scene):
         c["lure_tgt"] = best
         step = (path[1][0] - cx, path[1][1] - cy)
         return step if step in options else None
+
+    def _path_step(self, c, key, tgt, options):
+        """First step of the shortest path to an exact target cell
+        (POWER HUNTER pellet pursuit). Thin wrapper over _path_to's
+        BFS with the anchor fields set so the next junction follows
+        the committed path. None when unreachable."""
+        if tgt == key:
+            return None
+        step = self._path_to(c, key, tgt, options)
+        if step is not None:
+            c["lure_tgt"] = tgt
+        return step
 
     def _path_to(self, c, key, tgt, options):
         """Re-BFS to the anchored target; rebuild lure_cells. Returns
@@ -2655,6 +3056,43 @@ class ChomperScene(Scene):
                 break
             back = (-d[0], -d[1])
             options = [dd for dd in dirs if dd != back] or [back]
+            # WARP NO-BACK RULE: just exited a warp — for the next
+            # WARP_NO_BACK_STEPS junction decisions the outward
+            # direction (-inward nudge) is removed from the options so
+            # the runner cannot dive straight back through the gap
+            # (the left/right shuttle on warp tiles). Lateral options
+            # still stand; the countdown decrements per decision and
+            # the prohibition lifts when it hits zero.
+            wex = c.get("_warp_exit")
+            if wex is not None:
+                wout = (-wex[0], -wex[1])
+                if len(options) > 1:
+                    filtered = [dd for dd in options if dd != wout]
+                    if filtered:
+                        options = filtered
+                # single-option corridors (or a dead-end gap) keep the
+                # forced move; the countdown still ticks
+                n = c.get("_warp_exit_n", 1) - 1
+                if n <= 0:
+                    c["_warp_exit"] = None
+                    c.pop("_warp_exit_n", None)
+                else:
+                    c["_warp_exit_n"] = n
+            # UNPOWERED NEVER-TOWARD-CHASERS: with no active power
+            # buff, a move that lands on a cell occupied by a live
+            # chaser is removed from the options outright (all modes
+            # — flee, graze and lure alike). Only when EVERY option
+            # is chaser-occupied (cornered) does the unfiltered list
+            # stand: better to step into one than freeze in a trap.
+            inv0 = c["inv"] > self._now
+            if not inv0 and self.chasers:
+                occ = {(int(round(ch[0])), int(round(ch[1])))
+                       for ch in self.chasers if ch[4] > 0}
+                if occ:
+                    safe = [dd for dd in options
+                            if (cx + dd[0], cy + dd[1]) not in occ]
+                    if safe:
+                        options = safe
             if len(options) > 1:
                 c["step_i"] += 1
                 inv = c["inv"] > self._now
@@ -2678,6 +3116,23 @@ class ChomperScene(Scene):
                     c["sweep_steps"] = SWEEP_STEPS
                 ud = [dd for dd in ((0, 1), (0, -1)) if dd in options]
                 sweeping = c.get("sweep_steps", 0) > 0
+                # THREAT BEATS SWEEP: an unpowered runner with a chaser
+                # inside FLEE_RADIUS abandons any committed sweep
+                # immediately — completing a column sweep is worth
+                # less than not dying. Flee (below) then decides the
+                # move. Powered runners keep sweeping (they hunt).
+                if sweeping and not (c["inv"] > self._now) \
+                        and self.chasers:
+                    # cheap Chebyshev check: any live chaser within
+                    # FLEE_RADIUS cancels the sweep
+                    for ch in self.chasers:
+                        if ch[4] > 0 and max(
+                                abs(ch[0] - cx), abs(ch[1] - cy)) \
+                                < FLEE_RADIUS:
+                            c["sweep"] = None
+                            c["sweep_steps"] = 0
+                            sweeping = False
+                            break
                 if sweeping and ud:
                     # hold the sweep: take a vertical arm (the sweeping
                     # one if it has pellets ahead), for SWEEP_STEPS
@@ -2697,40 +3152,98 @@ class ChomperScene(Scene):
                         # junction, sweep continues at the next one
                         pass
                     inv = c["inv"] > self._now
+                    prof = PROFILES[c.get("pers", 0)]
+                    p_flee = prof["flee"]
+                    p_safe = prof["safe"]
                     fcc = getattr(self, "_field_cc", {})
                     threats = [(cx + dd[0], cy + dd[1]) for dd in options]
                     fvals = [fcc.get(t, 1 << 30) for t in threats]
+                    # POWER HUNTER: a reachable power pellet nearby
+                    # collapses the fear radius — it walks INTO the
+                    # danger to take the pellet.
+                    power_target = None
+                    if prof["power_seek_r"] > 0.0:
+                        pr2 = prof["power_seek_r"] ** 2
+                        for pp in self.power:
+                            pdx, pdy = pp[0] - cx, pp[1] - cy
+                            if pdx * pdx + pdy * pdy <= pr2:
+                                power_target = pp
+                                break
+                        if power_target is not None:
+                            p_flee *= prof["fear_reduce"]
+                            p_safe *= prof["fear_reduce"]
                     if inv and self.chasers:
                         # HUNT: down the chaser-distance gradient
                         cand = [(fv, dd) for dd, fv in zip(options, fvals)]
                         cand.sort(key=lambda t: t[0])
                         d = cand[0][1]
                         c["fleeing"] = False
-                    elif (not inv) and self.chasers \
-                            and min(fvals) < FLEE_RADIUS:
-                        # FLEE: up the chaser-distance gradient,
-                        # stale-arm tie-break so it never shuttles.
-                        # While fleeing the cube heads for a POWER
-                        # PELLET if one exists — routing beats pure
-                        # gradient aim only when it does not walk into
-                        # the threat.
-                        c["fleeing"] = True
-                        flee_dir = None
-                        if self.power:
-                            flee_dir = self._lure_step(c, cx, cy, options)
-                        cand = []
-                        for dd, fv, t in zip(options, fvals, threats):
-                            age = c["step_i"] - visit.get(t, -1)
-                            # a power-pellet lure step was already
-                            # safety-vetted above; otherwise pure flee
-                            if flee_dir is not None and dd == flee_dir:
-                                cand.append((0, -min(fv, 1 << 29),
-                                             -age, dd))
+                    elif (not inv) and self.chasers:
+                        # FLEE — with HYSTERESIS: enter within the
+                        # profile's flee radius, stick until every
+                        # live chaser is beyond its safe radius. The
+                        # sweep-cancel check above still uses the
+                        # CLASSIC constant (conservative: sweeps die
+                        # early for everyone).
+                        fdist = [max(abs(ch[0] - cx), abs(ch[1] - cy))
+                                 for ch in self.chasers if ch[4] > 0]
+                        mind = min(fdist) if fdist else 1 << 30
+                        was_fleeing = bool(c.get("fleeing"))
+                        threat = mind < (p_safe if was_fleeing
+                                         else p_flee)
+                        if threat:
+                            c["fleeing"] = True
+                            flee_dir = None
+                            if power_target is not None:
+                                # all-costs pursuit of the pellet
+                                # overrides any lure-away-from-danger
+                                flee_dir = self._path_step(
+                                    c, (cx, cy), power_target, options)
+                            elif self.power:
+                                flee_dir = self._lure_step(c, cx, cy,
+                                                           options)
+                            cand = []
+                            for dd, fv, t in zip(options, fvals,
+                                                 threats):
+                                age = c["step_i"] \
+                                    - visit.get(t, -1)
+                                # a power-pellet lure step was
+                                # already safety-vetted above;
+                                # otherwise pure flee
+                                if flee_dir is not None \
+                                        and dd == flee_dir:
+                                    cand.append((0,
+                                                 -min(fv, 1 << 29),
+                                                 -age, dd))
+                                else:
+                                    cand.append((1,
+                                                 -min(fv, 1 << 29),
+                                                 -age, dd))
+                            cand.sort(key=lambda t:
+                                      (t[0], t[1], t[2]))
+                            d = cand[0][3]
+                        else:
+                            # was fleeing, now safe: drop to graze
+                            c["fleeing"] = False
+                            ld = self._lure_step(c, cx, cy, options)
+                            if ld is not None:
+                                d = ld
                             else:
-                                cand.append((1, -min(fv, 1 << 29),
-                                             -age, dd))
-                        cand.sort(key=lambda t: (t[0], t[1], t[2]))
-                        d = cand[0][3]
+                                cand = []
+                                dm = prof["dot_mult"]
+                                for dd in options:
+                                    score = sum(
+                                        1 for k in range(1, 4)
+                                        if (cx + dd[0] * k,
+                                            cy + dd[1] * k)
+                                        in self.dots) * dm
+                                    ahead = (cx + dd[0], cy + dd[1])
+                                    age = (c["step_i"]
+                                           - visit.get(ahead, -1))
+                                    cand.append((score, age, dd))
+                                cand.sort(key=lambda t:
+                                          (-t[0], -t[1]))
+                                d = cand[0][2]
                     else:
                         c["fleeing"] = False
                         # LURE: shortest path to the nearest pellet,
@@ -2759,12 +3272,13 @@ class ChomperScene(Scene):
                                 d = ld
                             else:
                                 cand = []
+                                dm = prof["dot_mult"]
                                 for dd in options:
                                     score = sum(
                                         1 for k in range(1, 4)
                                         if (cx + dd[0] * k,
                                             cy + dd[1] * k)
-                                        in self.dots)
+                                        in self.dots) * dm
                                     ahead = (cx + dd[0], cy + dd[1])
                                     age = (c["step_i"]
                                            - visit.get(ahead, -1))
@@ -2798,6 +3312,14 @@ class ChomperScene(Scene):
                 x += ox * 1.0
                 y += oy * 1.0
                 c["warp_lock"] = (int(round(x)), int(round(y)))
+                # WARP NO-BACK RULE: remember the twin's inward nudge;
+                # the next WARP_NO_BACK_STEPS junction decisions may
+                # not send the runner straight back out through the
+                # gap (-inward), which read as left-right ping-ponging
+                # on the warp tiles
+                c["_warp_exit"] = (ox, oy)
+                c["_warp_exit_n"] = getattr(self, "_warp_no_back_n",
+                                            WARP_NO_BACK_STEPS)
             x = min(max(x, 0.0), self._gw - 1.0)
             y = min(max(y, 0.0), self._gh - 1.0)
             if travelled > 0 and abs(x - round(x)) < 0.05 \
@@ -2818,16 +3340,22 @@ class ChomperScene(Scene):
                 c["eat"] += 1
                 c["hunger"] = 0
                 c["hungry_d"] = 0.0
-                # PHOSPHOR WAKE REMOVED: every eaten dot used to stamp
-                # a 4-second heat blob here (self.trail -> u_trail ->
-                # trailGlow), which stacked into a bright comet
-                # trailing the runner — worst while powered. The wake
-                # is gone; the trail deque/uniform stay (harmless,
-                # always empty) to keep the plumbing valid.
+                # EAT AFTERCLOSE (dan, 2026-12-22): a lingering heat
+                # blob on the CONSUMED cell — a soft glowing square
+                # fading out over ~1.5s (the trail shader path, one
+                # uniform slot per stamp, capped at NTRAIL_MAX).
+                # POWERED eats stamp heat > 4.0: the shader draws a
+                # LARGE FILLED CIRCLE instead of the small square.
+                self.trail.append((float(cc[0]), float(cc[1]),
+                                   self._now,
+                                   EAT_POWER_HEAT if c["inv"] > self._now
+                                   else EAT_GLOW_HEAT))
+                if len(self.trail) > NTRAIL_MAX:
+                    self.trail.popleft()
                 if is_power:
                     self.power.discard(cc)
                     # only THIS cube turns invincible
-                    c["inv"] = self._now + INVINCIBLE_S
+                    c["inv"] = self._now + self._inv_s()
                     # FRIGHT: nearby chasers turn blue and flee for the
                     # same span as the runner's invincibility. On a
                     # small board (SM scale) that is EVERY chaser; on
@@ -2845,12 +3373,12 @@ class ChomperScene(Scene):
                         dy = ch[1] - y
                         if dx * dx + dy * dy <= r2:
                             if len(ch) > 6:
-                                ch[6] = self._now + INVINCIBLE_S
+                                ch[6] = self._now + self._inv_s()
                             else:
-                                ch.append(self._now + INVINCIBLE_S)
+                                ch.append(self._now + self._inv_s())
                     # POWER PELLET = the ONLY way a new runner spawns:
-                    # one child runner appears on this cell if under
-                    # the mode's runner limit (HUGE: 6)
+                    # the child appears ON the pickup cell (all modes),
+                    # if under the mode's runner limit
                     if self._runner_limit() > len(self.cubes) \
                             and len(self.cubes) < CUBE_MAX:
                         self._spawn_cube_at(cc[0], cc[1])
@@ -2889,15 +3417,10 @@ class ChomperScene(Scene):
         # chomp or a collision still gets its mouth back on that frame.
         if c.get("fleeing") and c.get("eat_at", -9.0) < self._now - 0.01:
             c["mouth"] = 0.0
-        # POWERED: chomp CONTINUOUSLY (same square-wave blink as the
-        # pellet chomp, running whether or not a pellet is underfoot)
-        # — the white charged mouth is the powered form's signature,
-        # and it only showed during the split-second pellet blink
-        # before this (the pellet state machine zeroes the mouth
-        # everywhere else).
-        elif c.get("inv", 0.0) > self._now and not c.get("stun_until", 0.0) > self._now:
-            c["mouth"] = 1.0 if (self._now * CHOMP_BLINK_HZ) % 1.0 < 0.5 \
-                else 0.0
+        # (powered runners chomp ONLY while eating, like normal: the
+        # pellet state machine above blinks on pellet tiles, and the
+        # STUN branch blinks through a chaser smash — no permanent
+        # open-mouth hold while powered)
 
     def _step_cubes(self, speed, dt):
         """Every cube advances; a split may append a cube mid-loop so
@@ -2907,15 +3430,22 @@ class ChomperScene(Scene):
             if c in self.cubes:
                 self._step_cube(c, speed, dt)
         self._cleanup_cubes()
-        # POWERED WAKE REMOVED: the spectral after-trail behind
-        # powered runners is gone entirely (user call) — no _itrail
-        # stamps while powered, and the shader no longer adds the
-        # wake. Nothing lights up behind a runner any more.
+        # POWERED SPECTRAL WAKE (dan, 2026-12-22): restored and
+        # STRONGER per user request — a dense icy after-trail follows
+        # a powered runner. Stamps on every half-cell of travel (the
+        # old removal was a cosmetics call; the flood risk it guarded
+        # against was the phosphor TRAIL heat blobs, not this).
         for c in self.cubes:
             powered = c["inv"] > self._now
             if powered:
-                c["it_last"] = (int(math.floor(c["x"] + 0.5)),
-                                int(math.floor(c["y"] + 0.5)))
+                pos = (int(math.floor(c["x"] + 0.5)),
+                       int(math.floor(c["y"] + 0.5)))
+                if c.get("it_last") != pos:
+                    c["it_last"] = pos
+                    self._itrail.append((float(pos[0]), float(pos[1]),
+                                         self._now))
+                    if len(self._itrail) > 48:
+                        self._itrail.popleft()
             elif c.pop("_was_powered", False):
                 c["it_last"] = None
             c["_was_powered"] = powered
@@ -2983,19 +3513,27 @@ class ChomperScene(Scene):
             if not self.cubes and self._respawn_at <= self._now:
                 self._respawn_at = self._now + RESPAWN_S
 
-    def _bfs_field(self, sources, max_dist=24):
+    def _bfs_field(self, sources, max_dist=24, budget_ms=2.0):
         """BFS distance field over corridor cells from one or more
         sources (multi-source => distance to the NEAREST source).
         Bounded to max_dist steps: chasers spawn >= 12 cells away and
         the flee horizon is 9, so 24 covers every consumer; an
         unbounded flood over an endlessly growing world cost ~9 ms per
-        refresh (the lag spikes)."""
+        refresh (the lag spikes).
+        TIME-BUDGETED (dan, 2026-12-22): a 64-deep flood over a grown
+        FREE-mode world visits thousands of cells in pure Python;
+        when the wall-clock budget trips the PARTIAL field is returned
+        and the caller keeps using it (stale-but-close beats a 100ms
+        cpu_sim spike — see the hitch/watchdog log)."""
         dist = {}
         q = deque()
         for s0 in sources:
             if s0 not in dist:
                 dist[s0] = 0
                 q.append(s0)
+        deadline = time.monotonic() + budget_ms * 0.001
+        grids_get = self.grid.get
+        warps_get = self._warps.get
         while q:
             cx, cy = q.popleft()
             d0 = dist[(cx, cy)]
@@ -3003,15 +3541,19 @@ class ChomperScene(Scene):
                 continue
             for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
                 m = (cx + dx, cy + dy)
-                if m not in dist and self.grid.get(m, 1) == 0:
+                if m not in dist and grids_get(m, 1) == 0:
                     dist[m] = d0 + 1
                     q.append(m)
-            w = self._warps.get((cx, cy))
+            w = warps_get((cx, cy))
             if w is not None:
                 tw = w[0]
                 if tw not in dist:
                     dist[tw] = d0 + 1
                     q.append(tw)
+            # budget check every 512 pops: cheap, keeps floods from
+            # ever owning a frame
+            if len(dist) & 511 == 0 and time.monotonic() > deadline:
+                break
         return dist
 
     def _refresh_fields(self, now):
@@ -3031,17 +3573,22 @@ class ChomperScene(Scene):
               for c in self.chasers if c[4] > 0]
         rs = [(int(round(cu["x"])), int(round(cu["y"])))
               for cu in self.cubes]
-        inv_src = [(int(round(cu["x"])), int(round(cu["y"])))
-                   for cu in inv_cubes]
-        vuln_src = [(int(round(cu["x"])), int(round(cu["y"])))
-                    for cu in vuln_cubes]
+        inv_src = inv_cubes and [(int(round(cu["x"])), int(round(cu["y"])))
+                                 for cu in inv_cubes] or []
+        vuln_src = vuln_cubes and [(int(round(cu["x"])),
+                                    int(round(cu["y"])))
+                                   for cu in vuln_cubes] or []
+        # SPREAD THE FLOODS (dan, 2026-12-22): each field now carries
+        # its OWN period offset so all four BFS runs never land in the
+        # same frame. Stagger: rc at t+0, vuln at +0.0625, cc at
+        # +0.125, inv at +0.1875 within each 0.25s window.
+        PH_RCS, PH_VULN, PH_CC, PH_INV = 0.0, 0.0625, 0.125, 0.1875
         if not cs:
             self._field_cc = {}
-        else:
-            if (now - getattr(self, "_field_cc_t", -9.0)) > 0.25:
-                self._field_cc = self._bfs_field(cs)
-                self._field_cc_t = now
-        if (now - getattr(self, "_field_rc_t", -9.0)) > 0.25:
+        elif (now + PH_CC - getattr(self, "_field_cc_t", -9.0)) >= 0.25:
+            self._field_cc = self._bfs_field(cs)
+            self._field_cc_t = now
+        if (now + PH_RCS - getattr(self, "_field_rc_t", -9.0)) >= 0.25:
             # 64 deep (was 24): chasers beyond the old horizon saw all
             # directions as "unknown" and orbited deterministically,
             # sometimes never re-entering field coverage at all
@@ -3049,12 +3596,12 @@ class ChomperScene(Scene):
                               if rs else {})
             self._field_rc_t = now
         if inv_src:
-            if (now - getattr(self, "_field_inv_t", -9.0)) > 0.25:
+            if (now + PH_INV - getattr(self, "_field_inv_t", -9.0)) >= 0.25:
                 self._field_inv = self._bfs_field(inv_src)
                 self._field_inv_t = now
         else:
             self._field_inv = {}
-        if (now - getattr(self, "_field_vuln_t", -9.0)) > 0.25:
+        if (now + PH_VULN - getattr(self, "_field_vuln_t", -9.0)) >= 0.25:
             # vulnerable (UNPOWERED) runners only: frightened chasers
             # hunt these when close — killing one is worth a HALF
             # power pellet (see _check_collisions half_power)
@@ -3091,6 +3638,23 @@ class ChomperScene(Scene):
                     break
                 back = (-d[0], -d[1])
                 options = [dd for dd in dirs if dd != back] or [back]
+                # WARP NO-BACK RULE (chasers): after exiting a warp the
+                # outward direction is barred for WARP_NO_BACK_STEPS
+                # junction decisions, same rule as the runners.
+                wex = ch[10] if len(ch) > 10 else None
+                if wex is not None:
+                    wout = (-wex[0], -wex[1])
+                    if len(options) > 1:
+                        filtered = [dd for dd in options if dd != wout]
+                        if filtered:
+                            options = filtered
+                    n = (ch[11] if len(ch) > 11 else 1) - 1
+                    if n <= 0 and len(ch) > 10:
+                        ch[10] = None
+                        if len(ch) > 11:
+                            ch[11] = 0
+                    elif len(ch) > 11:
+                        ch[11] = n
                 if len(options) > 1:
                     rec = ch[9] if len(ch) > 9 else None
                     def lru(dd):
@@ -3138,15 +3702,70 @@ class ChomperScene(Scene):
                                 cand.append((-food, lru(dd), dd))
                             cand.sort(key=lambda t: (t[0], t[1]))
                     else:
-                        # hunt the nearest runner; when several arms
-                        # tie (outside the field horizon) the least-
-                        # recently-walked arm wins, so the wander is
-                        # systematic coverage, not a deterministic
-                        # circuit that can orbit forever
-                        cand = [(frc.get((cx + dd[0], cy + dd[1]),
-                                          1 << 30), lru(dd), dd)
-                                for dd in options]
-                        cand.sort(key=lambda t: (t[0], t[1]))
+                        # FEARLESS, colour-specific behaviour:
+                        #   RED    aggressive: hunts a POWERED runner
+                        #          (walks right into the zap)
+                        #   PINK   evasive: flees powered runners,
+                        #          hunts unpowered ones
+                        #   GREEN  classic: hunts the nearest runner
+                        #   YELLOW pellet magnet: hunts when a runner
+                        #          is within YELLOW_CHASE_RADIUS,
+                        #          otherwise hovers around the nearest
+                        #          power pellet
+                        col = ch[3]
+                        if col == CH_RED and finv:
+                            # seek the nearest POWERED runner
+                            cand = [(finv.get((cx + dd[0], cy + dd[1]),
+                                              1 << 30), lru(dd), dd)
+                                    for dd in options]
+                            cand.sort(key=lambda t: (t[0], t[1]))
+                        elif col == CH_PINK and finv:
+                            # flee a powered runner; otherwise fall
+                            # through to the unpowered hunt (frc is
+                            # rebuilt without the powered ones if
+                            # none are vulnerable... simplest is to
+                            # ascend finv)
+                            cand = [(-finv.get((cx + dd[0], cy + dd[1]),
+                                               1 << 30), lru(dd), dd)
+                                    for dd in options]
+                            cand.sort(key=lambda t: (t[0], t[1]))
+                        elif col == CH_YELLOW:
+                            # hunt a nearby runner for a small radius
+                            fv_ = frc.get((cx, cy), 1 << 30)
+                            if fv_ <= YELLOW_CHASE_RADIUS:
+                                cand = [(frc.get((cx + dd[0], cy + dd[1]),
+                                                 1 << 30), lru(dd), dd)
+                                        for dd in options]
+                                cand.sort(key=lambda t: (t[0], t[1]))
+                            else:
+                                # hover around the nearest power pellet
+                                tp = self._nearest_power(cx, cy)
+                                if tp is not None:
+                                    cand = [
+                                        (abs(cx + dd[0] - tp[0])
+                                         + abs(cy + dd[1] - tp[1]),
+                                         lru(dd), dd)
+                                        for dd in options]
+                                    cand.sort(key=lambda t: (t[0], t[1]))
+                                else:
+                                    cand = [(frc.get((cx + dd[0],
+                                                      cy + dd[1]),
+                                                     1 << 30),
+                                             lru(dd), dd)
+                                            for dd in options]
+                                    cand.sort(key=lambda t: (t[0], t[1]))
+                        else:
+                            # GREEN (and RED/PINK with no powered
+                            # runner to react to): hunt the nearest
+                            # runner; when several arms tie (outside
+                            # the field horizon) the least-recently-
+                            # walked arm wins, so the wander is
+                            # systematic coverage, not a deterministic
+                            # circuit that can orbit forever
+                            cand = [(frc.get((cx + dd[0], cy + dd[1]),
+                                              1 << 30), lru(dd), dd)
+                                    for dd in options]
+                            cand.sort(key=lambda t: (t[0], t[1]))
                     d = cand[0][2]
                 else:
                     d = options[0]
@@ -3168,6 +3787,14 @@ class ChomperScene(Scene):
                         ch[8] = nlk
                     else:
                         ch.append(nlk)
+                    # WARP NO-BACK RULE (chasers): remember the twin's
+                    # inward nudge + arm the countdown (indices 10/11
+                    # may be absent on pre-scheme chaser records)
+                    while len(ch) < 12:
+                        ch.append(None)
+                    ch[10] = (ox, oy)
+                    ch[11] = getattr(self, "_warp_no_back_n",
+                                     WARP_NO_BACK_STEPS)
                 x = min(max(x, 0.0), self._gw - 1.0)
                 y = min(max(y, 0.0), self._gh - 1.0)
             ch[0], ch[1], ch[2] = x, y, d
@@ -3202,7 +3829,7 @@ class ChomperScene(Scene):
 
         - FRIGHTENED chaser (ch[6] > now) vs an UNPOWERED runner: the
           chaser dies and the runner is granted a HALF-length power-up
-          (INVINCIBLE_S / 2, like a half-power pellet).
+          (_inv_s() / 2, like a half-power pellet).
         - FRIGHTENED chaser vs a POWERED runner: chaser dies, power
           kept (no impact).
         - FEARLESS chaser vs a POWERED runner: chaser dies, an impact
@@ -3249,7 +3876,7 @@ class ChomperScene(Scene):
             # unpowered runner killed a frightened chaser: half-length
             # power-up (like eating half a power pellet)
             cu["inv"] = max(cu.get("inv", 0.0),
-                            now + INVINCIBLE_S * 0.5)
+                            now + self._inv_s() * 0.5)
         if any(c[4] <= 0 for c in self.chasers):
             # chasers killed are simply gone; the cap refills on the
             # next power pellet
@@ -3770,7 +4397,7 @@ class ChomperScene(Scene):
         self._respawn_at = 0.0
         self._board_clear_latched = False
         self._cycle_t0 = getattr(self, "_now", 0.0)
-        self._nochaser_t0 = 0.0
+        self._chaser_spawn_t = None    # periodic chaser spawn: fresh clock
         return True
 
     def _place_power_corners(self):
@@ -3964,6 +4591,13 @@ class ChomperScene(Scene):
         # it back in one monster frame (which read as a hitch ramp).
         dt = min(dt, 2.0 / 60.0)
         self._now = now
+        # per-frame cached user setting: warp no-back steps (defaults
+        # to the module constant when the setting is absent)
+        try:
+            self._warp_no_back_n = int(app.settings.get(
+                "chomper_warp_no_back", WARP_NO_BACK_STEPS))
+        except Exception:
+            self._warp_no_back_n = WARP_NO_BACK_STEPS
         q = int(round(app.mode_value(0))) % 4
         self._q = q
         lanes = min(SCALE_LANES, key=lambda v: abs(v - app.mode_value(5)))
@@ -4044,8 +4678,13 @@ class ChomperScene(Scene):
         if self.spinners:
             for s in list(self.spinners):
                 if now - s[2] >= SPIN_S:
+                    # kind encodes palette colour (1.0 + idx/100):
+                    # shatter shards match the spinner's colour
                     self.dying.append({"x": s[0], "y": s[1],
-                                       "t0": s[2] + SPIN_S, "kind": 1.0})
+                                       "t0": s[2] + SPIN_S,
+                                       "kind": 1.0
+                                       + (s[3] if len(s) > 3
+                                          else 0) * 0.01})
                     self.spinners.remove(s)
         if self.finale is not None:
             dur = FINALE_DEATH_S if self.finale[0] == 1 else VICTORY_S
@@ -4124,6 +4763,25 @@ class ChomperScene(Scene):
 
         while self.trail and now - self.trail[0][2] > TRAIL_LIFE + 0.5:
             self.trail.popleft()
+
+    def _set(self, prog, name, value):
+        """Uniform setter with change-skipping: skip the GL upload
+        when the value equals what was uploaded last frame. Bind's
+        per-element pyglet/Cocoa glue is the dominant measured cost
+        for this scene (dozens of array uniforms every frame); most
+        of them (power, spinners, dying, zone colours, grid dims...)
+        rarely change. Overridden from Scene._set (uncached) for
+        ChomperScene only. Equality-compare on tuples of floats; any
+        unhashable/odd value falls through to the normal set."""
+        try:
+            cache = self.__dict__.setdefault("_uset_cache", {})
+            prev = cache.get(name)
+            if prev is not None and prev == value:
+                return
+            cache[name] = value
+        except TypeError:
+            pass  # unhashable value: never mind, just set it
+        Scene._set(prog, name, value)
 
     def bind_uniforms(self, prog, app, vals, data, now):
         super().bind_uniforms(prog, app, vals, data, now)
@@ -4283,9 +4941,9 @@ class ChomperScene(Scene):
                       tuple(tuple(map(float, wr)),) * 5)
             self._set(prog, "u_poly", 0.0)
         self._set(prog, "u_eqmode", eq_mode)
-        zz = tuple(float(v) for v in (vals[:5] if len(vals) >= 5
-                                      else (vals + [0.0] * 5)[:5]))
-        self._set(prog, "u_z", zz)
+        self._set(prog, "u_z", tuple(
+            float(v) for v in (vals[:5] if len(vals) >= 5
+                               else (vals + [0.0] * 5)[:5])))
 
 
 # nearest-edge sampler constant (avoids importing moderngl at module

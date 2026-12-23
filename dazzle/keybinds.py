@@ -6,6 +6,13 @@
 # play-mode dispatch through binding_for(), so rebinding here takes
 # effect without code changes elsewhere.
 
+import sys
+
+# Chord modifier for the POPUP OPENERS (scene/filter/font lists):
+# COMMAND on macOS (Cmd+D / Cmd+B / Cmd+C), CTRL elsewhere. Stored as
+# a name so settings.json stays readable.
+_OPEN_CHORD_MOD = "COMMAND" if sys.platform == "darwin" else "CTRL"
+
 _DEFAULTS = [
     # (action_id, label, symbol_name, mods)  mods: "", "SHIFT", "CTRL",
     # "ALT" — stored as names so settings.json stays readable.
@@ -14,9 +21,9 @@ _DEFAULTS = [
     ("filter_clear",  "clear filter",           "S",   ""),
     ("vis_next",      "next visualization",     "N",   ""),
     ("vis_prev",      "previous visualization", "B",   ""),
-    ("list_open",     "open list",              "L",   ""),
-    ("filters_popup", "filter list",            "G",   ""),
-    ("fonts_popup",   "clock font list",        "V",   ""),
+    ("list_open",     "visualization list",     "B",   _OPEN_CHORD_MOD),
+    ("filters_popup", "filter list",            "D",   _OPEN_CHORD_MOD),
+    ("fonts_popup",   "clock font list",        "C",   _OPEN_CHORD_MOD),
     ("toggle_hud",    "show/hide overlay",      "H",   ""),
     ("lyrics",        "lyrics overlay",         "K",   ""),
     ("toggle_clock",  "toggle clock overlay",   "C",   ""),

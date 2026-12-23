@@ -335,6 +335,15 @@ class Overlays:
             for lab in (dsh, dtx):
                 lab.italic = True
             self.list_rows.append((sh, tx, dsh, dtx))
+        # Row-text cache (dan, 2026-12-22): every .text assignment on
+        # a pyglet label reallocates its glyph vertex domain and
+        # dirties a GL buffer; commit() on that buffer STALLED THE
+        # DRIVER 9s+ when the scene preview's shader swaps stacked on
+        # top of per-frame text churn (60 rows re-set per frame). Set
+        # text ONLY when it actually changed; y-positions are tracked
+        # separately (cheap attr, no GL cost).
+        self._list_row_cache = [None] * 64   # per label slot: last text
+        self._list_row_y = [None] * 64       # per label slot: last y
         self.list_header_shadow = make_label(
             "", font_size=_hs(13, sc), x=41, y=641, width=700,
             color=(0, 0, 0, 200), anchor_y="top")
@@ -1181,18 +1190,27 @@ class Overlays:
             _filter_list_sync(app)
             return (app.filter_list,
                     "── filters "
-                    "(UP/DOWN · SPACE on/off · ↵ apply · ESC close)")
+                    "(UP/DOWN · SPACE on/off · → preview %s · "
+                    "↵ apply · ESC close)"
+                    % ("ON" if getattr(app, "list_preview", True)
+                       else "OFF"))
         if app.popup_mode == "fonts":
             from .vismanage import _font_list_sync
             _font_list_sync(app)
             return (app.font_list,
                     "── clock fonts "
-                    "(UP/DOWN · SPACE on/off · ↵ use · ESC close)")
+                    "(UP/DOWN · SPACE on/off · → preview %s · "
+                    "↵ use · ESC close)"
+                    % ("ON" if getattr(app, "list_preview", True)
+                       else "OFF"))
         from .vismanage import _scene_list_sync
         _scene_list_sync(app)
         return (app.scene_list,
                 "── visualizations "
-                "(UP/DOWN · SPACE on/off · ↵ load · ESC close)")
+                "(UP/DOWN · SPACE on/off · → preview %s · "
+                "↵ load · ESC close)"
+                % ("ON" if getattr(app, "list_preview", True)
+                   else "OFF"))
 
     def draw_list(self, app):
         sl, header = self._popup_lists(app)
@@ -1209,6 +1227,8 @@ class Overlays:
         y = 620
         flashing = time.monotonic() < getattr(app, "list_flash_until", 0.0)
         self._list_hit_rects = []          # rebuilt each frame: click targets
+        cache = self._list_row_cache
+        ycache = self._list_row_y
         for i in range(start, min(len(names), start + 15)):
             enabled = sl.enabled(i)
             mark = "▓▓ " if i == sl.cursor else "   "
@@ -1224,36 +1244,55 @@ class Overlays:
             off = "" if enabled else "  [OFF]"
             row = "%s%02d %s%s%s" % (mark, i + 1, names[i], cur, off)
             sh, tx, dsh, dtx = self.list_rows[shown]
-            for lab in (sh, tx, dsh, dtx):
-                lab.text = ""
-                lab.y = y - 1 if lab in (sh, dsh) else y
-            # rejection flash: the cursor row draws red regardless of
-            # enabled state for the flash duration
-            if i == sl.cursor and flashing:
-                dsh.text = row
-                dtx.text = row
+            # which label pair draws this row (active/enabled rows use
+            # the white pair; flash or disabled rows the red pair)
+            use_disabled = flashing and i == sl.cursor
+            use_disabled = use_disabled or not enabled
+            pair = (dsh, dtx) if use_disabled else (sh, tx)
+            # dirty BOTH pairs' cache for this slot: an unused pair's
+            # stale text must be flushed once (to "") before reuse.
+            base = shown * 4
+            for slot, lab in ((base + 0, sh), (base + 1, tx),
+                              (base + 2, dsh), (base + 3, dtx)):
+                want = row if lab in pair else ""
+                if cache[slot] != want:
+                    lab.text = want
+                    cache[slot] = want
+                ny = (y - 1) if slot in (base + 0, base + 2) else y
+                if ycache[slot] != ny:
+                    lab.y = ny
+                    ycache[slot] = ny
+            if use_disabled:
                 dsh.draw()
                 dtx.draw()
-            elif enabled:
-                sh.text = row
-                tx.text = row
+            else:
                 sh.draw()
                 tx.draw()
-            else:
-                dsh.text = row
-                dtx.text = row
-                dsh.draw()
-                dtx.draw()
             self._list_hit_rects.append((i, 40, y, 700, -LIST_ROW_PITCH))
             shown += 1
             y -= LIST_ROW_PITCH
+        # flush leftover rows: blank the labels this frame didn't use
+        while shown < 15:
+            sh, tx, dsh, dtx = self.list_rows[shown]
+            base = shown * 4
+            for slot, lab in ((base + 0, sh), (base + 1, tx),
+                              (base + 2, dsh), (base + 3, dtx)):
+                if cache[slot]:
+                    lab.text = ""
+                    cache[slot] = ""
+            shown += 1
         if not names:
-            self.list_rows[0][0].text = "(empty)"
-            self.list_rows[0][1].text = "(empty)"
-            self.list_rows[0][0].y = 619
-            self.list_rows[0][1].y = 620
-            self.list_rows[0][0].draw()
-            self.list_rows[0][1].draw()
+            sh, tx = self.list_rows[0][0], self.list_rows[0][1]
+            if cache[0] != "(empty)":
+                sh.text = "(empty)"
+                cache[0] = "(empty)"
+                sh.y = 619
+            if cache[1] != "(empty)":
+                tx.text = "(empty)"
+                cache[1] = "(empty)"
+                tx.y = 620
+            sh.draw()
+            tx.draw()
 
     def list_toggle_cursor(self, app):
         """SPACE in the list popup: toggle the row under the cursor.
@@ -1292,7 +1331,7 @@ class Overlays:
             # disabled the font in use: fall back to the default mono
             clock_mod.set_value(app, "font",
                                 clock_mod.fallback_name())
-            app._clock_preview_active = True   # live preview
+            app.list_snapshot = None   # snapshot stale; keep fallback
 
     def list_confirm(self, app):
         """ENTER in the list popup: select/apply the cursor row."""
@@ -1316,7 +1355,7 @@ class Overlays:
             if sl.cursor < len(sl.items) and sl.enabled(sl.cursor):
                 clock_mod.set_value(app, "font",
                                     sl.items[sl.cursor]["id"])
-                app._clock_preview_active = True   # live preview
+                app._clock_preview_active = False  # popup font commit
                 app.preset_toast("CLOCK FONT %s"
                                  % sl.items[sl.cursor]["id"])
             elif sl.cursor < len(sl.items):

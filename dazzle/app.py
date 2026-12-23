@@ -378,6 +378,8 @@ class App:
         self.show_hud = bool(self.settings.get("show_hud", True))
         self._menu_rect = None
         self.list_open = False
+        self.list_preview = False        # popup live-preview (RIGHT toggles)
+        self.list_snapshot = None        # state when popup opened
         self.editor_open = False
         self.sel_part = 0
         self.last_write = 0.0
@@ -1085,7 +1087,12 @@ class App:
 
     def _perf_ema(self, name, value):
         """EMA-smooth a per-frame stage timing (seconds), and track
-        window max/min for worst-case + jitter display."""
+        window max/min for worst-case + jitter display. The RAW value
+        is kept in self._perf_raw — the [HITCH] print must use raw
+        per-frame times, not the smoothed EMA (smoothing made hitch
+        attribution mush: every hitch printed near-average stages)."""
+        self._perf_raw = getattr(self, "_perf_raw", {})
+        self._perf_raw[name] = value
         prev = self._perf.get(name)
         if prev is None:
             self._perf[name] = value
@@ -1107,6 +1114,29 @@ class App:
         _stage = {}
         _stage["t0"] = _pf()
         _t1 = _pf()
+        # ---- OCCLUSION SKIP (dan, 2026-12-22, macOS) ----
+        # When the window is occluded / in the background, macOS
+        # throttles the compositor: every win.flip() blocks on a
+        # present that never comes on schedule, so >50ms gaps stream
+        # into the hitch log forever and the watchdog eventually reads
+        # the jam as a 15s stall and force-quits. NSWindow.occlusionState
+        # reports it directly (NSWindowOcclusionStateVisible = 1<<1):
+        # while occluded, SKIP the whole sim + GL pass. render()
+        # returns instantly (watchdog heartbeat keeps ticking), the
+        # hitch log stays silent, and dt is clamped on the foreground
+        # return so the scene simply resumes.
+        nsw = getattr(self.win, "_nswindow", None)
+        if nsw is not None:
+            try:
+                _occluded = not bool(nsw.occlusionState() & 2)
+            except Exception:
+                _occluded = False
+            if _occluded:
+                self._occluded = True             # watchdog: nap grace
+                self._hitch_prev_t = _pf()   # silence the hitch log
+                self._perf_raw = {}
+                return
+        self._occluded = False
         # ---- hitch watchdog: flag any frame whose FULL cost (since the
         # previous render finished) blew the budget; prints the stage
         # breakdown so the guilty pass is identifiable from the log.
@@ -1117,7 +1147,8 @@ class App:
             if _hw_prev is not None and _hitch_log:
                 _hw_gap = _pf() - _hw_prev
                 if _hw_gap > 0.05:
-                    _stages = getattr(self, "_perf", {})
+                    _stages = getattr(self, "_perf_raw",
+                                      {}) or getattr(self, "_perf", {})
                     _parts = " ".join(
                         "%s=%.1fms" % (k, v * 1000.0)
                         for k, v in sorted(_stages.items(),
@@ -1897,6 +1928,14 @@ def run():
                 geom_age = time.monotonic() - \
                     app.win_geom.get("last_change", 0.0)
                 grace = geom_age < 8.0
+                # APP-NAP GRACE (dan, 2026-12-22): while the window is
+                # occluded, macOS App-Naps the process — the NSTimer
+                # that pumps the pyglet clock (AND our heartbeat,
+                # scheduled on that clock) stops firing. A starving
+                # heartbeat is NOT a wedged loop; suspend dumping and
+                # force-exit while occluded.
+                if getattr(app, "_occluded", False):
+                    continue
                 if stale > 5.0 and not grace \
                         and time.monotonic() - last_dump > 30.0:
                     last_dump = time.monotonic()

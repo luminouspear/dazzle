@@ -24,7 +24,11 @@
 #     (re-roll configs in the current scene), Shift+A = new-scene
 #     cycling. Either key turns it OFF when already on.
 #   * S                  -> clear the global filter (back to NONE).
-#   * N / B switch visualizations. L opens the list.
+#   * N / B switch visualizations. Ctrl/Cmd+B opens the scene list,
+#     Ctrl/Cmd+D the filter list, Ctrl/Cmd+C the font list. Inside a
+#     popup: bare L/G/V switch lists, UP/DOWN move (live preview when
+#     ON, RIGHT toggles), SPACE toggles enable, ENTER commits,
+#     ESC/TAB revert to the popup-open state and close.
 #
 # SCREENSHOTS: Ctrl+S (Windows — Alt combos are mangled by the
 # WM_SYSKEYDOWN path in some pyglet builds), Alt+S (Linux), or
@@ -220,24 +224,123 @@ def on_key(app, symbol, modifiers):
             app.save_buf = app.save_buf[:-1]
         return EVENT_HANDLED
 
+    # ------------- list popup preview (RIGHT arrow toggle) -------------
+    # Preview semantics (dan, 2026-12-22): each popup opens with the
+    # preview ON. Moving the cursor applies the highlighted row LIVE
+    # (filter -> rendered filter, scene -> the scene actually loads,
+    # font -> the clock renders that font, forced visible). RIGHT
+    # toggles preview; turning it OFF (or ESC/TAB close) reverts to
+    # whatever was active when the popup opened. ENTER commits the
+    # cursor row and closes. Bare L/G/V switch lists INSIDE the popup
+    # (their play-mode openers moved to Ctrl/Cmd chords).
+    def _list_revert(app):
+        snap = getattr(app, "list_snapshot", None)
+        if not snap:
+            return
+        mode = app.popup_mode
+        if mode == "scenes":
+            if snap["vis_index"] != app.vis_index:
+                app.load_index(snap["vis_index"], reseed=False)
+        elif mode == "filters":
+            if snap["filter_index"] != app.filter_index:
+                app.filter_index = snap["filter_index"]
+                app.settings["filter"] = app.filter_index
+                app.persist_state()
+        else:   # fonts
+            from . import clock as clock_mod
+            cur = clock_mod.get_cfg(app)
+            if snap["font"] != cur["font"]:
+                clock_mod.set_value(app, "font", snap["font"])
+            if snap["visible"] and not cur.get("visible"):
+                # preview forced the clock visible; restore hidden
+                clock_mod.set_value(app, "visible", snap["visible"])
+        app.list_snapshot = None
+
+    def _list_snapshot(app):
+        from . import clock as clock_mod
+        if app.popup_mode == "scenes":
+            app.list_snapshot = {"vis_index": app.vis_index}
+        elif app.popup_mode == "filters":
+            app.list_snapshot = {"filter_index": app.filter_index}
+        else:
+            cfg = clock_mod.get_cfg(app)
+            app.list_snapshot = {"font": cfg["font"],
+                                 "visible": cfg.get("visible", True)}
+
+    def _list_preview_apply(app):
+        """Apply the cursor row live while preview is on."""
+        if not getattr(app, "list_preview", False):
+            return
+        sl = _popup_model(app)
+        i = sl.cursor
+        if i >= len(sl.items):
+            return
+        if app.popup_mode == "scenes":
+            # THROTTLED (dan, 2026-12-22): each preview hop is a full
+            # load_index (shader compile, scene state, GL teardown).
+            # Key auto-repeat fires far faster than the driver can
+            # settle that churn — the resulting upload storm wedged
+            # the GL text path for 9s+ (watchdog dump: commit() in
+            # vertexbuffer.py). Min 150ms between preview hops.
+            now = time.monotonic()
+            if i == app.vis_index:
+                return
+            if now - getattr(app, "_scene_preview_last", 0.0) < 0.15:
+                return
+            app._scene_preview_last = now
+            app.load_index(i, reseed=False)
+        elif app.popup_mode == "filters":
+            if sl.enabled(i) and i != app.filter_index:
+                app.filter_index = i
+                app.settings["filter"] = app.filter_index
+                app.persist_state()
+        else:
+            from . import clock as clock_mod
+            if sl.enabled(i):
+                fid = sl.items[i]["id"]
+                if fid != clock_mod.get_cfg(app)["font"]:
+                    clock_mod.set_value(app, "font", fid)
+                # force the clock visible so the font is actually seen
+                if not clock_mod.get_cfg(app).get("visible"):
+                    clock_mod.set_value(app, "visible", True)
+
+    def _popup_model(app):
+        return {"scenes": app.scene_list, "filters": app.filter_list,
+                "fonts": app.font_list}[app.popup_mode]
+
     if app.list_open:
         # popup navigation is on the ACTIVE list (scene, filter, or
-        # font by app.popup_mode); L/G/V switch the popup between them
-        sl = {"scenes": app.scene_list, "filters": app.filter_list,
-              "fonts": app.font_list}[app.popup_mode]
+        # font by app.popup_mode); bare L/G/V switch the popup
+        sl = _popup_model(app)
         count = max(len(sl.items), 1)
         if symbol == K.ESCAPE or symbol == K.TAB:
+            _list_revert(app)          # back to popup-open state
             app.list_open = False
+        elif symbol == K.RIGHT:
+            # toggle live preview; turning it OFF reverts
+            app.list_preview = not getattr(app, "list_preview", True)
+            if not app.list_preview:
+                _list_revert(app)
+            else:
+                _list_snapshot(app)
+            app.preset_toast("PREVIEW %s"
+                             % ("ON" if app.list_preview else "OFF"),
+                             force=True)
         elif symbol == K.L:
             if app.popup_mode != "scenes":
+                _list_revert(app)      # undo old mode's preview first
                 app.popup_mode = "scenes"
+                _list_snapshot(app)
                 app.scene_list.cursor = app.vis_index
         elif symbol == K.G:
             if app.popup_mode != "filters":
+                _list_revert(app)
                 app.popup_mode = "filters"
+                _list_snapshot(app)
                 app.filter_list.cursor = app.filter_index
         elif symbol == K.V:
             if app.popup_mode != "fonts":
+                _list_revert(app)
                 app.popup_mode = "fonts"
                 from .vismanage import _font_list_sync
                 from . import clock as clock_mod
@@ -247,14 +350,19 @@ def on_key(app, symbol, modifiers):
                 i = app.font_list.index_of_id(cur)
                 app.font_list.cursor = (i if i is not None
                                          else len(app.font_list.items) - 1)
+                _list_snapshot(app)
         elif symbol == K.ENTER:
             app.overlays.list_confirm(app)
+            app.list_snapshot = None   # committed: snapshot obsolete
         elif symbol == K.UP:
             sl.cursor = (sl.cursor - 1) % count
+            _list_preview_apply(app)
         elif symbol == K.DOWN:
             sl.cursor = (sl.cursor + 1) % count
+            _list_preview_apply(app)
         elif symbol == K.SPACE:
             app.overlays.list_toggle_cursor(app)
+            _list_preview_apply(app)   # re-assert preview state
         return EVENT_HANDLED
 
     if app.editor_open:
@@ -339,17 +447,26 @@ def on_key(app, symbol, modifiers):
             app.perf_hud = not getattr(app, "perf_hud", False)
     else:
         # ---- CTRL+QWERTY: lock/unlock option slot (per-scene) ----
+        # Registry chords win (dan, 2026-12-22): Ctrl/Cmd+B (scene
+        # list) and Ctrl/Cmd+C (font list) must reach the action
+        # registry, not the lock toggle, so a bound chord short-
+        # circuits this branch.
         if (modifiers & K.MOD_CTRL) and not (modifiers & K.MOD_SHIFT) \
                 and symbol in MODE_KEYS \
                 and scene_obj is not None \
-                and getattr(scene_obj, "OPTS", None):
+                and getattr(scene_obj, "OPTS", None) \
+                and lookup(app, symbol, modifiers & 0xF) is None:
             slot = MODE_KEYS[symbol]
             if slot < len(scene_obj.OPTS):
                 from . import modes as modes_mod
                 modes_mod.toggle_lock(app, slot)
             return EVENT_HANDLED
         # ---- registry-driven actions ----
-        action = lookup(app, symbol, modifiers & 0xF)
+        # Full modifier set passed through: lookup() masks the OS
+        # noise bits itself. The old `& 0xF` here stripped COMMAND
+        # (bit 6), so every Cmd+<key> chord resolved as a bare key —
+        # Cmd+D fired filter-prev instead of the filter popup.
+        action = lookup(app, symbol, modifiers)
         if action == "filter_next":
             app.cycle_filter(+1)
         elif action == "filter_prev":
@@ -366,16 +483,22 @@ def on_key(app, symbol, modifiers):
         elif action == "list_open":
             app.list_open = True
             app.popup_mode = "scenes"
+            app.list_preview = True          # preview defaults ON
+            _list_snapshot(app)
             app.scene_list.cursor = app.vis_index
             app.list_flash_until = 0.0
         elif action == "filters_popup":
             app.list_open = True
             app.popup_mode = "filters"
+            app.list_preview = True
+            _list_snapshot(app)
             app.filter_list.cursor = app.filter_index
             app.list_flash_until = 0.0
         elif action == "fonts_popup":
             app.list_open = True
             app.popup_mode = "fonts"
+            app.list_preview = True
+            _list_snapshot(app)
             from .vismanage import _font_list_sync
             from . import clock as clock_mod
             _font_list_sync(app)
